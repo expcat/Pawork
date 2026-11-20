@@ -276,3 +276,238 @@ async fn flush_outbox<W: tokio::io::AsyncWrite + Unpin>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use pawork_app::ApprovalMode;
+    use pawork_domain::{AgentEvent, ModelId, ProviderId, RunId, SessionId, ToolCallId};
+    use pawork_protocol::adapter::ClientSessionId;
+    use pawork_storage::session::SessionStore;
+    use pawork_testkit::{MockProvider, MockScript};
+
+    use super::*;
+
+    async fn test_host(
+        database: &Path,
+        workspace: &Path,
+        provider: Arc<MockProvider>,
+    ) -> (Arc<AcpHost>, SessionStore) {
+        let mut core = AppCore::from_parts(
+            provider,
+            None,
+            ModelId::from("model-1"),
+            ProviderId::from("mock"),
+            None,
+        );
+        core.configure_approval(
+            ApprovalMode::AskForWrites,
+            true,
+            Arc::new(pawork_app::GuiApprovalHost::new()),
+        );
+        core.attach_workspace(workspace).expect("attach workspace");
+        core.open_store(database).await.expect("open SQLite");
+        let store = core.store().expect("SQLite store").clone();
+        let adapter = Arc::new(crate::adapter::adapter_with_gui_approvals(core));
+        let registry = Arc::new(
+            SessionRegistry::new(Arc::new(SqliteClientSessionRegistryStore::new(
+                store.clone(),
+            )))
+            .await
+            .expect("open ACP session registry"),
+        );
+        let host = Arc::new(AcpHost::new(
+            Arc::new(CliAcpCommandHost::new(adapter)),
+            registry,
+        ));
+        host.handle_request(
+            json!(1),
+            "initialize",
+            Some(json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "acp-reopen-test",
+                    "title": "ACP Reopen Test",
+                    "version": "1.0.0"
+                }
+            })),
+        )
+        .await
+        .expect("initialize ACP host");
+        (host, store)
+    }
+
+    async fn run_approved_prompt(
+        host: &Arc<AcpHost>,
+        session_id: &str,
+        request_id: u64,
+    ) -> Result<(RunId, Value), JsonRpcError> {
+        let prompt_host = Arc::clone(host);
+        let session_id_owned = session_id.to_string();
+        let mut prompt = tokio::spawn(async move {
+            prompt_host
+                .handle_request(
+                    json!(request_id),
+                    "session/prompt",
+                    Some(json!({
+                        "sessionId": session_id_owned,
+                        "prompt": [{ "type": "text", "text": "write the requested bytes" }]
+                    })),
+                )
+                .await
+        });
+        let client_session_id = ClientSessionId::new(session_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut run_id = None;
+        let result = loop {
+            host.drain_and_pump().await;
+            for frame in host.take_outbox() {
+                if frame.get("method").and_then(Value::as_str) != Some("session/request_permission")
+                {
+                    continue;
+                }
+                assert_eq!(frame["id"], json!(1), "permission numbering restarts");
+                run_id = Some(
+                    host.pending_run(&client_session_id)
+                        .expect("permission belongs to the current run"),
+                );
+                host.handle_response(
+                    frame["id"].clone(),
+                    Ok(json!({
+                        "outcome": { "outcome": "selected", "optionId": "allow-once" }
+                    })),
+                )
+                .await
+                .expect("approve current run");
+            }
+            match tokio::time::timeout(Duration::from_millis(25), &mut prompt).await {
+                Ok(result) => break result.expect("join prompt"),
+                Err(_) => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "prompt did not complete after approval"
+                ),
+            }
+        };
+        let result = result?;
+        Ok((run_id.expect("prompt requested write approval"), result))
+    }
+
+    #[tokio::test]
+    async fn acp_command_ids_survive_host_reopen() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("create workspace");
+        let database = directory.path().join("session.db");
+        let output = workspace.join("result.txt");
+        let provider = Arc::new(MockProvider::sequence(vec![
+            MockScript::new()
+                .tool_call(
+                    "write_file",
+                    json!({ "path": "result.txt", "content": "before reopen\n" }),
+                )
+                .complete_with(pawork_domain::StopReason::ToolUse),
+            MockScript::new().text("first complete").complete(),
+            MockScript::new()
+                .tool_call_chunks(
+                    ToolCallId::from("reopened-tool-call"),
+                    "write_file",
+                    [json!({ "path": "result.txt", "content": "after reopen\n" }).to_string()],
+                )
+                .complete_with(pawork_domain::StopReason::ToolUse),
+            MockScript::new().text("second complete").complete(),
+        ]));
+
+        let (first_host, first_store) =
+            test_host(&database, &workspace, Arc::clone(&provider)).await;
+        let cwd = workspace.to_str().expect("UTF-8 workspace path");
+        let first_session = first_host
+            .handle_request(
+                json!(7),
+                "session/new",
+                Some(json!({ "cwd": cwd, "mcpServers": [] })),
+            )
+            .await
+            .expect("create first session")["sessionId"]
+            .as_str()
+            .expect("first session ID")
+            .to_string();
+        let (first_run, first_result) = run_approved_prompt(&first_host, &first_session, 9)
+            .await
+            .expect("first prompt");
+        assert_eq!(first_result["stopReason"], json!("end_turn"));
+        assert_eq!(
+            std::fs::read(&output).expect("first tool output"),
+            b"before reopen\n"
+        );
+        drop(first_host);
+        first_store.shutdown().await.expect("close first SQLite");
+
+        let (second_host, second_store) =
+            test_host(&database, &workspace, Arc::clone(&provider)).await;
+        second_host
+            .handle_request(
+                json!(7),
+                "session/resume",
+                Some(json!({ "sessionId": first_session, "cwd": cwd })),
+            )
+            .await
+            .expect("resume original session");
+        let (second_run, second_result) = run_approved_prompt(&second_host, &first_session, 9)
+            .await
+            .expect("second prompt");
+        assert_eq!(second_result["stopReason"], json!("end_turn"));
+        assert_ne!(first_run, second_run, "reused request ID starts a new run");
+        assert_eq!(
+            std::fs::read(&output).expect("second tool output"),
+            b"after reopen\n"
+        );
+
+        let events = second_store
+            .replay_events(&SessionId::from(first_session.as_str()), 1, usize::MAX)
+            .await
+            .expect("replay original session");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.run_id.as_str() == second_run.as_str()
+                        && matches!(
+                            &event.payload,
+                            AgentEvent::ToolExecutionCompleted { result, .. } if !result.is_error
+                        )
+                })
+                .count(),
+            1,
+            "new run persisted its successful tool result"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.run_id.as_str() == second_run.as_str()
+                        && matches!(event.payload, AgentEvent::RunCompleted { .. })
+                })
+                .count(),
+            1,
+            "new run has exactly one completed terminal event"
+        );
+
+        let second_session = second_host
+            .handle_request(
+                json!(7),
+                "session/new",
+                Some(json!({ "cwd": cwd, "mcpServers": [] })),
+            )
+            .await
+            .expect("reused session/new ID creates a session")["sessionId"]
+            .as_str()
+            .expect("second session ID")
+            .to_string();
+        assert_ne!(first_session, second_session);
+
+        drop(second_host);
+        second_store.shutdown().await.expect("close second SQLite");
+    }
+}

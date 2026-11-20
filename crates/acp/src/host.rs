@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use pawork_domain::{
-    ConnectionId, DegradeEvent, DegradeKind, DegradeSeverity, QueryId, RunId, SessionId, Timestamp,
-    ToolCallId, WorkspaceId,
+    CommandId, ConnectionId, DegradeEvent, DegradeKind, DegradeSeverity, QueryId, RunId, SessionId,
+    Timestamp, ToolCallId, WorkspaceId,
 };
 use pawork_protocol::adapter::{
     AdapterError, AdapterSessionContext, AdapterWireFrame, CanonicalClientRequest,
@@ -1701,6 +1701,7 @@ impl AcpActor {
         client_session_id: &ClientSessionId,
         envelope: AppCommandEnvelope,
     ) -> Result<(), JsonRpcError> {
+        let envelope = self.namespace_command(envelope);
         let context = self.session_context(client_session_id).await?;
         self.require_attached(&context)
             .await
@@ -1712,6 +1713,17 @@ impl AcpActor {
             .map_err(|error| jsonrpc_error(&host_unavailable(error)))?;
         canonical_response_value(CanonicalCoreFrame::Response(response), "command")?;
         Ok(())
+    }
+
+    fn namespace_command(&self, mut envelope: AppCommandEnvelope) -> AppCommandEnvelope {
+        // JSON-RPC id 只保证单次 ACP 连接内唯一；保留 adapter 生成的后缀，
+        // 让同连接重试沿用原幂等键，新连接不命中旧持久账本响应。
+        envelope.command_id = CommandId::from(format!(
+            "{}-{}",
+            self.connection_id.as_str(),
+            envelope.command_id.as_str()
+        ));
+        envelope
     }
 
     async fn interruptible_core_call<T: Send + 'static>(
@@ -1768,6 +1780,7 @@ impl AcpActor {
     ) -> Result<CanonicalCoreFrame, AdapterError> {
         match request {
             CanonicalClientRequest::Command(envelope) => {
+                let envelope = self.namespace_command(envelope);
                 if !matches!(envelope.command, AppCommand::SessionCreate { .. }) {
                     let record = self.require_attached(&context).await?;
                     if let AppCommand::SessionClientContextReplace { session_id, .. } =

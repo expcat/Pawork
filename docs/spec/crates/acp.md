@@ -38,7 +38,7 @@
 
 ## 6. 红线与不变量
 
-ACP `PROTOCOL_VERSION = 1`；v2、未知方法和除 `_meta` 外未知参数明确拒绝。命令只经 protocol registry 的 ACP 准入列进入 Core。Resume 必须由权威 SessionRegistry 校验所有权；取消不能被 prompt 阻塞；审批默认 fail-closed。持久 `connection_id` 为 `acp-connection-{pid}-{nanos:x}-{seq}`（序号进程级），避免 pid 复用后与旧 registry 记录相撞。JSON-RPC 请求 id 仍沿用客户端 `acp-<request_id>`，不在此改写。迁包保留当时接入测试的 JSON golden 字节，不增加新 wire。
+ACP `PROTOCOL_VERSION = 1`；v2、未知方法和除 `_meta` 外未知参数明确拒绝。命令只经 protocol registry 的 ACP 准入列进入 Core。Resume 必须由权威 SessionRegistry 校验所有权；取消不能被 prompt 阻塞；审批默认 fail-closed。持久 `connection_id` 为 `acp-connection-{pid}-{nanos:x}-{seq}`（序号进程级），避免 pid 复用后与旧 registry 记录相撞。adapter 生成的 `acp-<request_id>` 等原命令 ID 在进入 Core 前统一改为 `<connection_id>-<原 acp command_id>`：同连接重试保留原幂等键，新连接即使复用 JSON-RPC 请求或权限数字 ID 也不命中旧持久账本响应。JSON-RPC ID 与 wire 不改写。迁包保留当时接入测试的 JSON golden 字节，不增加新 wire。
 
 ## 7. 测试与 golden 资产
 

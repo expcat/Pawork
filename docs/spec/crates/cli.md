@@ -20,7 +20,7 @@
 | `src/auth.rs` | ~120 | `auth list/set-key/login/logout`；OAuth 登录等待 5 分钟（`LOGIN_TIMEOUT`）；只显示掩码 |
 | `src/gui.rs` | ~280 | `gui serve`：消费 `run_inner` 已解析的 Host data directory，派生单实例 socket/pid/token，向认证握手注入同一路径；单实例由实例级 `gui.lock` 独占锁保证（R-04，装配期获取，不再有探测-绑定竞态）、`TokenStore`、socket 目录 0o700、pid 文件（bind 成功后发布）、`GuiServer` accept 循环；握手能力由 `pawork_protocol::app::registry::gui_supported_capabilities()` **派生**（无手写清单）；R-11：`ConnectionSet` 登记活跃连接 + 每连接 reaper（`wait_done` 就绪即移除，探测短连接不再累积），退出按「关 listener → close 全部连接 → 逐 `wait_done` 收口 → 删除 PID → drop Host 持有者 → pty/Core shutdown → 随 Core 释放实例锁」排序，core 仍被共享时告警而不静默跳过 shutdown |
 | `src/headless.rs` | ~510 | `headless --json-stdio`：`HeadlessHandler`（hello 协商、capability gate、compat import/history、事件轮询）；`HOST_CAPABILITIES` 常量 |
-| `src/acp.rs` | ~280 | `acp serve` 进程循环：stdin 逐行 JSON-RPC 解析、`session/prompt` 并发 inflight、事件泵任务、outbox 冲刷、EOF 后 30s drain 收尾 |
+| `src/acp.rs` | ~510 | `acp serve` 进程循环：stdin 逐行 JSON-RPC 解析、`session/prompt` 并发 inflight、事件泵任务、outbox 冲刷、EOF 后 30s drain 收尾；SQLite 重开后的 ACP 命令幂等回归 |
 | `src/gateway.rs` | ~110 | `gateway serve`（绑 127.0.0.1、PID 发布、Ctrl-C/SIGTERM 收尾）与 token 管理 / status / shutdown 的 Core 前处理（见 §3） |
 | `src/ops.rs` | ~360 | `status` / `watch` / `shutdown` / `doctor`；`gui_socket_path` / `gui_token_path` / `gui_pid_path` 命名；token 文件读取组装握手 proof；`InstanceReport` |
 | `src/service.rs` | ~450 | `service install/start/stop`：三平台（launchd plist / systemd user unit / Windows SCM）定义生成（R-15：systemd ExecStart 双引号包裹 + 反斜杠/双引号转义 + `%` 翻倍，plist `<string>` XML 五字符转义——含空格或 `&`/`<` 的路径解析后 argv 完整）；默认 dry-run；`--apply` 执行；stop 回收步骤（`TeardownStep`） |
@@ -195,8 +195,9 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
 - **GUI 握手能力派生**：`gui serve` 对外宣告的 capability 集不手写，恒等于 `pawork_protocol::app::registry::gui_supported_capabilities()` 的派生结果——registry 增删命令映射时 GUI 宣告自动跟随；禁止在本包重新出现字面量能力清单。
 - **GUI 数据目录单源**：Core 加载、socket/pid/token 路径和 API 1.9 Accepted `host_data_dir` 必须消费 `run_inner` 的同一个解析结果；不得在 `run_gui` 二次读取环境或按 endpoint 反推。`host_data_dir` 只作当前认证客户端的只读展示元数据，不进日志、事件、ledger 或文件操作输入。
 - **ACP 命令准入**：registry `acp` 列即 ACP 可达命令全集（当前 `session_create` / `run_start` / `run_cancel` / `tool_approve`，测试钉死）；adapter decode 产物与宿主自构命令都过 `admit_acp_command`，列外命令 `ProtocolUnsupported`。禁止在本包另维护一份命令名字表——三通道可用性一律查 protocol registry（headless 列 / acp 列 / `gui_supported_capabilities()`）。
+- **ACP 命令幂等键**：AcpHost 在两条命令派发入口把 adapter 原命令 ID 改为 `<connection_id>-<原 acp command_id>`，再经 `CliAcpCommandHost` 进入 Core；同一连接内重试键不变，跨 Host / SQLite 重开后复用请求或权限数字 ID 不会重放旧账本响应。JSON-RPC ID、wire 与审批规则不变。
 - **审批 fail-closed**：`--json` 或 stdin 非 TTY 时任何审批请求都被拒绝（`DenyAllApprovals`）；ACP 权限选项固定 `allow-once` / `reject-once`，未知 option id 拒绝；客户端错误响应视为 Deny，`-32800` 视为 Cancel。
-- **通道身份戳**：三条程序化通道进 Core 的命令 / 查询一律 `CommandSource::Automation` + `ActorIdentity::Automation`（名称分别 `cli-json` / `headless` / ACP 侧）；ACP 通道由 `CliAcpCommandHost` 强制 `source=Automation` 并拒绝伪装 User——adapter/host 构造的合法 `acp:<client>` Automation 身份（含 `acp:pawork-acp`）原样保留，其余身份回退为 `acp`；`command_id` / `idempotency_key` 不改写，ledger scope 仍按 `CommandSource` 取 `automation`。command id 前缀 `cli-<name>-<进程命名空间>-<n>`（命名空间 = pid + 纳秒，进程级 OnceLock，防 command_ledger 跨进程撞键重放旧响应）/ `acp-<request_id>`——事件与审计侧可区分来源。
+- **通道身份戳**：三条程序化通道进 Core 的命令 / 查询一律 `CommandSource::Automation` + `ActorIdentity::Automation`（名称分别 `cli-json` / `headless` / ACP 侧）；ACP 通道由 `CliAcpCommandHost` 强制 `source=Automation` 并拒绝伪装 User——adapter/host 构造的合法 `acp:<client>` Automation 身份（含 `acp:pawork-acp`）原样保留，其余身份回退为 `acp`；`CliAcpCommandHost` 不改写收到的 `command_id` / `idempotency_key`，ledger scope 仍按 `CommandSource` 取 `automation`。普通 CLI command id 前缀为 `cli-<name>-<进程命名空间>-<n>`（命名空间 = pid + 纳秒，进程级 OnceLock，防 command_ledger 跨进程撞键重放旧响应）；ACP 命令 ID 的连接命名空间见上条。
 - **ACP 错误映射为显式表**：`AdapterError` → JSON-RPC 码、`AdapterErrorFrame.code` 字符串 → 码、canonical `ErrorContext.category` → 码三张映射都在 `map.rs` 落表（NotFound → -32002、Authentication/Authorization → -32000、InvalidRequest → -32602、Cancelled → -32800、其余 → -32603）；`Artifact` 响应在 ACP 通道不支持（-32603）。
 - **凭证红线**：明文 key 只经 stdin 进 auth 文件；`auth list` 只显示掩码与来源；`format_provider_error` 对认证错误不透传上游消息原文。
 - **单实例与文件权限**：`gui serve` 经实例级 `gui.lock` 独占锁防双实例（R-04，装配期获取，先于打开库与 bind）；socket 父目录（位于数据目录内时）强制 0o700；token 文件缺失 / 空内容显式失败，不回退为无认证。
@@ -247,6 +248,7 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
 | `src/headless.rs` tests | `WorkspaceAdd` 未映射 fail-closed；已授予 capability 放行；registry headless 列 ⊆ `HOST_CAPABILITIES`；`HOST_CAPABILITIES` 快照钉死 |
 | `src/error.rs` tests | 认证 / 限流 / 超时 / 网络四类错误文案（认证错误不透传上游消息） |
 | `src/adapter.rs` tests | ACP 身份戳：合法 `acp:<client>` Automation 原样保留、伪装 User / 非 ACP 身份回退 `acp`、`command_id` / `idempotency_key` 不改写 |
+| `src/acp.rs` tests | `acp_command_ids_survive_host_reopen`：真实 `CliAcpCommandHost → GuiHostAdapter → SQLite command_ledger`，两个顺序 ACP Host 重开同一 SQLite 并 resume；复用 prompt / 权限数字 ID 后产生不同 Run、成功工具结果和唯一完成终态，写入文件精确含末尾 LF；复用 `session/new` ID 创建不同会话 |
 
 ACP 的 `acp_fixtures` / `acp_floor` target 与 versioned fixtures 已迁入 [acp](acp.md)。共享 Host REPL 控制循环有上述内存连接层回归；真实 TTY / Unix socket、gui serve 网络路径与真实 Provider 不在这些模拟证据范围（验证策略见 [../verification.md](../verification.md)）。
 
