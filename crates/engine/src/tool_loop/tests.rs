@@ -2019,6 +2019,88 @@ async fn soft_limit_compaction_summarizes_and_rebuilds_history() {
 }
 
 #[tokio::test]
+async fn soft_limit_compaction_cancelled_summary_emits_run_cancelled() {
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        MockScript::new()
+            .tool_call("echo", serde_json::json!({}))
+            .usage(TokenUsage {
+                input_tokens: 7,
+                output_tokens: 3,
+                ..Default::default()
+            })
+            .complete_with(StopReason::ToolUse),
+        MockScript::new()
+            .usage(TokenUsage {
+                input_tokens: 111,
+                output_tokens: 222,
+                ..Default::default()
+            })
+            .wait_for_cancellation()
+            .fail(ProviderError::cancelled("summary cancelled")),
+    ]));
+    let ctx = TestContext::new(vec![MockTool::new(
+        "echo",
+        ToolResult::success(vec![ContentPart::Text(TextContent {
+            text: "x".repeat(400),
+        })]),
+    )]);
+    let sink = RecordingEvents::default();
+    let cancel = CancellationToken::new();
+
+    let session = run_session(
+        &provider,
+        sample_request(vec![echo_tool_def()]),
+        sample_turn(),
+        &sink,
+        cancel.clone(),
+        &ctx,
+        DEFAULT_MAX_TOOL_ROUNDS,
+        turn_context(
+            ContextBudget::from_context_window(1_000_000, 4_096, 0),
+            Some(100),
+            2,
+        ),
+    );
+    tokio::pin!(session);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut session => panic!("取消前不应完成，实际 {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {
+                if provider.requests().len() == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    cancel.cancel();
+    let error = session.await.expect_err("cancelled compaction must fail");
+
+    assert!(error.is_cancelled(), "应为取消错误，实际 {error:?}");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2, "取消后不得再发正式 Provider 请求");
+    assert!(requests[1].tools.is_empty(), "第二次请求应为内部摘要");
+
+    let events = sink.snapshot();
+    let cancelled_usage = events
+        .iter()
+        .filter_map(|envelope| match &envelope.payload {
+            AgentEvent::RunCancelled { usage, .. } => Some(usage.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cancelled_usage,
+        vec![Some(TokenUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            ..Default::default()
+        })]
+    );
+    assert_eq!(sink.types().last().copied(), Some("RunCancelled"));
+}
+
+#[tokio::test]
 async fn hard_limit_truncates_oldest_with_diagnostic_and_refreshed_estimate() {
     let mut messages = vec![Message {
         id: MessageId::from("msg-system"),

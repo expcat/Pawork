@@ -290,6 +290,8 @@ B20 调整 GUI run 终态的实时可见时机：spawn 进入 engine 前登记�
 4. 后续 resume / fork 直接消费 storage lineage：fork 后 resume 只能看到祖先前缀；压缩过程中的存储错误显式上抛，禁止降级为"未发生"。
 5. 取消（R-18）：`compact_history` 在建 recovery branch / 快照前检查令牌，命中即返回 `ProviderError::cancelled`——取消期间不写持久化产物，手动入口如实返回取消（engine 侧在摘要与提交边界同样检查，见 [engine](engine.md) §3.4）。
 
+自动软限压缩发生在 Run 内，摘要期间取消由 Engine 发出 `RunCancelled`，GUI Host 因而已有真实终态，不再补 `RunFailed`。手动压缩不是这条 Run 终态路径，不发 `RunCancelled`。
+
 ### 4.6 启动清扫：悬空 run 诚实收口（P2 片 2A）
 
 宿主进程在终态前结束（崩溃 / sink 持久化失败）会在存储留下停在 `running` 的 run，重放侧永不闭合。`open_store` 装配末尾执行 `seal_interrupted_runs`——R-24 起经实例所有权门控：

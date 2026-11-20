@@ -141,6 +141,8 @@
 
 `CancelHandle.cancel()` → 根 token 取消；杀树由该令牌桥到 exec 的 `ProcessTreeGuard`。`run_session` 在轮首、审批返回后、工具执行后三处检查并发 `RunCancelled`；`run_turn` 在调用 provider 前做预取消检查（已取消则不调 provider）。工具内部与 provider 流内取消由同一把 token 传播。
 
+自动软限摘要期间取消由 `run_session` 发出唯一 `RunCancelled` 并返回取消错误，已发生的 Run 用量沿既有取消路径归集，不再发起后续正式 Provider 请求。手动压缩不是这条 Run 终态路径，不发 `RunCancelled`。
+
 CU-10：工具执行返回时若已取消，`success == true` 或严格 JSON 布尔 `metadata.input_dispatched == true` 的结果仍是必须保留的事实。至少一条结果有事实时，按原 invocation 顺序为整批配对：事实结果原样保留，Denied 保持 Authorization，其余缺项或无事实结果回填 Cancelled 与明确取消文本；沿既有 `ToolExecutionCompleted` → 紧随对应结果的可选 `sandbox.fallback` Diagnostic → 唯一 `MessageCommitted(tool)` 提交，再返回 Cancelled 由调用者发 `RunCancelled`。整批没有事实时维持原取消路径，不提交 Completed 或工具消息。两条路径均不再次请求 Provider 或重派发工具。
 
 ### 4.4 流式折叠规则（`AssembledTurn::apply`）

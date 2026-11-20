@@ -220,7 +220,7 @@ pub async fn run_session(
                 estimated_input_tokens: estimate.estimated_input_tokens,
             })
             .await?;
-        apply_context_limits(
+        if let Err(error) = apply_context_limits(
             provider,
             &emitter,
             loop_ctx,
@@ -230,7 +230,13 @@ pub async fn run_session(
             &mut estimate,
             cancel.clone(),
         )
-        .await?;
+        .await
+        {
+            if error.is_cancelled() {
+                return emit_cancelled(&emitter, "turn cancelled", &run_usage).await;
+            }
+            return Err(error);
+        }
 
         emitter
             .emit(AgentEvent::ProviderRequestStarted {
