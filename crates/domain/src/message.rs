@@ -26,6 +26,32 @@ pub struct Message {
     pub metadata: MessageMetadata,
 }
 
+/// 可切分消息历史的下标（含 0）：仅在所有已发起的工具调用都有结果时闭合。
+/// 同一助手消息中的并行调用作为一组；未完成的尾组没有结束切点。
+/// Engine 与持久 retention 共用此纯函数，不改变消息或事件形状。
+pub fn tool_interaction_boundaries<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+) -> Vec<usize> {
+    let mut pending = std::collections::HashSet::new();
+    let mut boundaries = vec![0];
+    for (index, message) in messages.into_iter().enumerate() {
+        for part in &message.content {
+            if let ContentPart::ToolCall(call) = part {
+                pending.insert(&call.id);
+            }
+        }
+        for part in &message.content {
+            if let ContentPart::ToolResult(result) = part {
+                pending.remove(&result.tool_call_id);
+            }
+        }
+        if pending.is_empty() {
+            boundaries.push(index + 1);
+        }
+    }
+    boundaries
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ContentPart {

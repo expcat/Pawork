@@ -14,6 +14,7 @@ use super::{changes_tab_key_target, terminal_can_close, AppView};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MenuKind {
     ComposerAdd,
+    ComposerAt,
     Scope,
     ProjectTask,
     Model,
@@ -154,6 +155,7 @@ impl AppView {
         }
         let menu = self.open_menu.clone();
         if let Some(kind) = menu {
+            let composer_at = matches!(&kind, MenuKind::ComposerAt);
             if self.model_search_focus.is_focused(window)
                 && (key == "space" || self.model_search_input.read(cx).is_composing())
             {
@@ -168,7 +170,7 @@ impl AppView {
                     self.move_menu_highlight(true);
                     cx.notify();
                 }
-                "enter" | "space" => {
+                "enter" | "space" if key == "enter" || !composer_at => {
                     // Return 在 AppKit 走 key equivalent 双路投递（driven
                     // 实证：第二路 keydown 夹在同键 keyup 之后到达），按钮
                     // 行级激活第一路已开菜单，第二路到根节点时高亮仍落在
@@ -189,7 +191,8 @@ impl AppView {
                 "escape" => self.close_menu_and_focus_trigger(kind, window, cx),
                 _ => {}
             }
-            if matches!(key, "up" | "down" | "enter" | "space" | "escape") {
+            if matches!(key, "up" | "down" | "enter" | "escape") || (key == "space" && !composer_at)
+            {
                 cx.stop_propagation();
             }
             return;
@@ -362,6 +365,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let trigger = match kind {
+            MenuKind::ComposerAt => self.composer_focus_handle(cx),
             MenuKind::ComposerAdd => self
                 .settings_action_focus
                 .get("composer-attach")
@@ -398,6 +402,7 @@ impl AppView {
     /// 菜单高亮行数。所有可点击 MenuRow 均进入同一普通键盘分派。
     pub(super) fn menu_item_count(&self) -> usize {
         match self.open_menu.as_ref() {
+            Some(MenuKind::ComposerAt) => self.composer_at_entries().len(),
             Some(MenuKind::ComposerAdd) => input_area::ComposerAction::ALL.len(),
             Some(MenuKind::Scope | MenuKind::ProjectTask) => self.project_menu_options().len() + 1,
             Some(MenuKind::Model) => self.model_menu_row_count() + 1,
@@ -423,6 +428,7 @@ impl AppView {
     /// 当前选中项在菜单中的行位（键盘高亮的回落起点）。
     pub(super) fn menu_selected_index(&self) -> usize {
         match self.open_menu.as_ref() {
+            Some(MenuKind::ComposerAt) => 0,
             Some(MenuKind::ComposerAdd) => input_area::ComposerAction::ALL
                 .iter()
                 .position(|action| self.composer_action_enabled(*action))
@@ -510,6 +516,7 @@ impl AppView {
         }
         self.menu_highlight = Some(next);
         match self.open_menu {
+            Some(MenuKind::ComposerAt) => self.composer_at_scroll.scroll_to_item(next),
             Some(MenuKind::Scope | MenuKind::ProjectTask) => {
                 self.scope_menu_scroll.scroll_to_item(next)
             }
@@ -536,6 +543,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         match kind {
+            MenuKind::ComposerAt => self.activate_composer_at(ix, window, cx),
             MenuKind::ComposerAdd => {
                 if self.menu_highlight.is_none() {
                     return;

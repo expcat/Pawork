@@ -1,6 +1,6 @@
 use pawork_domain::{
     canonical_hint_key, is_provider_hint_key, AgentEvent, AgentEventEnvelope, PrincipalId,
-    SessionId, TenantId, Timestamp, WorkspaceId, MAX_HINT_VALUE_BYTES,
+    SessionId, TenantId, Timestamp, ToolResult, WorkspaceId, MAX_HINT_VALUE_BYTES,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
@@ -502,6 +502,18 @@ fn redact_event_for_persistence(
     event: &AgentEventEnvelope,
 ) -> Result<AgentEventEnvelope, serde_json::Error> {
     let mut value = serde_json::to_value(event)?;
+    canonicalize_legacy_hint_keys(&mut value);
+    redact_sensitive_json(&mut value);
+    serde_json::from_value(value)
+}
+
+/// Apply the event persistence boundary to a tool result before its content is
+/// written to another persistence medium. This redacts structured JSON fields;
+/// it does not scan arbitrary strings inside tool output.
+pub fn redact_tool_result_for_persistence(
+    result: &ToolResult,
+) -> Result<ToolResult, serde_json::Error> {
+    let mut value = serde_json::to_value(result)?;
     canonicalize_legacy_hint_keys(&mut value);
     redact_sensitive_json(&mut value);
     serde_json::from_value(value)

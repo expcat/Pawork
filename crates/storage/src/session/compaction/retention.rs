@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use pawork_domain::{EventId, Message, MessageRole, ReasoningItemId};
+use pawork_domain::{tool_interaction_boundaries, EventId, Message, MessageRole, ReasoningItemId};
 use serde::{Deserialize, Serialize};
 
 /// 默认保留的对话轮数（用户发起的一次 turn）。
@@ -107,7 +107,7 @@ pub struct RetentionPolicy {
     /// 保留最近 N 轮对话（一轮 = 一个用户消息起的所有后续消息）。
     #[serde(default = "default_retained_turns")]
     pub retained_turns: u32,
-    /// 保留最近 N 条消息（count 后缀，与 engine 折叠边界同语义，R-07）。
+    /// 至少保留最近 N 条消息；切点回退到完整工具交互之前，与 engine 同界。
     /// 0 关闭（旧 JSON 缺省值）。与 `retained_turns` 可同时启用：两者都是
     /// 后缀规则，并集仍是连续后缀——单一折叠水位只能表达连续后缀，消息
     /// 维度的保留集不允许是非后缀（早期 System 不再特殊保留）。
@@ -189,7 +189,16 @@ pub fn apply(policy: &RetentionPolicy, inputs: &RetentionInputs) -> RetentionDec
         candidates.insert(reasoning.event_id.clone());
     }
 
-    // 最近 N 轮：保留从倒数第 N 个用户消息起的所有消息。
+    let boundaries = tool_interaction_boundaries(inputs.messages.iter().map(|m| &m.message));
+    let safe_split = |candidate: usize| {
+        boundaries
+            .iter()
+            .copied()
+            .take_while(|i| *i <= candidate)
+            .last()
+            .unwrap_or(0)
+    };
+    // 最近 N 轮：保留从倒数第 N 个用户消息起的所有消息；不拆开工具交互。
     let user_starts: Vec<usize> = inputs
         .messages
         .iter()
@@ -202,7 +211,7 @@ pub fn apply(policy: &RetentionPolicy, inputs: &RetentionInputs) -> RetentionDec
     if policy_turns > 0 && total_turns > 0 {
         let retained_turns = policy_turns.min(total_turns);
         let cutoff = total_turns - retained_turns;
-        let start = user_starts[cutoff];
+        let start = safe_split(user_starts[cutoff]);
         let mut turn_kept = 0usize;
         for message in &inputs.messages[start..] {
             retained.insert(message.event_id.clone());
@@ -213,11 +222,10 @@ pub fn apply(policy: &RetentionPolicy, inputs: &RetentionInputs) -> RetentionDec
         ));
     }
 
-    // 最近 N 条消息（count 后缀）：与 engine `split_at(len - retained)`
-    // 同界，保证当前请求、持久水位与重启重放消费同一个保留决定（R-07）。
+    // 与 engine 共用完整交互切点，仍是单一水位能表达的连续后缀。
     let policy_messages = usize::try_from(policy.retained_messages).unwrap_or(usize::MAX);
     if policy_messages > 0 && !inputs.messages.is_empty() {
-        let split = inputs.messages.len().saturating_sub(policy_messages);
+        let split = safe_split(inputs.messages.len().saturating_sub(policy_messages));
         let message_kept = inputs.messages.len() - split;
         for message in &inputs.messages[split..] {
             retained.insert(message.event_id.clone());

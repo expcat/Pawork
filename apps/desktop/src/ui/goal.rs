@@ -158,7 +158,7 @@ impl GoalView {
                         view.summary = if data.is_null() {
                             i18n::t("goal.empty").into()
                         } else {
-                            format!(
+                            let overview = format!(
                                 "{} · {} {}/{} · {} {}/{}\n{}",
                                 i18n::t(match view.status.as_str() {
                                     "active" => "goal.active",
@@ -185,7 +185,13 @@ impl GoalView {
                                     Some(reason) => reason,
                                     None => "",
                                 }
-                            )
+                            );
+                            let criteria = criteria_summary(&data);
+                            if criteria.is_empty() {
+                                overview
+                            } else {
+                                format!("{overview}\n{criteria}")
+                            }
                         };
                     }
                 }
@@ -319,6 +325,52 @@ fn valid_goal(data: &serde_json::Value) -> bool {
             && data["used_tokens"].is_u64()
             && data["used_runs"].is_u64())
 }
+
+/// GoalGet is the sole source of criterion state. Human criteria remain
+/// pending here even if malformed model-side evidence claims otherwise.
+fn criteria_summary(data: &serde_json::Value) -> String {
+    data["criteria"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|criterion| {
+            let human = criterion["kind"].as_str() == Some("human");
+            let kind = match criterion["kind"].as_str() {
+                Some("human") => i18n::t("goal.criterion_human"),
+                Some("auto") => i18n::t("goal.criterion_auto"),
+                Some(other) => other,
+                None => "unknown",
+            };
+            let status = if !human && criterion["satisfied"].as_bool() == Some(true) {
+                i18n::t("goal.criterion_confirmed")
+            } else {
+                i18n::t("goal.criterion_pending")
+            };
+            format!(
+                "{} · {kind} · {status} · {}",
+                criterion["criterion_id"].as_str().unwrap_or("criterion"),
+                criterion["description"].as_str().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn criteria_summary_preserves_human_confirmation_ownership() {
+        let summary = super::criteria_summary(&serde_json::json!({
+            "criteria": [
+                {"criterion_id":"criterion-1","description":"Review the result","kind":"human","satisfied":true},
+                {"criterion_id":"criterion-2","description":"Tests pass","kind":"auto","satisfied":true}
+            ]
+        }));
+        assert!(summary.contains("criterion-1 · Human · pending · Review the result"));
+        assert!(summary.contains("criterion-2 · Auto · confirmed · Tests pass"));
+    }
+}
+
 impl Render for GoalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]

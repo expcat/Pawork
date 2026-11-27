@@ -575,6 +575,8 @@ pub struct AppView {
     composer_attachment_images: HashMap<String, Arc<gpui::Image>>,
     composer_drafts: HashMap<String, String>,
     no_session_draft: String,
+    composer_at: input_area::ComposerAtState,
+    composer_at_scroll: ScrollHandle,
     /// 首页无任务发送：`session_create(None)` 在途时记下正文，回执后再发。
     pending_home_send: Option<PendingHomeSend>,
     /// 切换 PTY 时清除未提交的输入法预编辑。
@@ -943,6 +945,14 @@ impl AppView {
             }
         })
         .detach();
+        cx.observe(&text_input, |view, input, cx| {
+            let input = input.read(cx);
+            let text = input.text().to_string();
+            let range = input.selected_range();
+            let composing = input.is_composing();
+            view.sync_composer_at(text, range, composing, false, cx);
+        })
+        .detach();
         let mut view = Self {
             _platform: platform,
             controller,
@@ -979,6 +989,8 @@ impl AppView {
             composer_attachment_images: HashMap::new(),
             composer_drafts: HashMap::new(),
             no_session_draft: String::new(),
+            composer_at: input_area::ComposerAtState::default(),
+            composer_at_scroll: ScrollHandle::new(),
             pending_home_send: None,
             terminal_action_layouts: ["terminal-output"]
                 .into_iter()
@@ -2313,6 +2325,9 @@ impl AppView {
 
     fn run_status_visible(&self) -> bool {
         self.route == AppRoute::Workspace
+            && (self.projection.status_run_id().is_some()
+                || self.status_bar_leading_text().is_some()
+                || self.status_bar_trailing_text().is_some())
     }
 
     /// GUI4：状态栏左栏项目 / 分支。无数据不占空洞。
@@ -2332,12 +2347,11 @@ impl AppView {
         }
     }
 
-    /// 状态栏右栏优先持久错误，其次限时反馈，否则连接文案。
-    pub(super) fn status_bar_trailing_text(&self) -> String {
+    /// 状态栏右栏只发布持久错误或限时反馈；连接状态由 TaskRail 承担。
+    pub(super) fn status_bar_trailing_text(&self) -> Option<String> {
         self.status_hint
             .clone()
             .or_else(|| self.status_feedback.clone())
-            .unwrap_or_else(|| self.connection_status_label())
     }
 
     fn on_manage_composer_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2672,6 +2686,16 @@ impl AppView {
                 }
             }
             self.commit_account_rename(window, cx);
+            return;
+        }
+        // macOS Return 还会经 key equivalent 直接投递 SendMessage；候选必须
+        // 在这个实际提交入口同样消费，不能只拦 root key_down。
+        if matches!(self.open_menu, Some(MenuKind::ComposerAt)) {
+            if !self.text_input.read(cx).is_composing() {
+                let highlight = self.menu_highlight_effective(self.menu_selected_index());
+                self.pending_keyboard_menu_select = Some(MenuKind::ComposerAt);
+                self.activate_menu_item(MenuKind::ComposerAt, highlight, window, cx);
+            }
             return;
         }
         // IME 组合中的 Enter 属于输入法确认（gui-design §6）。
@@ -4081,8 +4105,16 @@ impl Render for AppView {
             .on_action(cx.listener(Self::on_increase_text_size))
             .on_action(cx.listener(Self::on_decrease_text_size))
             .on_action(cx.listener(Self::on_reset_text_size))
-            .capture_key_down(cx.listener(|view, event, window, cx| {
-                if view.quick_search.open {
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let composer_at_key = matches!(view.open_menu, Some(MenuKind::ComposerAt))
+                    && matches!(
+                        event.keystroke.key.as_str(),
+                        "up" | "down" | "enter" | "escape"
+                    )
+                    && !view.text_input.read(cx).is_composing();
+                if composer_at_key {
+                    view.handle_root_key(event, window, cx);
+                } else if view.quick_search.open {
                     view.handle_quick_search_key(event, window, cx);
                 } else {
                     view.navigation_key(event, window, cx);
@@ -4105,13 +4137,15 @@ impl Render for AppView {
                     .min_h_0()
                     .child(main)
                     // F-13：信息串居中；Inspector/Activity 触发器已随
-                    // F-12（R6 Wave A）迁至 Workspace Header。P2-1：
-                    // StatusBar 只在工作台渲染（常驻），Settings 壳不显示
-                    // RunStatusBar（render 与 AX 同源）。
+                    // F-12（R6 Wave A）迁至 Workspace Header。只在存在 Run、
+                    // 项目 / 分支或反馈时显示 StatusBar，不发布空用量。
                     .when(self.run_status_visible(), |column| {
-                        let mut bar = StatusBar::new()
-                            .centered(timeline_entry::run_metrics_element(&run_metrics))
-                            .trailing(
+                        let mut bar = StatusBar::new();
+                        if self.projection.status_run_id().is_some() {
+                            bar = bar.centered(timeline_entry::run_metrics_element(&run_metrics));
+                        }
+                        if let Some(text) = self.status_bar_trailing_text() {
+                            bar = bar.trailing(
                                 div()
                                     .id("status-bar-trailing")
                                     .flex()
@@ -4119,8 +4153,9 @@ impl Render for AppView {
                                     .flex_1()
                                     .min_w_0()
                                     .justify_end()
-                                    .child(div().truncate().child(self.status_bar_trailing_text())),
+                                    .child(div().truncate().child(text)),
                             );
+                        }
                         if let Some(text) = self.status_bar_leading_text() {
                             bar = bar.leading(
                                 div()
@@ -5076,6 +5111,7 @@ mod tests {
                 view.inspector_motion.snap(theme::metrics::INSPECTOR_WIDTH);
                 view.inspector_tab = InspectorTab::Changes;
                 view.changes.tab = changes::ChangesTab::Files;
+                view.projection.workspace_id = Some("skeleton-workspace".into());
                 assert!(view.changes.files.is_empty());
                 assert!(!matches!(
                     view.projection.connection,

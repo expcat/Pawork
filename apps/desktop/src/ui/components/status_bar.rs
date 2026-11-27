@@ -27,7 +27,7 @@ impl crate::ui::AppView {
 
 /// 底部 30px 状态行：bg.panel + 顶描边 + 12/18 辅助文字（GUI4 三栏）。
 ///
-/// 左：项目 / 分支；中：Run 用量（AX 仍只发这一串）；右：连接 / 瞬态反馈。
+/// 左：项目 / 分支；中：有 Run 时的用量（AX 仍只发这一串）；右：持久错误 / 瞬态反馈。
 /// 左右栏不发布 AX，避免与 TaskRail / Composer 同源节点重复。R6 Wave A
 /// 起不再承载 Inspector/Activity 动作。
 #[derive(IntoElement)]

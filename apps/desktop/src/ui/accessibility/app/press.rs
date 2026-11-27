@@ -183,6 +183,19 @@ impl AppView {
             }
             "composer-attach" => self.on_composer_add_menu(None, cx),
             other
+                if other.starts_with("composer-at-entry-")
+                    && matches!(self.open_menu, Some(MenuKind::ComposerAt)) =>
+            {
+                let Some(index) = other
+                    .strip_prefix("composer-at-entry-")
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .filter(|index| *index < self.composer_at_entries().len())
+                else {
+                    return false;
+                };
+                self.activate_composer_at(index, window, cx);
+            }
+            other
                 if matches!(self.open_menu, Some(MenuKind::ComposerAdd))
                     && super::super::super::input_area::ComposerAction::ALL
                         .iter()
@@ -360,6 +373,16 @@ impl AppView {
             "changes-diff-scroll-left" => self.scroll_diff_horizontal(-1.0, cx),
             "changes-diff-scroll-right" => self.scroll_diff_horizontal(1.0, cx),
             "resources-refresh" => self.activate_resources_refresh(cx),
+            id if id.starts_with("resources-reveal-run-") => {
+                if let Some(run_id) = self
+                    .projection
+                    .evidence_run_ids()
+                    .into_iter()
+                    .find(|run_id| crate::ui::resources::resources_reveal_run_id(run_id) == id)
+                {
+                    self.activate_resources_run(&run_id, window, cx);
+                }
+            }
             id if id.starts_with("resources-error-details-")
                 || id == "resources-query-error-details" =>
             {

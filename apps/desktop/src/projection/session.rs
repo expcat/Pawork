@@ -801,6 +801,7 @@ impl DesktopProjection {
         self.active_run_started_at_ms = None;
         self.pending_approval = None;
         self.timeline.reset_baseline();
+        self.run_diagnostics.clear();
         self.restore_active_run_from_snapshot();
         self.pending_approval = self.pending_for_active_session();
         let workspace_id = self.active_workspace_id().map(str::to_string);
@@ -962,12 +963,36 @@ impl DesktopProjection {
         self.pending_model.as_ref().or(self.selected_model.as_ref())
     }
 
-    /// ContextMeter：当前请求估算未知时显示 unavailable / `—`，只用 catalog window。
+    /// ContextMeter：窗口只取 catalog；估算只取匹配 provider/model 的
+    /// 最近一次真实 Provider 请求，不把它说成 Composer 草稿的实时估算。
     pub fn context_meter_label(&self) -> String {
         match self.selected_context_window() {
-            Some(window) => t("composer.context_meter").replace("{}", &window.to_string()),
+            Some(window) => match self.latest_request_estimate() {
+                Some(estimate) => t("composer.context_meter_estimate")
+                    .replacen("{}", &estimate.to_string(), 1)
+                    .replacen("{}", &window.to_string(), 1),
+                None => t("composer.context_meter").replace("{}", &window.to_string()),
+            },
             None => t("composer.context_unavailable").into(),
         }
+    }
+
+    fn latest_request_estimate(&self) -> Option<u64> {
+        let (provider, model) = self.effective_model()?;
+        self.run_diagnostics
+            .iter()
+            .rev()
+            .filter(|diagnostic| diagnostic.code == "context.request_budget")
+            .find_map(|diagnostic| {
+                let details = &diagnostic.details;
+                if details["provider_id"].as_str() != Some(provider.as_str())
+                    || details["model"].as_str() != Some(model.as_str())
+                    || details["estimate_available"].as_bool() != Some(true)
+                {
+                    return None;
+                }
+                details["estimated_input_tokens"].as_u64()
+            })
     }
 
     /// 底栏与 live 页脚默认看当前 Run，空闲回落到时间线最近一轮。

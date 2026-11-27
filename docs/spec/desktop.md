@@ -135,10 +135,10 @@ UI-08（2026-10-23）完成本轮统一复验与覆盖账，修正模型菜单 A
 ## 6. 只读与写入边界
 
 - Changes 的 Files/Summary/DiffView/ActivityPopover 是只读投影；任何 stage/unstage/hunk 都需新增 protocol command、审批语义和 ADR，不得从 UI 直接调用 Git。
-- Resources 只消费 `mcp_list`；无 host query 的“已加载规则”不能伪造占位数据。
+- Resources 以当前会话 live Diagnostic 与已加载 Timeline 历史作为 Run 证据；MCP server / tool 清单仍只消费 `mcp_list`，并标为配置候选，不用连接状态或工具数冒充 Run 已加载内容。无证据时不能伪造占位数据。
 - Settings 高级页只消费 Desktop 已有握手与连接本地事实；不显示 token/token path，不从 socket 推断 data directory/配置 instance，不 shell-out CLI，也不提供实例热切换。
 - Settings About 已按 ADR-051 Accepted 落地：只在当前认证握手声明非空 Host data directory 后显示，原样呈现该路径；缺字段、仅空白字段或断线时隐藏并退回高级。路径不用于文件操作或 endpoint 反推。
-- Composer「+」→「引用项目文件 / 引用图片」打开当前项目 Files；引用状态的文本文件及图片行将 `@"相对路径"` 加入草稿并返回输入框，保留既有正文，不自动发送。中文、空格与引号由 JSON 字符串编码。`@` 引用由 host `expand_at_refs` 解析：文本为独立 Text part，png/jpeg/gif/webp 为头标记 + Image part（8 MiB 上限），模型不支持图片时发网前拒绝；Desktop 不自行读取任意文件。模型菜单明确标注图像 / 搜索能力；搜索是否启用仍取决于 Host 配置。
+- Composer「+」→「引用项目文件」打开当前项目的 `@` 候选；选择文件将 `@"相对路径"` 加入草稿并返回输入框，保留既有正文，不自动发送。Files 中的图片行也可插入同样的相对引用。中文、空格与引号由 JSON 字符串编码。`@` 引用由 host `expand_at_refs` 解析：文本为独立 Text part，png/jpeg/gif/webp 为头标记 + Image part（8 MiB 上限），模型不支持图片时发网前拒绝；Desktop 不自行读取任意文件。模型菜单明确标注图像 / 搜索能力；搜索是否启用仍取决于 Host 配置。
 - Terminal 只发协议命令；Desktop 不持有本机 PTY 服务。首次打开且无终端、无错误时自动创建，关闭面板保留 PTY。直接在输出区输入，Enter、Ctrl-C、Tab、方向键交给 shell，Cmd-V 按 shell 模式粘贴；IME 预编辑位于真实光标处，提交后才发送。没有独立命令草稿、发送按钮或手动尺寸控件。尺寸仅自动匹配视口，关闭标签经 Host 确认后移除；错误就地显示，Policy 拒绝保持 fail-closed。
 
 ## 7. 当前验收合同

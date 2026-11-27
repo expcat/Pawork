@@ -1589,10 +1589,19 @@ impl AppCore {
         Box<dyn std::future::Future<Output = Result<ModelResponseSummary, AppError>> + Send + 'a>,
     > {
         self.chat_turn_with_budget(
-            run_id, session_id, messages, render, cancel, web_search, None, false,
+            run_id,
+            session_id,
+            messages,
+            render,
+            cancel,
+            web_search,
+            None,
+            false,
+            Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn chat_turn_with_budget<'a>(
         &'a self,
         run_id: RunId,
@@ -1603,10 +1612,11 @@ impl AppCore {
         web_search: Option<bool>,
         budget: Option<u64>,
         wait_target_approval: bool,
+        explicit_resources: Vec<pawork_engine::ExplicitResource>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ModelResponseSummary, AppError>> + Send + 'a>,
     > {
-        Box::pin(self.run.chat_turn_with_run_id(
+        Box::pin(self.run.chat_turn_with_run_id_and_resources(
             self,
             run_id,
             session_id,
@@ -1616,6 +1626,7 @@ impl AppCore {
             web_search,
             budget,
             wait_target_approval,
+            explicit_resources,
         ))
     }
 
@@ -1683,6 +1694,7 @@ impl AppCore {
             estimator: Some(self.heuristic.clone()),
             retained_messages: RETAINED_MESSAGES,
             injected_layers: Vec::new(),
+            explicit_resources: Vec::new(),
         }
     }
 
@@ -1938,11 +1950,11 @@ mod tests {
             .compact_session(&session, &sink, CancellationToken::new())
             .await
             .expect("compact");
-        // 重建结果 = [summary] + retained tail(4)。
+        // 重建结果与持久投影同序：retained tail(4) + summary。
         assert_eq!(rebuilt.len(), 5);
         // V1 语义：摘要以 User 角色作为上下文消息提交。
-        assert_eq!(rebuilt[0].role, MessageRole::User);
-        let summary_text: String = rebuilt[0]
+        assert_eq!(rebuilt[4].role, MessageRole::User);
+        let summary_text: String = rebuilt[4]
             .content
             .iter()
             .filter_map(|part| match part {
@@ -1973,7 +1985,7 @@ mod tests {
 
         // 投影替换：早期消息被折叠，事件流保留可重放。
         let after = core.resume_messages(&session).await.expect("after");
-        assert_eq!(after.len(), 5);
+        assert_eq!(after, rebuilt);
         // 投影按 sequence 排序：保留尾部（u2..a3）在前，摘要最后追加。
         assert_eq!(after[0].role, MessageRole::User);
         let summary = after.last().expect("summary");
@@ -2008,9 +2020,7 @@ mod tests {
         core.shutdown().await.expect("shutdown");
     }
 
-    /// R-07：压缩保留集合与重放水位一致——早期 System + 折叠旧轮 +
-    /// 保留尾轮（末轮含工具消息，turn 边界 ≠ count 边界）时，engine
-    /// 重建结果与重开 store 后的投影遵循同一条 count 后缀边界。
+    /// 完整并行工具交互、再次压缩与重启共用相同后缀和顺序；原始账本不变。
     #[tokio::test]
     async fn compact_suffix_matches_projection_after_restart() {
         let (core, dir) = mock_core(vec![
@@ -2019,101 +2029,125 @@ mod tests {
         ])
         .await;
         let session = core.create_session("compact-suffix").await.expect("create");
-        // 直接种子：早期 System + 三轮对话，末轮带工具消息（9 条）。
-        let seeded = [
-            (MessageRole::System, "early system"),
-            (MessageRole::User, "u1"),
-            (MessageRole::Assistant, "a1"),
-            (MessageRole::User, "u2"),
-            (MessageRole::Assistant, "a2"),
-            (MessageRole::User, "u3"),
-            (MessageRole::Assistant, "a3 toolcall"),
-            (MessageRole::Tool, "t3"),
-            (MessageRole::Assistant, "a3 final"),
-        ];
-        for (index, (role, text)) in seeded.iter().enumerate() {
+        let mut seeded = Vec::new();
+        for index in 0..9 {
+            let (role, content) = match index {
+                4 => (
+                    "assistant",
+                    serde_json::json!([
+                        {"type":"tool_call","data":{"id":"c1","name":"read_file","arguments":{"path":"one"},"complete":true}},
+                        {"type":"tool_call","data":{"id":"c2","name":"read_file","arguments":{"path":"two"},"complete":true}}
+                    ]),
+                ),
+                5 | 6 => (
+                    "tool",
+                    serde_json::json!([{"type":"tool_result","data":{
+                        "tool_call_id": if index == 5 { "c1" } else { "c2" },
+                        "is_error": index == 6,
+                        "content":[{"type":"text","data":{"text":"tool fact"}}]
+                    }}]),
+                ),
+                _ => (
+                    if index == 0 { "system" } else { "user" },
+                    serde_json::json!([
+                        {"type":"text","data":{"text":format!("message {index}")}}
+                    ]),
+                ),
+            };
+            let message: Message = serde_json::from_value(serde_json::json!({
+                "id":format!("msg-seed-{index}"), "role":role, "content":content,
+            }))
+            .expect("seed message");
+            seeded.push(message.clone());
             core.store()
                 .expect("store")
                 .append_event(
-                    pawork_storage::session::DEFAULT_BRANCH_ID,
-                    pawork_domain::AgentEventEnvelope::new(
+                    "main",
+                    AgentEventEnvelope::new(
                         pawork_domain::EventId::from(format!("evt-seed-{index}")),
                         session.clone(),
-                        pawork_domain::RunId::from("run-seed"),
+                        RunId::from("run-seed"),
                         pawork_domain::EventSequence::new((index + 1) as u64),
                         Timestamp::now(),
-                        AgentEvent::MessageCommitted {
-                            message: pawork_domain::Message {
-                                id: pawork_domain::MessageId::from(format!("msg-seed-{index}")),
-                                role: role.clone(),
-                                content: vec![ContentPart::Text(pawork_domain::TextContent {
-                                    text: text.to_string(),
-                                })],
-                                metadata: Default::default(),
-                            },
-                        },
+                        AgentEvent::MessageCommitted { message },
                     ),
                 )
                 .await
-                .expect("seed message");
+                .expect("append");
         }
-
+        let before = core
+            .store()
+            .expect("store")
+            .replay_events(&session, 1, usize::MAX)
+            .await
+            .expect("before");
         let sink = RecordingEvents::default();
         let rebuilt = core
             .compact_session(&session, &sink, CancellationToken::new())
             .await
             .expect("compact");
-        let text_of = |message: &pawork_domain::Message| -> String {
-            message
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    ContentPart::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                })
-                .collect()
-        };
-        // engine 重建 = [summary] + 末尾 4 条 count 后缀（u3, a3, t3, a3f）。
-        let rebuilt_texts: Vec<String> = rebuilt.iter().map(|m| text_of(m)).collect();
+        // count 切点在 c1/c2 的结果之间，须退到两次调用之前。
+        assert_eq!(&rebuilt[..5], &seeded[4..]);
+        assert_eq!(rebuilt.len(), 6);
         assert_eq!(
-            rebuilt_texts[1..],
-            ["u3", "a3 toolcall", "t3", "a3 final"],
-            "engine must rebuild from the count suffix: {rebuilt_texts:?}"
+            core.resume_messages(&session).await.expect("resume"),
+            rebuilt
         );
-        assert!(rebuilt_texts[0].contains("folded-history"));
+        let replay = core
+            .store()
+            .expect("store")
+            .replay_events(&session, 1, usize::MAX)
+            .await
+            .expect("replay");
+        assert_eq!(&replay[..before.len()], before.as_slice(), "原事件逐项保持");
+        let recovery_head = replay
+            .iter()
+            .find_map(|event| {
+                matches!(event.payload, AgentEvent::CompactionStarted { .. })
+                    .then_some(event.sequence.value() - 1)
+            })
+            .expect("compaction start");
+        let recovery = core
+            .store()
+            .expect("store")
+            .projection_snapshot_on_branch(
+                &session,
+                &format!("compaction-recovery-main-{recovery_head}"),
+            )
+            .await
+            .expect("recovery");
+        assert_eq!(recovery.messages, seeded);
 
-        // 当前进程投影与 engine 重建同界。
-        let visible = core.resume_messages(&session).await.expect("resume");
-        let visible_texts: Vec<String> = visible.iter().map(|m| text_of(m)).collect();
+        // 增加一轮后再次压缩，旧摘要的内存顺序与事件 sequence 不得分叉。
+        core.chat_turn(
+            &session,
+            vec![user_hello()],
+            &sink,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("next turn");
+        let rebuilt = core
+            .compact_session(&session, &sink, CancellationToken::new())
+            .await
+            .expect("second compact");
         assert_eq!(
-            visible_texts[..4],
-            ["u3", "a3 toolcall", "t3", "a3 final"],
-            "projection must keep the same count suffix: {visible_texts:?}"
+            core.resume_messages(&session).await.expect("resume again"),
+            rebuilt
         );
-        assert!(visible_texts[4].contains("folded-history"));
-        assert!(
-            !visible.iter().any(|m| m.role == MessageRole::System),
-            "early System below the watermark must not survive: {visible_texts:?}"
-        );
-
-        // 重启后（重开 store）仍是同一个保留集合。
         core.shutdown().await.expect("shutdown");
-        let (store, _) = pawork_storage::session::SessionStore::open(dir.path().join("session.db"))
+        let (store, _) = SessionStore::open(dir.path().join("session.db"))
             .await
             .expect("reopen");
-        let visible = store
-            .projection_snapshot(&session)
-            .await
-            .expect("snapshot")
-            .messages;
-        let visible_texts: Vec<String> = visible.iter().map(|m| text_of(m)).collect();
         assert_eq!(
-            visible_texts[..4],
-            ["u3", "a3 toolcall", "t3", "a3 final"],
-            "reopened projection must keep the same suffix: {visible_texts:?}"
+            store
+                .projection_snapshot(&session)
+                .await
+                .expect("snapshot")
+                .messages,
+            rebuilt
         );
-        assert!(visible_texts[4].contains("folded-history"));
-        assert!(!visible.iter().any(|m| m.role == MessageRole::System));
+        store.shutdown().await.expect("shutdown store");
     }
 
     #[test]

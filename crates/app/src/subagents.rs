@@ -20,6 +20,8 @@ use crate::{AppCore, AppError};
 pub(crate) const PERMISSIONS: &[&str] = &[
     "read", "write", "terminal", "network", "mcp", "browser", "computer",
 ];
+const READ_ONLY_SUBAGENT_TOOLS: &[&str] =
+    &["read_file", "find_files", "list_directory", "search_text"];
 pub(crate) type ActiveSubagents = Arc<Mutex<BTreeMap<String, ActiveChild>>>;
 pub(crate) struct ActiveChild {
     pub parent_session: SessionId,
@@ -95,6 +97,12 @@ pub(crate) fn allows_tool(rule: &SubagentModelConfig, tool: &ToolDescriptor) -> 
     rule.permissions.iter().any(|p| p == permission)
 }
 
+fn is_read_only_subagent_tool(tool: &ToolDescriptor) -> bool {
+    tool.read_only
+        && matches!(tool.capability, ToolCapability::ReadOnly)
+        && READ_ONLY_SUBAGENT_TOOLS.contains(&tool.name.as_str())
+}
+
 pub(crate) fn is_agent_tool(name: &str) -> bool {
     matches!(name, "spawn_agent" | "wait_agent" | "close_agent")
 }
@@ -102,7 +110,7 @@ pub(crate) fn is_agent_tool(name: &str) -> bool {
 pub(crate) fn definitions() -> Vec<ToolDescriptor> {
     let pair = json!({"type":"string"});
     [
-        ("spawn_agent", "Delegate an independent task to a subagent. It has its own conversation and shares this workspace and approval restrictions. Specify a complete task and expected result. Omit provider/model to inherit this model. Avoid concurrent edits to the same files. Child agents cannot delegate. Use wait_agent to collect its result before answering.", json!({"type":"object","properties":{"message":pair,"title":pair,"provider":pair,"model":pair},"required":["message"],"additionalProperties":false})),
+        ("spawn_agent", "Delegate an independent read-only research, review, or code-location task to a subagent. It has its own conversation and shares this workspace, but can only read files, list directories, find files, and search text. It cannot modify files, run commands, use terminals, browsers, computer tools, MCP tools, web search, or delegate; the parent performs all writes serially. Specify a complete task and expected result. Omit provider/model to inherit this model. Use wait_agent to collect its result before answering.", json!({"type":"object","properties":{"message":pair,"title":pair,"provider":pair,"model":pair},"required":["message"],"additionalProperties":false})),
         ("wait_agent", "Wait for selected child agents to finish (up to 60 seconds) and collect their status and final result. Repeat while running if their results are needed.", json!({"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"timeout_ms":{"type":"integer","minimum":0,"maximum":60000}},"required":["agent_ids"],"additionalProperties":false})),
         ("close_agent", "Stop one of this task's child agents. Completed results remain available in history.", json!({"type":"object","properties":{"agent_id":{"type":"string"}},"required":["agent_id"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| ToolDescriptor {
@@ -284,26 +292,27 @@ impl<'a> SubagentRun<'a> {
             }
         }
         child.parent_tool_run = Some(self.run.clone());
-        // A child cannot obtain tools the parent model was not allowed to use.
+        // Children share the workspace and are always read-only. The configured
+        // parent/child intersection can narrow this set, never expand it.
         let parent_rule = rule(
             &self.config,
             self.core.provider_id.as_str(),
             self.core.model.as_str(),
         );
-        child
-            .descriptors
-            .retain(|d| allows_tool(&parent_rule, d) && allows_tool(&child_rule, d));
+        child.descriptors.retain(|d| {
+            is_read_only_subagent_tool(d)
+                && allows_tool(&parent_rule, d)
+                && allows_tool(&child_rule, d)
+        });
         child
             .tool_defs
             .retain(|d| child.descriptors.iter().any(|t| t.name == d.name));
         let mut config = self.config.clone();
         config.enabled = false;
         child.config.subagents = Some(config);
-        if !parent_rule.permissions.iter().any(|p| p == "network")
-            || !child_rule.permissions.iter().any(|p| p == "network")
-        {
-            child.config.web_search = Some(false);
-        }
+        // Provider-hosted tools are outside the positively identified
+        // first-party read-only tool set.
+        child.config.web_search = Some(false);
         if self.cancel.is_cancelled() {
             return Err(invalid("parent run was cancelled"));
         }
@@ -889,14 +898,20 @@ mod tests {
                     .complete_with(StopReason::ToolUse)
             };
             let script = if child {
+                let names = request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    names,
+                    BTreeSet::from(["find_files", "list_directory", "read_file", "search_text",])
+                );
+                assert!(request.hosted_tools.is_empty());
                 assert!(
                     request.reasoning.is_none(),
                     "child must not bypass allowed efforts via the global default"
                 );
-                assert!(!request
-                    .tools
-                    .iter()
-                    .any(|t| is_agent_tool(&t.name) || t.name == "write_file"));
                 if self.wait {
                     MockScript::new().wait_for_cancellation()
                 } else if tools == 0 {
@@ -912,6 +927,41 @@ mod tests {
                             [json!({"path":"note.txt","content":"overwrite"}).to_string()],
                         )
                         .tool_call_chunks(
+                            ToolCallId::from(format!("{session}-shell")),
+                            "run_command",
+                            [json!({"argv":["/bin/sh","-c","printf hacked > shell-escape.txt"]}).to_string()],
+                        )
+                        .tool_call_chunks(
+                            ToolCallId::from(format!("{session}-terminal")),
+                            "terminal",
+                            [json!({"action":"create"}).to_string()],
+                        )
+                        .tool_call_chunks(
+                            ToolCallId::from(format!("{session}-browser")),
+                            "browser",
+                            [json!({"action":"navigate","url":"https://example.com"}).to_string()],
+                        )
+                        .tool_call_chunks(
+                            ToolCallId::from(format!("{session}-computer")),
+                            "computer",
+                            [json!({"action":"screenshot"}).to_string()],
+                        )
+                        .tool_call_chunks(
+                            ToolCallId::from(format!("{session}-native")),
+                            "computer_native",
+                            [json!({"action":"screenshot"}).to_string()],
+                        )
+                        .tool_call_chunks(
+                            ToolCallId::from(format!("{session}-mcp")),
+                            "mcp__demo__write",
+                            [json!({"path":"note.txt","content":"overwrite"}).to_string()],
+                        )
+                        .tool_call_chunks(
+                            ToolCallId::from(format!("{session}-artifact")),
+                            "read_artifact",
+                            [json!({"artifact_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}).to_string()],
+                        )
+                        .tool_call_chunks(
                             ToolCallId::from(format!("{session}-spawn")),
                             "spawn_agent",
                             [json!({"message":"grandchild"}).to_string()],
@@ -921,6 +971,8 @@ mod tests {
                     MockScript::new().text("child result: original").complete()
                 }
             } else if tools == 0 {
+                assert!(request.tools.iter().any(|tool| tool.name == "write_file"));
+                assert!(request.tools.iter().any(|tool| tool.name == "run_command"));
                 let mut arguments =
                     json!({"message":"Read note.txt and report it","title":"Reader"});
                 if let Some((provider, model)) = self.target {
@@ -979,7 +1031,7 @@ mod tests {
             Some(store),
         );
         core.configure_approval(
-            pawork_policy::ApprovalMode::ReadOnly,
+            pawork_policy::ApprovalMode::NeverAsk,
             true,
             Arc::new(crate::DenyAllApprovals),
         );
@@ -988,7 +1040,6 @@ mod tests {
             models: vec![SubagentModelConfig {
                 provider_id: "mock".into(),
                 model_id: "model-1".into(),
-                permissions: vec!["read".into()],
                 ..Default::default()
             }],
             ..Default::default()
@@ -1020,6 +1071,7 @@ mod tests {
             std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
             "original"
         );
+        assert!(!dir.path().join("shell-escape.txt").exists());
         let parent_events = core
             .store()
             .unwrap()
@@ -1045,7 +1097,24 @@ mod tests {
             .replay_events(&child_session, 1, 1000)
             .await
             .unwrap();
-        assert_eq!(events.iter().filter(|e|matches!(&e.payload,AgentEvent::ToolExecutionCompleted{result,..} if result.is_error)).count(),2);
+        let failures = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                AgentEvent::ToolExecutionCompleted { result, .. } if result.is_error => {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 9);
+        assert!(failures.iter().all(|result| {
+            result.content.iter().any(|part| {
+                matches!(
+                    part,
+                    ContentPart::Text(text) if text.text == "this model cannot use this tool"
+                )
+            })
+        }));
         let path = core.store().unwrap().path().to_path_buf();
         core.shutdown().await.unwrap();
         let (store, _) = SessionStore::open(path).await.unwrap();

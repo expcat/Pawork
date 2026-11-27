@@ -43,6 +43,12 @@ pub enum ControllerEvent {
         operation: FileOperation,
         result: Result<serde_json::Value, String>,
     },
+    ComposerAtResult {
+        workspace_id: String,
+        path: String,
+        epoch: u64,
+        result: Result<serde_json::Value, String>,
+    },
     BrowserRequest {
         session_id: String,
         run_id: String,

@@ -8,8 +8,8 @@ use pawork_domain::{
     AgentEvent, AgentEventEnvelope, ApprovalDecision, ArtifactId, ArtifactReference,
     CancellationToken, CheckpointId, ContentPart, ErrorCategory, ErrorContext, EventId,
     EventSequence, ImageContent, ImageSource, Message, MessageId, MessageRole, ModelId, ProviderId,
-    RequestId, RunId, SessionId, StopReason, TextContent, Timestamp, TokenUsage, ToolCallId,
-    WorkspaceId,
+    RequestId, RunId, SessionId, StopReason, TextContent, Timestamp, TokenUsage, ToolCallContent,
+    ToolCallId, ToolResultContent, WorkspaceId,
 };
 use pawork_domain::{
     AgentTool, CanonicalModelRequest, ModelProvider, ModelResponseSummary, ProviderError,
@@ -21,8 +21,8 @@ use pawork_testkit::{MockProvider, MockScript, MockTool};
 use crate::appender::ToolCallResult;
 use crate::assemble_request_with_tools;
 use crate::context::{
-    AutoCompactionReason, ContextBudget, ContextLimits, HeuristicEstimator, InjectedLayer,
-    TokenEstimator, ToolSchema, TurnContext,
+    AutoCompactionReason, ContextBudget, ContextLimits, ExplicitResource, HeuristicEstimator,
+    InjectedLayer, TokenEstimator, ToolSchema, TurnContext,
 };
 use crate::event::{AgentEventSink, EngineError, LoopEventEmitter};
 use crate::session_turn::SessionTurn;
@@ -327,6 +327,45 @@ fn numbered_messages(count: usize, body: &str) -> Vec<Message> {
         .collect()
 }
 
+fn compaction_tool_exchange() -> [Message; 2] {
+    let mut call = user_text("call-message", "");
+    call.role = MessageRole::Assistant;
+    call.content = vec![ContentPart::ToolCall(ToolCallContent {
+        id: "read-call".into(),
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "handoff.txt"}),
+        raw_arguments: None,
+        complete: true,
+    })];
+    let mut result = user_text("result-message", "");
+    result.role = MessageRole::Tool;
+    result.content = vec![ContentPart::ToolResult(ToolResultContent {
+        tool_call_id: "read-call".into(),
+        tool_name: Some("read_file".into()),
+        is_error: false,
+        content: vec![
+            ContentPart::Text(TextContent {
+                text: "selected=amber\nacceptance=R1-ORCHID-731\npending=write continuation.txt"
+                    .into(),
+            }),
+            ContentPart::Image(ImageContent {
+                source: ImageSource::Base64("DO_NOT_COPY_IMAGE_PAYLOAD".into()),
+                media_type: "image/png".into(),
+                alt_text: None,
+            }),
+        ],
+        artifacts: vec![ArtifactReference {
+            id: "artifact-evidence".into(),
+            media_type: "text/plain".into(),
+            byte_length: 80,
+            content_hash: None,
+            label: None,
+        }],
+        metadata: Default::default(),
+    })];
+    [call, result]
+}
+
 fn request_with_messages(messages: Vec<Message>) -> CanonicalModelRequest {
     assemble_request_with_tools(
         RequestId::from("request-1"),
@@ -349,6 +388,7 @@ fn turn_context(
         estimator: Some(Arc::new(HeuristicEstimator::default())),
         retained_messages,
         injected_layers: Vec::new(),
+        explicit_resources: Vec::new(),
     }
 }
 
@@ -1868,10 +1908,15 @@ async fn injected_layers_prepend_system_and_emit_diagnostic() {
         resource_id: "AGENTS.md".into(),
         content: "所有回答以『收到』开头".into(),
     }];
+    context.explicit_resources = vec![ExplicitResource {
+        kind: "file".into(),
+        resource_id: "docs/input.md".into(),
+        status: "truncated".into(),
+    }];
 
     run_session(
         &provider,
-        sample_request(Vec::new()),
+        sample_request(vec![echo_tool_def()]),
         sample_turn(),
         &sink,
         CancellationToken::new(),
@@ -1888,12 +1933,49 @@ async fn injected_layers_prepend_system_and_emit_diagnostic() {
         .snapshot()
         .into_iter()
         .find_map(|envelope| match envelope.payload {
-            AgentEvent::Diagnostic { code, details } => Some((code, details)),
+            AgentEvent::Diagnostic { code, details } if code == "resources.injected" => {
+                Some((code, details))
+            }
             _ => None,
         })
         .expect("resources diagnostic");
     assert_eq!(diagnostic.0, "resources.injected");
     assert_eq!(diagnostic.1["layers"][0]["resource_id"], "AGENTS.md");
+
+    let budget = sink
+        .snapshot()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            AgentEvent::Diagnostic { code, details } if code == "context.request_budget" => {
+                Some(details)
+            }
+            _ => None,
+        })
+        .expect("request budget diagnostic");
+    assert!(budget["system_prompt_tokens"].as_u64().unwrap() > 0);
+    assert!(budget["tool_schema_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(budget["tool_result_tokens"], 0);
+    assert_eq!(budget["estimate_available"], true);
+    assert_eq!(budget["provider_id"], "mock");
+    assert_eq!(budget["model"], "model-1");
+    assert_eq!(budget["tool_names"], serde_json::json!(["echo"]));
+    assert_eq!(
+        budget["estimated_input_tokens"].as_u64().unwrap(),
+        prepared_tokens(&budget)
+    );
+
+    let explicit = sink
+        .snapshot()
+        .into_iter()
+        .find_map(|envelope| match envelope.payload {
+            AgentEvent::Diagnostic { code, details } if code == "resources.explicit_files" => {
+                Some(details)
+            }
+            _ => None,
+        })
+        .expect("explicit resource diagnostic");
+    assert_eq!(explicit["files"][0]["resource_id"], "docs/input.md");
+    assert_eq!(explicit["files"][0]["status"], "truncated");
 
     let request = &provider.requests()[0];
     assert_eq!(request.messages[0].role, MessageRole::System);
@@ -1909,11 +1991,23 @@ async fn injected_layers_prepend_system_and_emit_diagnostic() {
     );
 }
 
+fn prepared_tokens(details: &serde_json::Value) -> u64 {
+    [
+        "system_prompt_tokens",
+        "tool_schema_tokens",
+        "history_tokens",
+    ]
+    .into_iter()
+    .map(|key| details[key].as_u64().unwrap())
+    .sum::<u64>()
+        + 3
+}
+
 #[tokio::test]
 async fn soft_limit_compaction_summarizes_and_rebuilds_history() {
     let provider = RecordingProvider::new(MockProvider::sequence(vec![
         MockScript::new()
-            .text("summary of earlier work")
+            .text("selected=amber; acceptance=R1-ORCHID-731; pending=write continuation.txt")
             .usage(TokenUsage {
                 input_tokens: 111,
                 output_tokens: 222,
@@ -1930,6 +2024,7 @@ async fn soft_limit_compaction_summarizes_and_rebuilds_history() {
         &provider,
         {
             let mut request = request_with_messages(numbered_messages(6, "with some body"));
+            request.messages.splice(1..3, compaction_tool_exchange());
             request.session_id = Some(SessionId::from("stale-session"));
             request
         },
@@ -1966,7 +2061,19 @@ async fn soft_limit_compaction_summarizes_and_rebuilds_history() {
         .position(|name| *name == "CompactionCompleted")
         .expect("CompactionCompleted");
     assert!(summary_commit.0 < completed);
-    assert!(!types.contains(&"Diagnostic"));
+    let diagnostic = sink
+        .snapshot()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            AgentEvent::Diagnostic { code, details } if code == "context.compaction_summary" => {
+                Some(details)
+            }
+            _ => None,
+        })
+        .expect("summary diagnostics");
+    assert_eq!(diagnostic["status"], "model");
+    assert_eq!(diagnostic["usage"]["input_tokens"], 111);
+    assert_eq!(diagnostic["usage"]["output_tokens"], 222);
 
     let completed = sink
         .snapshot()
@@ -1997,22 +2104,42 @@ async fn soft_limit_compaction_summarizes_and_rebuilds_history() {
         .iter()
         .all(|request| request.session_id.as_ref() == Some(&sample_turn().session_id)));
     assert_eq!(requests.len(), 2);
-    // 摘要请求：无 tools，单条 User 指令 + 被压缩区间文本。
+    // 只有 System 指令可信；工具事实及真实引用进入单独的历史材料。
     assert!(requests[0].tools.is_empty());
-    assert_eq!(requests[0].messages.len(), 1);
-    assert!(matches!(&requests[0].messages[0].content[0],
+    assert_eq!(requests[0].messages.len(), 2);
+    assert_eq!(requests[0].messages[0].role, MessageRole::System);
+    let ContentPart::Text(material) = &requests[0].messages[1].content[0] else {
+        panic!("text")
+    };
+    for fact in [
+        "selected=amber",
+        "R1-ORCHID-731",
+        "read_file",
+        "handoff.txt",
+        "status=success",
+        "artifact-evidence",
+        "image/png",
+    ] {
+        assert!(
+            material.text.contains(fact),
+            "missing {fact}: {}",
+            material.text
+        );
+    }
+    assert!(!material.text.contains("DO_NOT_COPY_IMAGE_PAYLOAD"));
+    assert!(matches!(&requests[0].messages[1].content[0],
         ContentPart::Text(text) if text.text.contains("turn 0: with some body")));
-    // 后续主请求以 summary 开头，保留最近 2 条。
+    // 后续主请求与持久事件同序：尾部 + summary。
     assert_eq!(requests[1].messages.len(), 3);
-    assert_eq!(requests[1].messages[0].id, completed.0);
-    assert_eq!(requests[1].messages[0].role, MessageRole::User);
-    assert!(matches!(&requests[1].messages[0].content[0],
-        ContentPart::Text(text) if text.text == "summary of earlier work"));
-    assert!(requests[1].messages[1]
+    assert_eq!(requests[1].messages[2].id, completed.0);
+    assert_eq!(requests[1].messages[2].role, MessageRole::User);
+    assert!(matches!(&requests[1].messages[2].content[0],
+        ContentPart::Text(text) if text.text.contains("R1-ORCHID-731")));
+    assert!(requests[1].messages[0]
         .id
         .as_str()
         .contains("msg-history-4"));
-    assert!(requests[1].messages[2]
+    assert!(requests[1].messages[1]
         .id
         .as_str()
         .contains("msg-history-5"));
@@ -2161,6 +2288,40 @@ async fn hard_limit_truncates_oldest_with_diagnostic_and_refreshed_estimate() {
     // ContextPrepared 重发反映截断后值；首条反映截断前。
     assert_eq!(context_prepared_events(&sink), vec![(11, 1060), (3, 220)]);
     assert!(!sink.types().contains(&"CompactionStarted"));
+
+    // 切掉调用便已满足预算时仍须一起切掉结果；保留尾部命中结果则回退到调用前。
+    for retain in [1, 2] {
+        let mut history = vec![user_text("old", "old")];
+        history.extend(compaction_tool_exchange());
+        history.push(user_text("latest", "continue"));
+        let provider = RecordingProvider::new(MockProvider::sequence(vec![MockScript::new()
+            .text("ok")
+            .complete()]));
+        let sink = RecordingEvents::default();
+        let budget = estimate_request_tokens(&request_with_messages(history[2..].to_vec()));
+        run_session(
+            &provider,
+            request_with_messages(history.clone()),
+            sample_turn(),
+            &sink,
+            CancellationToken::new(),
+            &ctx,
+            DEFAULT_MAX_TOOL_ROUNDS,
+            turn_context(
+                ContextBudget::from_context_window(budget, 0, 0),
+                None,
+                retain,
+            ),
+        )
+        .await
+        .expect("whole interaction truncation");
+        let expected = if retain == 1 {
+            &history[3..]
+        } else {
+            &history[1..]
+        };
+        assert_eq!(provider.requests()[0].messages, expected);
+    }
 }
 
 #[tokio::test]
@@ -2354,7 +2515,9 @@ async fn manual_compaction_emits_events_and_returns_rebuilt_messages() {
     let provider = RecordingProvider::new(MockProvider::sequence(vec![MockScript::new()
         .text("manual summary")
         .complete()]));
-    let messages = numbered_messages(5, "manual body");
+    let mut messages = numbered_messages(2, "manual body");
+    messages.extend(compaction_tool_exchange());
+    messages.push(user_text("latest", "continue"));
     let ctx = TestContext::new(Vec::new());
     let sink = RecordingEvents::default();
 
@@ -2374,17 +2537,17 @@ async fn manual_compaction_emits_events_and_returns_rebuilt_messages() {
     .await
     .expect("manual compaction");
 
-    assert_eq!(rebuilt.len(), 3);
-    assert_eq!(rebuilt[0].role, MessageRole::User);
-    assert!(matches!(&rebuilt[0].content[0],
-        ContentPart::Text(text) if text.text == "manual summary"));
-    assert_eq!(rebuilt[1], messages[3]);
-    assert_eq!(rebuilt[2], messages[4]);
+    assert_eq!(rebuilt.len(), 4);
+    assert_eq!(rebuilt[3].role, MessageRole::User);
+    assert!(matches!(&rebuilt[3].content[0],
+        ContentPart::Text(text) if text.text.contains("manual summary")));
+    assert_eq!(rebuilt[..3], messages[2..]);
 
     // 不是 run：没有 RunStarted / RunCancelled / ContextPrepared。
     assert_eq!(
         sink.types(),
         vec![
+            "Diagnostic",
             "CompactionStarted",
             "MessageCommitted.user",
             "CompactionCompleted"
@@ -2406,7 +2569,7 @@ async fn manual_compaction_emits_events_and_returns_rebuilt_messages() {
             _ => None,
         })
         .expect("CompactionCompleted");
-    assert_eq!(rebuilt[0].id, completed);
+    assert_eq!(rebuilt[3].id, completed);
 }
 
 #[tokio::test]
@@ -2430,6 +2593,96 @@ async fn manual_compaction_rejects_when_nothing_to_compact() {
     assert!(matches!(error, EngineError::Sink(_)));
     assert!(provider.requests().is_empty());
     assert!(sink.snapshot().is_empty());
+
+    let mut pending = vec![compaction_tool_exchange()[0].clone()];
+    pending.extend(numbered_messages(5, "waiting for result"));
+    assert!(run_manual_compaction(
+        &provider,
+        request_with_messages(pending),
+        sample_turn(),
+        &sink,
+        CancellationToken::new(),
+        &ctx,
+        TurnContext::default()
+    )
+    .await
+    .is_err());
+    assert!(provider.requests().is_empty(), "未闭合工具交互不得压缩");
+    assert!(sink.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn manual_compaction_fallback_is_bounded_and_observable() {
+    for (script, reason) in [
+        (
+            MockScript::new()
+                .usage(TokenUsage {
+                    input_tokens: 123,
+                    ..Default::default()
+                })
+                .text("partial output must be discarded")
+                .fail(ProviderError::new(
+                    pawork_domain::ProviderErrorKind::Network,
+                    "PRIVATE_ERROR_BODY",
+                )),
+            "provider_error",
+        ),
+        (MockScript::new().complete(), "empty_response"),
+    ] {
+        let provider = RecordingProvider::new(MockProvider::sequence(vec![script]));
+        let ctx = TestContext::new(Vec::new());
+        let sink = RecordingEvents::default();
+        let mut messages = vec![user_text(
+            "constraint",
+            &format!("Do not change defaults. {}", "x".repeat(50_000)),
+        )];
+        let mut exchange = compaction_tool_exchange();
+        if let ContentPart::ToolResult(result) = &mut exchange[1].content[0] {
+            result.is_error = true;
+        }
+        messages.extend(exchange);
+        messages.extend(numbered_messages(2, "continue later"));
+        let rebuilt = run_manual_compaction(
+            &provider,
+            request_with_messages(messages),
+            sample_turn(),
+            &sink,
+            CancellationToken::new(),
+            &ctx,
+            TurnContext {
+                retained_messages: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("honest fallback");
+        let ContentPart::Text(summary) = &rebuilt.last().expect("summary").content[0] else {
+            panic!("text")
+        };
+        assert!(summary.text.chars().count() <= 8_192 + 80);
+        for fact in [
+            "压缩降级",
+            reason,
+            "可能丢失事实",
+            "R1-ORCHID-731",
+            "status=error",
+            "artifact-evidence",
+        ] {
+            assert!(summary.text.contains(fact), "missing {fact}");
+        }
+        assert!(!summary.text.contains("partial output"));
+        let AgentEvent::Diagnostic { details, .. } = &sink.snapshot()[0].payload else {
+            panic!("diagnostic")
+        };
+        assert_eq!(details["status"], "fallback");
+        assert_eq!(details["fallback_reason"], reason);
+        assert_eq!(details["input_preview_truncated"], true);
+        assert!(details["max_input_tokens"].is_null(), "未知窗口不能编造");
+        assert!(!details.to_string().contains("PRIVATE_ERROR_BODY"));
+        if reason == "provider_error" {
+            assert_eq!(details["usage"]["input_tokens"], 123);
+        }
+    }
 }
 
 #[tokio::test]
@@ -2496,10 +2749,13 @@ async fn manual_compaction_cancelled_summary_is_not_degraded() {
         .expect_err("cancelled compaction must fail");
 
     assert!(error.is_cancelled(), "应为取消错误，实际 {error:?}");
-    assert!(
-        sink.snapshot().is_empty(),
-        "取消摘要后不得产生 CompactionStarted/MessageCommitted/CompactionCompleted"
+    assert_eq!(
+        sink.types(),
+        vec!["Diagnostic"],
+        "取消只允许安全用量诊断，不提交压缩"
     );
+    assert!(matches!(&sink.snapshot()[0].payload,
+        AgentEvent::Diagnostic { details, .. } if details["status"] == "cancelled"));
 }
 
 #[tokio::test]

@@ -309,6 +309,15 @@ impl AppView {
         if let Some(reason) = &self.changes.stale_reason {
             description.push_str(&format!(" · stale · {reason}"));
         }
+        if self.changes.tab == ChangesTab::Summary
+            && matches!(
+                self.changes.fetch,
+                ChangesFetch::Ready | ChangesFetch::Fetching
+            )
+        {
+            description.push_str(" · ");
+            description.push_str(t("changes.checkpoint_scope"));
+        }
         let mut changes = AxNode::new("changes", AxRole::Group, t("inspector.tab_changes"), frame)
             .description(description);
         let rect = |id: &str| {
@@ -470,7 +479,7 @@ impl AppView {
             ResourcesFetch::Ready => format!("ready · {} servers", self.resources.servers.len()),
             ResourcesFetch::Failed(reason) => format!("failed · {reason}"),
         };
-        let mut description = format!("Host MCP servers · {state}");
+        let mut description = format!("Run evidence and configured MCP candidates · {state}");
         if let Some(reason) = &self.resources.stale_reason {
             description.push_str(&format!(" · stale · {reason}"));
         }
@@ -506,6 +515,46 @@ impl AppView {
         let Some(bounds) = panel_layout_rect(&self.resources.scroll, frame) else {
             return resources;
         };
+        for run_id in self.projection.evidence_run_ids() {
+            let section_id = crate::ui::resources::resources_run_section_id(&run_id);
+            let evidence = crate::ui::resources::run_evidence_view(&self.projection, &run_id);
+            if let Some(row) = rect(&section_id, bounds) {
+                let value = evidence
+                    .sections()
+                    .into_iter()
+                    .map(|(label, value)| format!("{label}: {value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut section =
+                    AxNode::new(section_id, AxRole::Group, evidence.title(), row).value(value);
+                let reveal_id = crate::ui::resources::resources_reveal_run_id(&run_id);
+                if let Some(button) = rect(&reveal_id, bounds) {
+                    section = section.child(
+                        AxNode::new(
+                            reveal_id.clone(),
+                            AxRole::Button,
+                            t("resources.reveal_run"),
+                            button,
+                        )
+                        .enabled(
+                            crate::ui::resources::run_timeline_target(&self.projection, &run_id)
+                                .is_some(),
+                        )
+                        .focused(
+                            self.open_menu.is_none()
+                                && self
+                                    .resources
+                                    .run_focus
+                                    .get(&reveal_id)
+                                    .is_some_and(|focus| focus.is_focused(window)),
+                        )
+                        .action(AxAction::Press)
+                        .action(AxAction::Focus),
+                    );
+                }
+                resources = resources.child(section);
+            }
+        }
         let mut list = AxNode::new(
             "mcp-server-list",
             AxRole::List,

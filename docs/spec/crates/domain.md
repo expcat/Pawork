@@ -20,7 +20,7 @@
 | `src/video_generation.rs` | ~30 | `VideoGenerationModel` / `VideoGenerationTask` / `VideoTaskStatus`：异步文生视频纯数据，providers 与 gateway 共用 |
 | `src/ids.rs` | ~140 | `string_id!` 宏生成 37 个 String newtype ID（基础 27 个：`SessionId` / `RunId` / `WorkspaceId` / `EventId` / `ToolCallId` / `ProviderId` / `ProtectedBlobRef`…；Phase 16 追加 10 个：`PlanId` / `GoalId` / `BackgroundTaskId` / `AutomationId` / `MonitorId` / `MemoryId` / `ReviewSessionId` 等）；`Timestamp`（Unix epoch 毫秒，u64；`now()` 取 `SystemTime` 毫秒，时钟回绕为 0） |
 | `src/events.rs` | ~510 | `CURRENT_SCHEMA_VERSION = 1`、`EventSequence`、`AgentEventEnvelope`（含 `validate_after` 顺序校验、`with_parent`）、`AgentEvent` 32 变体、`ApprovalDecision`、`ToolOutputStream`、`EventOrderError`、`ProviderTranscriptContinuation` |
-| `src/message.rs` | ~300 | `Message` / `MessageRole`（System/User/Assistant/Tool）/ `ContentPart` 8 变体、`ToolResultContent`、`ArtifactReference`、`MessageMetadata`、`TokenUsage`、`Cost`（微单位整数）、`StopReason` 8 变体 |
+| `src/message.rs` | ~330 | `Message` / `MessageRole`（System/User/Assistant/Tool）/ `ContentPart` 8 变体、`ToolResultContent`、`ArtifactReference`、`MessageMetadata`、`TokenUsage`、`Cost`（微单位整数）、`StopReason` 8 变体 |
 | `src/provider_api.rs` | ~1010 | `CanonicalModelRequest` 及子结构（`ToolDefinition` / `HostedToolRequest` / `ExtensionToolRequest` / `ToolChoice` / `ThinkingConfig` / `ResponseFormat` / `PromptCachePreference` / `RequestBudget`）、`ProviderStreamEvent` 14 变体、trait `ModelProvider` / `ProviderEventSink`、`ModelResponseSummary`、`ResolvedCredential` / `CredentialKind`、`ProviderError` / `ProviderErrorKind` 15 变体、`ModelDefinition` / `ModelCapabilities`（v1 布尔 + P15-8 v2 字段）、`ModelPurpose`（ADR-064 canonical 用途词汇：text / image_input / image_output / video_input / web_search，snake_case wire 名 + `as_wire_name` / `from_wire_name` / `ALL`）、`ModelTransport`、能力协商类型（`CapabilityRequirements` / `ResolvedCapabilities` / `CapabilityFallback` / `ReasoningStateDescriptor` / `ReasoningStateCapability` / `ReasoningConfig`）、`clamp_effort_to_thinking_level`、映射错误（`ServerToolMappingError` / `ReasoningMappingError`） |
 | `src/tool.rs` | ~380 | Canonical Tool v2：`ToolKind` 3 位点、`ContinuationMode` 2 模式、`ToolCapabilityTag` 14 变体及 `capability_key()`（稳定 `tool:PascalCase` wire key）、`ToolHosting` 3 变体、`ToolCapability` 7 调度分类、`ToolDescriptor`（含 `has_consistent_hosting`） |
 | `src/tool_api.rs` | ~250 | trait `AgentTool` / `ToolEventSink`、`ToolRequest`、`ToolExecutionContext`（`workspace_id` + 相对 `working_directory`）、`ToolResult`、`ToolStreamEvent`（OutputDelta / Progress / ArtifactAvailable）、`ToolOutputChannel`、`ToolError` / `ToolErrorKind`（含 `NotLocallyExecutable`） |
@@ -97,6 +97,8 @@
 - 能力面：`ModelDefinition{id, display_name, context_window_tokens, max_output_tokens, capabilities}`；`ModelCapabilities` v1 布尔基线（text / image_input / tool_calls / parallel_tool_calls / thinking / structured_output / prompt_cache）+ v2 字段（CAP-PROBE 2026-09-23 增 `image_output`（模型可生成图像输出，目录声明维度）、`transport: ModelTransport`、`hosted_tool_tags: BTreeSet<ToolCapabilityTag>`、`citations`、`reasoning: ReasoningStateCapability`、ADR-063 `supported_efforts: Option<Vec<ReasoningEffort>>`——None 缺键不约束、present 取交集），v2 全部 `#[serde(default)]` fail-closed；`ModelTransport`（Responses / Messages / ChatCompletions 默认，`is_modern()`）；协商输入 `CapabilityRequirements`（VISION-1 起增 `image_input`：请求消息含图片内容时置位）→ 输出 `ResolvedCapabilities`（不变量 `requested == supported ∪ unsupported`，逐项 `CapabilityFallback` 记录 ClientTool / LegacyTransport / ClampedEffort / Reject 原因）。
 
 API 1.24：`VideoContent {url, media_type}` 只表示远程 HTTP(S) 引用，纯语法校验拒绝内嵌凭据、空主机、控制字符、file/data 与非视频 MIME；实际 URL/endpoint 校验由 Provider 补齐。`ModelCapabilities.video_input` 与 `CapabilityRequirements.video_input` 缺省 false，不能由图片能力推导。`GoalEvent::Created` 附加可选 `budget_tokens/max_runs`，`Resumed` 附加可选 `max_runs`，旧事件缺省保持可反序列化。新增 golden 为 `video_content.json` 与 `goal_budget.json`，用户确认的契约范围见 [协议 Spec](protocol.md) API 1.24 节。
+
+`tool_interaction_boundaries(messages: impl IntoIterator<Item = &Message>) -> Vec<usize>`：纯函数，返回含 0 的闭合消息切点；按 ToolCallId 匹配顶层调用/结果，同条消息的并行调用全部取得结果才闭合，未完成尾组没有结束切点。供 Engine 压缩/硬截断与 Storage retention 共用；不改变 Message、事件、快照或序列化形状。
 
 ### 3.4 Tool 契约
 
@@ -207,6 +209,8 @@ ADR-057：`CanonicalModelRequest` 增加可选 `session_id: Option<SessionId>`�
 | `src/provider_hints.rs` tests | 键语法、键长 128B 边界、冻结映射；值 64KiB 上限由 storage `provider_hints_namespace_enforces_secret_size_and_shape_limits` 用同一常量拒绝超大 hint |
 | `src/degrade.rs` tests | `degrade.*` code 逐字 pin、sink 分流表、`to_agent_event` details 合并 |
 | 其余内嵌 tests（`reasoning` / `server_tool` / `tool_api` / `workflow`） | effort serde 名与降档、`ServerToolEvent` 往返与 `type_name` 稳定、`ToolError` 分类映射、Phase 16 载荷 serde 往返 |
+
+`tool_interaction_boundaries` 由 Engine 的手动压缩/硬截断与 App 的重启恢复现有回归覆盖（含并行结果分条提交、未完成尾组）。
 
 默认验证命令：`cargo test -p pawork-domain --offline --lib --tests`。
 

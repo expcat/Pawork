@@ -2187,8 +2187,173 @@ fn context_meter_uses_catalog_window_and_stays_honest() {
     }]);
     projection.set_pending_model("glm-coding".into(), "glm-4.7".into());
     assert_eq!(projection.context_meter_label(), "Context · — / 200000");
+    projection.run_diagnostics.push(RunDiagnostic {
+        sequence: 1,
+        event_id: "budget-1".into(),
+        code: "context.request_budget".into(),
+        details: json!({
+            "provider_id": "glm-coding",
+            "model": "glm-4.7",
+            "estimated_input_tokens": 12_345,
+            "estimate_available": true
+        }),
+        run_id: Some("run-1".into()),
+    });
+    assert_eq!(
+        projection.context_meter_label(),
+        "Last request · 12345 / 200000"
+    );
+    projection.run_diagnostics.push(RunDiagnostic {
+        sequence: 2,
+        event_id: "budget-other-model".into(),
+        code: "context.request_budget".into(),
+        details: json!({
+            "provider_id": "glm-coding",
+            "model": "other",
+            "estimated_input_tokens": 99_999,
+            "estimate_available": true
+        }),
+        run_id: Some("run-2".into()),
+    });
+    assert_eq!(
+        projection.context_meter_label(),
+        "Last request · 12345 / 200000"
+    );
     projection.models[0].context_window_tokens = Some(0);
     assert_eq!(projection.context_meter_label(), "Context · unavailable");
+}
+
+#[test]
+fn run_diagnostics_join_live_history_and_goal_without_active_run_guessing() {
+    let mut projection = DesktopProjection::default();
+    projection.select_session("s-1");
+    projection.active_run_id = Some("active-other".into());
+    let live = event(
+        10,
+        json!({
+            "type": "diagnostic",
+            "data": {
+                "level": "info",
+                "code": "resources.injected",
+                "message": json!({"layers": [], "source_run_id": "source-run"}).to_string()
+            }
+        }),
+    );
+    projection.apply_event(&live);
+    projection.apply_event(&live);
+    assert_eq!(projection.run_diagnostics.len(), 1);
+    assert_ne!(live.event_id.as_str(), "evt-domain-run-10");
+    assert_eq!(
+        projection.run_diagnostics[0].run_id.as_deref(),
+        Some("source-run")
+    );
+
+    projection.apply_timeline_page(&page(
+        vec![
+            json!({
+                "sequence": 10,
+                "event_id": "evt-domain-run-10",
+                "kind": "diagnostic",
+                "run_id": "history-must-not-replace-live",
+                "detail": "resources.injected: {\"layers\":[]}",
+                "timestamp": "2000"
+            }),
+            json!({
+                "sequence": 11,
+                "event_id": "goal-11",
+                "kind": "diagnostic",
+                "run_id": "tracking-run",
+                "detail": "goal.run_started: {\"goal_id\":\"goal-1\",\"run_id\":\"actual-goal-run\"}",
+                "timestamp": "2000"
+            }),
+            json!({
+                "sequence": 12,
+                "event_id": "history-12",
+                "kind": "diagnostic",
+                "run_id": "history-run",
+                "detail": "context_hard_truncated: {\"dropped_messages\":2,\"source_run_id\":\"ignored-in-history\"}",
+                "timestamp": "2000"
+            }),
+        ],
+        true,
+    ));
+    assert_eq!(projection.run_diagnostics.len(), 3);
+    assert_eq!(
+        projection.run_diagnostics[1].run_id.as_deref(),
+        Some("actual-goal-run")
+    );
+    assert_eq!(
+        projection.run_diagnostics[2].run_id.as_deref(),
+        Some("history-run")
+    );
+
+    for (sequence, estimated_input_tokens) in [(13, 100), (14, 200)] {
+        projection.apply_event(&event(
+            sequence,
+            json!({
+                "type": "diagnostic",
+                "data": {
+                    "level": "info",
+                    "code": "context.request_budget",
+                    "message": json!({
+                        "source_run_id": "source-run",
+                        "estimated_input_tokens": estimated_input_tokens
+                    }).to_string()
+                }
+            }),
+        ));
+    }
+    projection.apply_timeline_page(&page(
+        vec![json!({
+            "sequence": 13,
+            "event_id": "history-budget-13",
+            "kind": "diagnostic",
+            "run_id": "source-run",
+            "detail": "context.request_budget: {\"estimated_input_tokens\":50}",
+            "timestamp": "2000"
+        })],
+        true,
+    ));
+    let budgets: Vec<_> = projection
+        .run_diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "context.request_budget")
+        .collect();
+    assert_eq!(budgets.len(), 1);
+    assert_eq!(budgets[0].sequence, 14);
+    assert_eq!(budgets[0].details["estimated_input_tokens"], 200);
+
+    projection.apply_event(&event(
+        15,
+        json!({
+            "type": "diagnostic",
+            "data": {
+                "level": "info",
+                "code": "session.unrelated",
+                "message": json!({"source_run_id": "source-run"}).to_string()
+            }
+        }),
+    ));
+    assert!(projection
+        .run_diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code != "session.unrelated"));
+
+    projection.apply_event(&event(
+        16,
+        json!({
+            "type": "diagnostic",
+            "data": {
+                "level": "info",
+                "code": "resources.injected",
+                "message": json!({"layers": []}).to_string()
+            }
+        }),
+    ));
+    assert_eq!(projection.run_diagnostics[4].run_id, None);
+    assert_eq!(projection.active_run_id.as_deref(), Some("active-other"));
+    projection.select_session("s-2");
+    assert!(projection.run_diagnostics.is_empty());
 }
 
 #[test]

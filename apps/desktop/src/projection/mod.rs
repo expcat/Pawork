@@ -44,6 +44,32 @@ pub(crate) use terminal::TERMINAL_CWD_UNKNOWN;
 pub use terminal::{TerminalAvailability, TerminalState};
 pub use timeline::{run_footer_label, run_summary_texts, TimelineRow};
 
+/// 当前任务中可关联到真实 Run 的诊断事实。live 取 Host 补入的
+/// `source_run_id`，history 取 TimelineItem.run_id；Goal 跟踪事件例外，
+/// 始终使用 details.run_id 指向它启动的实际 Run。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunDiagnostic {
+    pub sequence: u64,
+    pub event_id: String,
+    pub code: String,
+    pub details: Value,
+    pub run_id: Option<String>,
+}
+
+pub(crate) fn is_run_evidence_code(code: &str) -> bool {
+    matches!(
+        code,
+        "resources.injected"
+            | "resources.explicit_files"
+            | "context.request_budget"
+            | "context.compaction_summary"
+            | "context_hard_truncated"
+            | "context.observation_images_trimmed"
+            | "checkpoint.snapshot_failed"
+            | "goal.run_started"
+    )
+}
+
 use session::{
     parse_active_runs, parse_pending_approvals, parse_provider_status, parse_sessions,
     parse_workspaces,
@@ -60,6 +86,8 @@ pub struct DesktopProjection {
     pub active_run_id: Option<String>,
     /// 时间线语义委托 protocol reducer；Deref 到 `[TimelineEntry]` 供 UI 直接迭代。
     pub timeline: TimelineProjection,
+    /// 当前任务的资源 / 上下文 / Goal 证据；live 与 history 按会话 sequence 去重。
+    pub run_diagnostics: Vec<RunDiagnostic>,
     pub pending_approval: Option<PendingApproval>,
     pub models: Vec<ModelEntry>,
     /// model_list 查询是否已在本连接上完成（ModelsLoaded 已落地）。
@@ -193,6 +221,7 @@ impl DesktopProjection {
             self.active_run_id = None;
             self.active_run_started_at_ms = None;
             self.pending_approval = None;
+            self.run_diagnostics.clear();
         }
     }
 
@@ -276,6 +305,7 @@ impl DesktopProjection {
         self.active_run_started_at_ms = None;
         self.blocked_sessions.clear();
         self.timeline.reset_baseline();
+        self.run_diagnostics.clear();
     }
 
     /// 应用一条 live 事件；返回时间线是否发生变化（用于 UI 自动滚底）。
@@ -437,6 +467,7 @@ impl DesktopProjection {
             EventStream::Session(session_id) if session_id.as_str() == active => {}
             _ => return membership_changed,
         }
+        self.collect_live_diagnostic(envelope);
         // 时间线语义（去重 / 条目 / 锚点）委托 protocol reducer。
         let timeline_changed = self.timeline.apply_event(envelope);
         // 当前会话：只在事件真正落地（或 Run/审批成员变化）时推进侧栏
@@ -489,6 +520,79 @@ impl DesktopProjection {
     pub fn set_models(&mut self, models: Vec<ModelEntry>) {
         self.models = models;
         self.models_loaded = true;
+    }
+
+    fn collect_live_diagnostic(&mut self, envelope: &AppEventEnvelope) {
+        let AppEvent::Diagnostic { code, message, .. } = &envelope.payload else {
+            return;
+        };
+        if !is_run_evidence_code(code) {
+            return;
+        }
+        let Ok(details) = serde_json::from_str::<Value>(message) else {
+            return;
+        };
+        let run_id = if code == "goal.run_started" {
+            details["run_id"].as_str().map(str::to_string)
+        } else {
+            details["source_run_id"].as_str().map(str::to_string)
+        };
+        self.record_run_diagnostic(RunDiagnostic {
+            sequence: envelope.stream_sequence,
+            event_id: envelope.event_id.as_str().to_string(),
+            code: code.clone(),
+            details,
+            run_id,
+        });
+    }
+
+    pub(super) fn record_run_diagnostic(&mut self, diagnostic: RunDiagnostic) {
+        if !is_run_evidence_code(&diagnostic.code) {
+            return;
+        }
+        if self
+            .run_diagnostics
+            .iter()
+            .any(|existing| existing.sequence == diagnostic.sequence)
+        {
+            return;
+        }
+        if diagnostic.code == "context.request_budget" {
+            if let Some(run_id) = diagnostic.run_id.as_deref() {
+                if self.run_diagnostics.iter().any(|existing| {
+                    existing.code == diagnostic.code
+                        && existing.run_id.as_deref() == Some(run_id)
+                        && existing.sequence > diagnostic.sequence
+                }) {
+                    return;
+                }
+                self.run_diagnostics.retain(|existing| {
+                    existing.code != diagnostic.code || existing.run_id.as_deref() != Some(run_id)
+                });
+            }
+        }
+        let insert = self
+            .run_diagnostics
+            .partition_point(|existing| existing.sequence <= diagnostic.sequence);
+        self.run_diagnostics.insert(insert, diagnostic);
+    }
+
+    /// Resources 只列有实际证据的 Run，最新的证据事件在前；不把
+    /// active_run_id 或 MCP 配置当作某个 Run 的实际范围。
+    pub fn evidence_run_ids(&self) -> Vec<String> {
+        let mut runs = Vec::new();
+        for diagnostic in self.run_diagnostics.iter().rev() {
+            if !is_run_evidence_code(&diagnostic.code) {
+                continue;
+            }
+            let Some(run_id) = &diagnostic.run_id else {
+                continue;
+            };
+            if !runs.contains(run_id) {
+                runs.push(run_id.clone());
+            }
+        }
+        runs
     }
 
     pub(super) fn selected_context_window(&self) -> Option<u64> {

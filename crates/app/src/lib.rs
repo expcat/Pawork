@@ -40,6 +40,7 @@ mod subagents;
 mod tasks_host;
 #[cfg(test)]
 mod testsupport;
+mod tool_output;
 
 pub use app_core::{
     session_title_from_text, AppCore, AppError, AppLoadOptions, ComputerNativeMode,

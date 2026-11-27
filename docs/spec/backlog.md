@@ -79,8 +79,8 @@
 | BK-EGRESS-01 | egress broker + 域名白名单 | 候选 | 另立 ADR/任务，代理与 Sandbox 两层 enforcement；当前网络 allow-hosts 不存在。 |
 | BK-ART-01 | GUI ArtifactStreaming | 候选 | registry/实现/授权/背压/恢复同时落地后才宣告 capability。 |
 | BK-TERM-01 | 终端命令级交互审批 | ADR 候选 | 泛化审批事件/命令关联并补 Desktop 渲染；当前 AskUser 对 terminal_create 为 Deny。 |
-| BK-AT-01 | Composer `@` 模糊补全 | 候选 | 新增受控 file-index query（gui.available）与 Desktop 浮层。 |
-| BK-RES-01 | Resources 已加载规则分区 | 候选 | host 暴露实际加载的 AGENTS.md/Skills query 后再渲染。 |
+| BK-AT-01 | Composer `@` 模糊补全 | 路径候选已实现；全仓模糊搜索仍候选 | 已复用 GUI API 1.19 `workspace_files` 按目录查询并在 Desktop 本地过滤，支持目录下钻、精确文件引用及键盘 / 指针 / AX；全仓 file-index 模糊搜索未实现，需另立受控 index query。 |
+| BK-RES-01 | Resources 已加载规则分区 | 已实现（R6，2026-10-30） | 复用现有 Run Diagnostic 按实际 Run 展示注入规则 / 资源与显式附件，不新增 Host query；未加载历史不臆造为空。 |
 | BK-RESP-01 | 1080–1279 窄窗自适应 | 已接受延期 | TaskRail 240px/Inspector 默认折叠需单独 UI 任务和截图验收。 |
 | BK-RELEASE-01 | 发布、全量门禁、三平台矩阵 | 未授权 | License 确定 + 用户明确授权后另立任务。 |
 
@@ -112,7 +112,7 @@
 G1/G2 的 Settings 产品面见 [Settings Spec](settings.md)。下列候选仍需独立立项：
 
 1. **本机多账户与成本效率**：G3–G6，以及 G1/G2 超出 UI-6 的部分（account factory、`pawork accounts` CLI、完整预算 gate）；
-2. **Desktop 完整编码工作台**：Git 写入、`@` 补全、规则可见性等；
+2. **Desktop 完整编码工作台**：Git 写入、全仓 file-index 模糊搜索等；`@` 路径候选与 Resources 按 Run 展示已加载规则 / 资源已落地，剩余范围仍需独立立项；
 3. **分发与集成**：IDE/CI/Web/安装发布等 D 类候选。
 
 如用户选择其中一类，按 §1 闸门创建独立 Feature Spec/任务切片，明确不做项、成功指标与证据预算。发布继续维持 BK-RELEASE-01 未授权状态。

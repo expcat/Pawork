@@ -3,6 +3,8 @@
 > 目录/索引层。机制调研见附录 A–C；功能 → 参照映射见 [design.md](design.md) §2；反向分类见本文 §6。star 数与项目事实为 **2026-08-18** 快照，实现前应复核最新实态。
 >
 > **2026-09-17** 按 [ZCode 公开文档](https://zcode.z.ai/en/docs/welcome) 补录官方 ADE（闭源桌面，无公开 star）；不改附录 A–C 历史快照。
+>
+> **2026-10-30** 收录 [2026-10-29 Agent / Harness 调研与 Pawork 优化计划](plan/agent-harness-2026-10-29.md)：核对当前官方资料与本仓源码，给出压缩保真、验收证据、上下文预算与并行写入的方案；用户后续授权的串行实施见[执行记录](plan/agent-harness-execution-2026-10-30.md)，下文历史 star 快照保持原样。
 
 ---
 

@@ -2192,6 +2192,164 @@ async fn continuous_goal_budget_pause_resume_steer_and_replay() {
 }
 
 #[tokio::test]
+async fn continuous_goal_stall_resume_and_durable_run_linkage() {
+    use pawork_domain::{GoalId, GoalStatus, ToolCallId};
+    let (mut core, dir) = crate::testsupport::mock_core(vec![]).await;
+    let mut scripts = Vec::new();
+    for attempt in 0..3 {
+        scripts.push(
+            MockScript::new()
+                .tool_call_chunks(
+                    ToolCallId::from(format!("stall-call-{attempt}")),
+                    "missing_tool",
+                    [r#"{"path":"same"}"#],
+                )
+                .complete(),
+        );
+        scripts.push(
+            MockScript::new()
+                .text(format!("criterion-1 failed attempt {attempt}"))
+                .complete(),
+        );
+    }
+    scripts.push(
+        MockScript::new()
+            .text("criterion-1 moved forward after resume")
+            .complete(),
+    );
+    let provider = MockProvider::sequence(scripts);
+    core.provider = Arc::new(provider.clone());
+    let session = core.create_session("Goal stall").await.unwrap();
+    let adapter = GuiHostAdapter::new(Arc::new(core));
+    let AppResponse::Data(started) = adapter
+        .command(&command_envelope(AppCommand::GoalStart {
+            session_id: session.clone(),
+            title: "Stop repeated failures".into(),
+            criteria: vec!["Make progress".into()],
+            budget_tokens: 100_000,
+            max_runs: 3,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("snapshot")
+    };
+    let goal_id = GoalId::from(started["goal_id"].as_str().unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while adapter.goals.lock().unwrap().contains_key(session.as_str()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let snapshot = adapter
+        .core
+        .read()
+        .await
+        .goal_snapshot(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.used_runs, 3);
+    assert_eq!(snapshot.status, GoalStatus::Paused);
+    assert!(
+        snapshot
+            .pause_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("repeated tool failure")
+                && reason.contains("event sequence")),
+        "{:?}",
+        snapshot.pause_reason
+    );
+    assert!(snapshot
+        .criteria
+        .iter()
+        .all(|criterion| !criterion.satisfied));
+
+    adapter
+        .command(&command_envelope(AppCommand::GoalResume {
+            session_id: session.clone(),
+            goal_id: goal_id.clone(),
+            budget_tokens: 1_000,
+            max_runs: 1,
+        }))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while adapter.goals.lock().unwrap().contains_key(session.as_str()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let snapshot = adapter
+        .core
+        .read()
+        .await
+        .goal_snapshot(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.used_runs, 4, "resume must execute one new run");
+    assert_eq!(snapshot.pause_reason.as_deref(), Some("run_limit_reached"));
+    assert_eq!(provider.calls().len(), 7);
+
+    let events = adapter
+        .core
+        .read()
+        .await
+        .store()
+        .unwrap()
+        .replay_events(&session, 1, usize::MAX)
+        .await
+        .unwrap();
+    assert!(events
+        .windows(2)
+        .all(|pair| pair[1].sequence.value() == pair[0].sequence.value() + 1));
+    let links = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| matches!(&event.payload, AgentEvent::Diagnostic { code, .. } if code == "goal.run_started"))
+        .collect::<Vec<_>>();
+    assert_eq!(links.len(), 4);
+    for (index, link) in links {
+        let AgentEvent::Diagnostic { details, .. } = &link.payload else {
+            unreachable!()
+        };
+        let run_id = details["run_id"].as_str().unwrap();
+        let terminal = events[..index].iter().rev().find(|event| {
+            event.run_id.as_str() == run_id
+                && matches!(event.payload, AgentEvent::RunCompleted { .. })
+        });
+        assert!(
+            terminal.is_some(),
+            "linkage must follow the durable terminal"
+        );
+    }
+    adapter.runs.shutdown().await.unwrap();
+    drop(adapter);
+
+    let (store, _) = pawork_storage::session::SessionStore::open(dir.path().join("session.db"))
+        .await
+        .unwrap();
+    let restored = AppCore::from_parts(
+        Arc::new(MockProvider::sequence(vec![])),
+        None,
+        pawork_domain::ModelId::from("glm-5.2"),
+        pawork_domain::ProviderId::from("mock"),
+        Some(store),
+    );
+    let goal = restored.goal_snapshot(&session).await.unwrap().unwrap();
+    let progress = restored.goal_progress(&session, &goal).await.unwrap();
+    assert_eq!(progress.evidence.len(), 3, "old evidence survives resume");
+    assert!(progress.stall_reason.is_none());
+    assert!(progress
+        .evidence
+        .iter()
+        .all(|item| item.criterion_ids == ["criterion-1"]));
+}
+
+#[tokio::test]
 async fn recovered_goal_requires_explicit_resume_and_refuses_invalid_budget() {
     use pawork_domain::{GoalEvent, GoalId, GoalStatus};
     let (core, _dir) = crate::testsupport::mock_core(vec![]).await;

@@ -3,6 +3,8 @@
 //! Send 与 Cancel 同槽互换（element id `composer-action`）；placeholder 只走状态机，
 //! Forked / 发送失败等瞬态反馈落 StatusBar 右栏。
 
+use std::ops::Range;
+
 use gpui::{
     div, point, prelude::*, px, Context, Corner, Pixels, Point, SharedString, TextRun, Window,
 };
@@ -320,6 +322,92 @@ pub(super) fn model_catalog_empty_state(
     connected && models_loaded && models_empty
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ComposerAtToken {
+    pub range: Range<usize>,
+    pub query: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ComposerAtEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ComposerAtState {
+    pub token: Option<ComposerAtToken>,
+    pub session_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub directory: String,
+    pub filter: String,
+    pub request: Option<(u64, String, String)>,
+    pub epoch: u64,
+    pub entries: Vec<ComposerAtEntry>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub truncated: bool,
+}
+
+pub(super) fn composer_at_entry_id(index: usize) -> String {
+    format!("composer-at-entry-{index}")
+}
+
+fn composer_at_token(
+    text: &str,
+    selection: Range<usize>,
+    composing: bool,
+) -> Option<ComposerAtToken> {
+    if composing
+        || !selection.is_empty()
+        || selection.end > text.len()
+        || !text.is_char_boundary(selection.end)
+    {
+        return None;
+    }
+    let prefix = &text[..selection.end];
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    for (at, _) in prefix[line_start..].match_indices('@') {
+        let start = line_start + at;
+        let token = &text[start + 1..selection.end];
+        if let Some(quoted) = token.strip_prefix('"') {
+            let encoded = format!("\"{quoted}\"");
+            if let Ok(query) = serde_json::from_str::<String>(&encoded) {
+                return Some(ComposerAtToken {
+                    range: start..selection.end,
+                    query,
+                });
+            }
+        } else if token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+        {
+            return Some(ComposerAtToken {
+                range: start..selection.end,
+                query: token.to_string(),
+            });
+        }
+    }
+    None
+}
+
+fn composer_at_query_parts(query: &str) -> (String, String) {
+    query.rsplit_once('/').map_or_else(
+        || (".".into(), query.to_string()),
+        |(directory, filter)| (directory.to_string(), filter.to_string()),
+    )
+}
+
+fn composer_at_open_directory(path: &str) -> String {
+    let encoded = serde_json::to_string(&format!("{path}/")).expect("serialize path");
+    format!("@{}", &encoded[..encoded.len() - 1])
+}
+
+fn composer_at_exact_file(path: &str) -> String {
+    format!("@{} ", serde_json::to_string(path).expect("serialize path"))
+}
+
 impl AppView {
     pub(super) fn on_composer_add_menu(
         &mut self,
@@ -356,7 +444,14 @@ impl AppView {
                         ConnectionState::Connected { .. }
                     )
             }
-            ComposerAction::ProjectFiles => self.can_attach_image() && !self.composer_sending,
+            ComposerAction::ProjectFiles => {
+                self.projection.active_workspace_id().is_some()
+                    && matches!(
+                        self.projection.connection,
+                        ConnectionState::Connected { .. }
+                    )
+                    && !self.composer_sending
+            }
             ComposerAction::Search => !self.composer_sending,
             ComposerAction::Project => self.can_create_task(),
             ComposerAction::Browser => true,
@@ -406,7 +501,7 @@ impl AppView {
         }
         self.close_open_menu(cx);
         match action {
-            ComposerAction::ProjectFiles => self.on_attach_image(window, cx),
+            ComposerAction::ProjectFiles => self.open_composer_at(window, cx),
             ComposerAction::Files => self.pick_composer_attachments(false, window, cx),
             ComposerAction::Folder => self.pick_composer_folder(window, cx),
             ComposerAction::Image => self.pick_composer_attachments(true, window, cx),
@@ -518,6 +613,299 @@ impl AppView {
                 self.projection.connection,
                 ConnectionState::Connected { .. }
             )
+    }
+
+    pub(super) fn close_composer_at(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.composer_at.epoch.wrapping_add(1);
+        self.composer_at = ComposerAtState {
+            epoch,
+            ..ComposerAtState::default()
+        };
+        if matches!(self.open_menu, Some(MenuKind::ComposerAt)) {
+            self.close_open_menu(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_composer_at(
+        &mut self,
+        text: String,
+        selection: Range<usize>,
+        composing: bool,
+        force_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let connected = matches!(
+            self.projection.connection,
+            ConnectionState::Connected { .. }
+        );
+        let workspace_id = self.projection.active_workspace_id().map(str::to_string);
+        let token = composer_at_token(&text, selection, composing);
+        let (Some(token), Some(workspace_id)) = (token, workspace_id) else {
+            if self.composer_at.token.is_some()
+                || matches!(self.open_menu, Some(MenuKind::ComposerAt))
+            {
+                self.close_composer_at(cx);
+            }
+            return;
+        };
+        if !connected {
+            self.close_composer_at(cx);
+            return;
+        }
+        let session_id = self.projection.active_session_id.clone();
+        let same_session = self.composer_at.session_id == session_id;
+        let changed = self.composer_at.token.as_ref() != Some(&token)
+            || !same_session
+            || self.composer_at.workspace_id.as_deref() != Some(workspace_id.as_str());
+        if !changed {
+            if force_open {
+                self.open_menu = Some(MenuKind::ComposerAt);
+                self.menu_highlight = Some(0);
+                cx.notify();
+            }
+            return;
+        }
+        let (directory, filter) = composer_at_query_parts(&token.query);
+        let reuse = same_session
+            && self
+                .composer_at
+                .request
+                .as_ref()
+                .is_some_and(|(_, ws, path)| ws == &workspace_id && path == &directory);
+        self.composer_at.token = Some(token);
+        self.composer_at.session_id = session_id;
+        self.composer_at.workspace_id = Some(workspace_id.clone());
+        self.composer_at.directory = directory.clone();
+        self.composer_at.filter = filter;
+        if !reuse {
+            self.composer_at.epoch = self.composer_at.epoch.wrapping_add(1);
+            let epoch = self.composer_at.epoch;
+            self.composer_at.request = Some((epoch, workspace_id.clone(), directory.clone()));
+            self.composer_at.entries.clear();
+            self.composer_at.loading = true;
+            self.composer_at.error = None;
+            self.composer_at.truncated = false;
+            self.controller
+                .composer_at_files(workspace_id, directory, epoch);
+        }
+        self.composer_at_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.open_menu = Some(MenuKind::ComposerAt);
+        self.menu_highlight = Some(0);
+        cx.notify();
+    }
+
+    pub(super) fn composer_at_result(
+        &mut self,
+        workspace_id: String,
+        path: String,
+        epoch: u64,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_at.request.as_ref() != Some(&(epoch, workspace_id.clone(), path.clone())) {
+            return;
+        }
+        self.composer_at.loading = false;
+        match result {
+            Ok(data) => {
+                self.composer_at.entries = data["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| {
+                        Some(ComposerAtEntry {
+                            path: entry["path"].as_str()?.to_string(),
+                            name: entry["name"].as_str()?.to_string(),
+                            is_dir: entry["is_dir"].as_bool()?,
+                        })
+                    })
+                    .collect();
+                self.composer_at.truncated = data["truncated"].as_bool().unwrap_or(false);
+                self.composer_at.error = None;
+            }
+            Err(error) => {
+                self.composer_at.entries.clear();
+                self.composer_at.truncated = false;
+                self.composer_at.error = Some(error);
+            }
+        }
+        self.menu_highlight = Some(0);
+        cx.notify();
+    }
+
+    pub(super) fn composer_at_entries(&self) -> Vec<ComposerAtEntry> {
+        let filter = self.composer_at.filter.to_lowercase();
+        self.composer_at
+            .entries
+            .iter()
+            .filter(|entry| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn composer_at_status(&self) -> Option<(&'static str, String)> {
+        if self.composer_at.loading {
+            return Some(("composer-at-loading", t("files.loading").into()));
+        }
+        if let Some(error) = &self.composer_at.error {
+            return Some(("composer-at-error", error.clone()));
+        }
+        if self.composer_at.entries.is_empty() {
+            return Some(("composer-at-empty", t("files.empty").into()));
+        }
+        if self.composer_at_entries().is_empty() {
+            return Some(("composer-at-empty", t("files.no_matches").into()));
+        }
+        None
+    }
+
+    pub(super) fn open_composer_at(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.composer_focus_handle(cx);
+        window.focus(&focus);
+        let (text, range, composing) = self.text_input.read_with(cx, |input, _| {
+            (
+                input.text().to_string(),
+                input.selected_range(),
+                input.is_composing(),
+            )
+        });
+        if composer_at_token(&text, range.clone(), composing).is_none() {
+            self.text_input.update(cx, |input, cx| {
+                input.replace_byte_range(range, "@", window, cx)
+            });
+        }
+        let (text, range, composing) = self.text_input.read_with(cx, |input, _| {
+            (
+                input.text().to_string(),
+                input.selected_range(),
+                input.is_composing(),
+            )
+        });
+        self.sync_composer_at(text, range, composing, true, cx);
+    }
+
+    pub(super) fn activate_composer_at(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.open_menu, Some(MenuKind::ComposerAt)) {
+            return;
+        }
+        let Some(entry) = self.composer_at_entries().get(index).cloned() else {
+            return;
+        };
+        let Some(token) = self.composer_at.token.clone() else {
+            return;
+        };
+        let replacement = if entry.is_dir {
+            composer_at_open_directory(&entry.path)
+        } else {
+            composer_at_exact_file(&entry.path)
+        };
+        self.text_input.update(cx, |input, cx| {
+            input.replace_byte_range(token.range, &replacement, window, cx)
+        });
+        let focus = self.composer_focus_handle(cx);
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    fn composer_at_menu_element(&mut self, cx: &mut Context<Self>) -> MenuPanel {
+        self.settings_element_layouts
+            .insert("composer-at-menu".into(), self.composer_at_scroll.clone());
+        let status = self.composer_at_status();
+        let truncated = self.composer_at.truncated;
+        let highlight = self.menu_highlight_effective(self.menu_selected_index());
+        let mut list = div().w(px(360.0)).flex().flex_col();
+        if let Some((id, message)) = status {
+            list = list.child(
+                self.settings_element(id)
+                    .w_full()
+                    .px_2()
+                    .py_2()
+                    .text_size(font::BASE)
+                    .line_height(font::CONTROL_LINE_HEIGHT)
+                    .text_color(light().text.secondary)
+                    .whitespace_normal()
+                    .child(message),
+            );
+        }
+        for (index, entry) in self.composer_at_entries().into_iter().enumerate() {
+            let label = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            let row_id = composer_at_entry_id(index);
+            let row = self
+                .settings_element(row_id)
+                .w_full()
+                .min_h(px(metrics::MENU_ROW_HEIGHT))
+                .flex_none()
+                .px_2()
+                .rounded(px(metrics::CONTROL_RADIUS))
+                .bg(if index == highlight {
+                    light().surface.raised
+                } else {
+                    light().bg.menu
+                })
+                .text_color(light().text.primary)
+                .cursor_pointer()
+                .hover(|style| style.bg(light().surface.hover))
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                    if *hovered {
+                        view.menu_highlight = Some(index);
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.activate_composer_at(index, window, cx)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(icon_sized(
+                            if entry.is_dir {
+                                Icon::Project
+                            } else {
+                                Icon::File
+                            },
+                            px(metrics::ICON_SM),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(label)),
+                        ),
+                );
+            list = list.child(row);
+        }
+        if truncated {
+            list = list.child(
+                self.settings_element("composer-at-truncated")
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .text_size(font::DESCRIPTION)
+                    .line_height(font::DESCRIPTION_LINE_HEIGHT)
+                    .text_color(light().text.secondary)
+                    .child(t("files.truncated")),
+            );
+        }
+        MenuPanel::new("composer-at-menu")
+            .track_scroll(&self.composer_at_scroll)
+            .max_height(280.0)
+            .dismiss_on_outside(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                view.dismiss_menu_on_outside(MenuKind::ComposerAt, event.position, cx)
+            }))
+            .child(list)
     }
 
     pub(super) fn composer_element(
@@ -792,6 +1180,11 @@ impl AppView {
         // 发送失败与附件共用上方 96px 可滚动区，避免在动作行再挤一条不可读单行。
         let has_options = self.composer_options_visible();
         let attachments = self.composer_attachments_element(window, cx);
+        let mut composer_input = Dropdown::new(div().w_full().child(self.text_input.clone()))
+            .panel_anchor(Corner::BottomLeft, point(px(0.0), px(-ANCHOR_GAP_Y)));
+        if matches!(self.open_menu, Some(MenuKind::ComposerAt)) {
+            composer_input = composer_input.panel(self.composer_at_menu_element(cx));
+        }
         let card = div()
             .id("composer-card")
             .track_scroll(&self.composer_layouts["composer-card"])
@@ -817,7 +1210,7 @@ impl AppView {
                     .flex()
                     .flex_row()
                     .min_h(px(metrics::COMPOSER_INPUT_MIN_HEIGHT))
-                    .child(div().flex_1().min_w_0().child(self.text_input.clone())),
+                    .child(div().flex_1().min_w_0().child(composer_input)),
             )
             .child(
                 div()

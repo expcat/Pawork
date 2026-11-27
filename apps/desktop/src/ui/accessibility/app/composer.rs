@@ -568,6 +568,52 @@ impl AppView {
             }
             composer = composer.child(menu);
         }
+        if matches!(self.open_menu, Some(MenuKind::ComposerAt)) {
+            let bounds = |id: &str| self.settings_menu_element_bounds(id, "composer-at-menu");
+            let mut menu = AxNode::new(
+                "composer-at-menu",
+                AxRole::Group,
+                t("composer.project_files"),
+                bounds("composer-at-menu"),
+            );
+            if let Some((id, message)) = self.composer_at_status() {
+                let rect = bounds(id);
+                if rect.width > 0.0 && rect.height > 0.0 {
+                    menu = menu.child(AxNode::new(id, AxRole::StaticText, message, rect));
+                }
+            }
+            let highlight = self.menu_highlight_effective(self.menu_selected_index());
+            for (index, entry) in self.composer_at_entries().into_iter().enumerate() {
+                let id = super::super::super::input_area::composer_at_entry_id(index);
+                let rect = bounds(&id);
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    continue;
+                }
+                let label = if entry.is_dir {
+                    format!("{}/", entry.name)
+                } else {
+                    entry.name.clone()
+                };
+                menu = menu.child(
+                    AxNode::new(id, AxRole::Button, label, rect)
+                        .description(entry.path)
+                        .focused(index == highlight)
+                        .action(AxAction::Press),
+                );
+            }
+            if self.composer_at.truncated {
+                let rect = bounds("composer-at-truncated");
+                if rect.width > 0.0 && rect.height > 0.0 {
+                    menu = menu.child(AxNode::new(
+                        "composer-at-truncated",
+                        AxRole::StaticText,
+                        t("files.truncated"),
+                        rect,
+                    ));
+                }
+            }
+            composer = composer.child(menu);
+        }
         // ADR-063：强度菜单 AX 与 render 同源（effort_menu_options），
         // 几何取 MenuPanel 实测布局（settings_element_layouts）。
         if matches!(self.open_menu, Some(MenuKind::Effort)) {

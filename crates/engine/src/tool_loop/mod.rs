@@ -25,7 +25,8 @@ use crate::session_turn::{optional_usage, SessionTurn};
 use approval::{wait_and_apply, ApprovalWait};
 pub use compaction::run_manual_compaction;
 use compaction::{
-    apply_context_limits, apply_injected_layers, estimate_input, injected_layers_details,
+    apply_context_limits, apply_injected_layers, estimate_input, estimate_tool_result_tokens,
+    injected_layers_details,
 };
 use exec::{pending_invocations, snapshot_execute_commit, ToolRound};
 use round::{assistant_message, collect_stream_round, saturating_add_usage, StreamRound};
@@ -165,6 +166,23 @@ pub async fn run_session(
         })
         .await?;
 
+    if !context.explicit_resources.is_empty() {
+        emitter
+            .emit(AgentEvent::Diagnostic {
+                code: "resources.explicit_files".into(),
+                details: serde_json::json!({
+                    "files": context.explicit_resources.iter().map(|resource| {
+                        serde_json::json!({
+                            "kind": resource.kind,
+                            "resource_id": resource.resource_id,
+                            "status": resource.status,
+                        })
+                    }).collect::<Vec<_>>(),
+                }),
+            })
+            .await?;
+    }
+
     if cancel.is_cancelled() {
         return emit_cancelled(&emitter, "turn cancelled", &TokenUsage::default()).await;
     }
@@ -236,6 +254,20 @@ pub async fn run_session(
                 return emit_cancelled(&emitter, "turn cancelled", &run_usage).await;
             }
             return Err(error);
+        }
+
+        if context.estimator.is_some() {
+            emitter
+                .emit(AgentEvent::Diagnostic {
+                    code: "context.request_budget".into(),
+                    details: estimate.request_budget_details(
+                        &current,
+                        estimate_tool_result_tokens(&context, &current),
+                        turn.provider_id.as_str(),
+                        &turn.model,
+                    ),
+                })
+                .await?;
         }
 
         emitter

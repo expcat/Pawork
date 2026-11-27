@@ -153,6 +153,14 @@ impl AppView {
             } => {
                 self.files_result(workspace_id, path, epoch, operation, result, cx);
             }
+            ControllerEvent::ComposerAtResult {
+                workspace_id,
+                path,
+                epoch,
+                result,
+            } => {
+                self.composer_at_result(workspace_id, path, epoch, result, cx);
+            }
             ControllerEvent::BrowserRequest {
                 session_id,
                 run_id,
@@ -181,6 +189,7 @@ impl AppView {
                 }
             }
             ControllerEvent::Disconnected { reason } => {
+                self.close_composer_at(cx);
                 self.projection.settings_providers.account_quotas.clear();
                 self.projection
                     .settings_providers

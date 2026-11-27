@@ -245,7 +245,13 @@ impl AppView {
             .rounded(px(metrics::INPUT_MENU_RADIUS))
             .border_1()
             .border_color(light().border.subtle)
-            .bg(light().surface.raised)
+            .bg(
+                if matches!(provider.auth, ProviderAuthState::Connected { .. }) {
+                    light().surface.raised
+                } else {
+                    light().bg.base
+                },
+            )
             .child(header);
         if expanded {
             card = card.child(self.settings_provider_expanded_region(

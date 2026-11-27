@@ -22,6 +22,7 @@ use pawork_engine::{
 use pawork_policy::{
     ApprovalMode, ApprovalPrompt, PolicyDecision, PolicyEngine, PolicyInput, RiskLevel,
 };
+use pawork_storage::blob::ArtifactStore;
 use pawork_storage::blob::CheckpointService;
 use pawork_storage::session::{
     CompactionEngine, CompactionReason as SessionCompactionReason, RetentionInputs,
@@ -53,6 +54,7 @@ pub(crate) struct SessionLoopCtx<'a> {
     pub session_id: Option<pawork_domain::SessionId>,
     pub token_estimator: Option<Arc<dyn pawork_storage::session::TokenEstimator>>,
     pub checkpoints: Option<CheckpointService>,
+    pub artifacts: Option<ArtifactStore>,
     pub workspace_roots: Vec<PathBuf>,
     /// CU-10 #5：本 Run 的 computer_native bind/launch 是否等待 GUI 目标
     /// 审批（同锁谓词 + Condvar 唤醒，见 NativeControl 文档）。
@@ -237,6 +239,17 @@ impl LoopContext for SessionLoopCtx<'_> {
                     "history compaction failed to read lineage: {error}"
                 ))
             })?;
+        // 只对当前可见消息决定切点；之前已经折叠的历史仍留在原始事件中。
+        let compacted_through = events
+            .iter()
+            .filter_map(|event| match event.payload {
+                pawork_domain::AgentEvent::CompactionCompleted {
+                    compacted_through, ..
+                } => Some(compacted_through),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(EventSequence::new(0));
         let mut inputs = RetentionInputs::default();
         let mut started_tools: std::collections::BTreeMap<
             pawork_domain::ToolCallId,
@@ -244,7 +257,9 @@ impl LoopContext for SessionLoopCtx<'_> {
         > = Default::default();
         for envelope in &events {
             match &envelope.payload {
-                pawork_domain::AgentEvent::MessageCommitted { message } => {
+                pawork_domain::AgentEvent::MessageCommitted { message }
+                    if envelope.sequence > compacted_through =>
+                {
                     inputs.messages.push(RetentionMessage {
                         event_id: envelope.event_id.clone(),
                         message: message.clone(),
@@ -272,10 +287,8 @@ impl LoopContext for SessionLoopCtx<'_> {
             });
         }
 
-        // R-07：持久水位与 engine 重建消费同一保留决定——消息维度按 count
-        // 后缀保留 RETAINED_MESSAGES 条，与 engine 的 split_at(len - N)
-        // 完全同界（旧 turn 近似在含工具轮/非成对消息时与 engine 分叉，
-        // 早期 System 的豁免又无法被单一水位兑现）。
+        // 至少保留 RETAINED_MESSAGES 条，storage 与 engine 共用 domain 的
+        // 完整工具交互切点；保留集仍为连续后缀，单一水位可以兑现。
         // R-18：宿主持久写入前检查取消——取消期间不得建 recovery
         // branch / 快照，手动入口如实返回取消。
         if cancel.is_cancelled() {
@@ -380,17 +393,29 @@ impl SessionLoopCtx<'_> {
             let workspace_trusted = self.workspace_trusted;
             let descriptors = self.descriptors.clone();
             async move {
+                // A model may invent a call even when its definition was withheld.
+                // Apply the same per-run boundary before every special dispatch.
+                if !descriptors
+                    .iter()
+                    .any(|descriptor| descriptor.name == call.name)
+                {
+                    return crate::subagents::denied_call(call, "this model cannot use this tool");
+                }
+                if call.name == "read_artifact" {
+                    return self.read_artifact(call).await;
+                }
                 if let Some(subagents) = self.subagents {
                     if crate::subagents::is_agent_tool(&call.name) {
                         return subagents.execute(call, events, cancel).await;
                     }
                 }
-                execute_one(
+                let capture_output = call.name == "run_command";
+                let mut result = execute_one(
                     &scheduler,
                     workspace_id,
                     run_id,
                     call,
-                    events,
+                    events.clone(),
                     cancel,
                     &policy,
                     approval_mode,
@@ -399,14 +424,25 @@ impl SessionLoopCtx<'_> {
                     self.wait_target_approval,
                     &self.native,
                 )
-                .await
+                .await;
+                if capture_output {
+                    crate::tool_output::capture_run_output(
+                        self.artifacts.as_ref(),
+                        self.session_id.as_ref(),
+                        &self.workspace_id,
+                        events,
+                        &mut result,
+                    )
+                    .await;
+                }
+                result
             }
         });
         futures::future::join_all(jobs).await
     }
 }
 
-fn decide_policy(
+pub(crate) fn decide_policy(
     policy: &PolicyEngine,
     descriptor: &ToolDescriptor,
     input: &serde_json::Value,
@@ -445,14 +481,6 @@ async fn execute_one(
     wait_target_approval: bool,
     native: &Arc<dyn pawork_computer_use::NativeControl>,
 ) -> ToolCallResult {
-    // A model may invent a tool call even when its definition was withheld.
-    // Check the per-run allowlist before invoking the shared scheduler.
-    if !descriptors
-        .iter()
-        .any(|descriptor| descriptor.name == call.name)
-    {
-        return crate::subagents::denied_call(call, "this model cannot use this tool");
-    }
     let request = ToolRequest {
         tool_call_id: call.tool_call_id.clone(),
         input: call.arguments.clone(),

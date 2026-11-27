@@ -161,10 +161,14 @@ impl AppView {
                                 .w(px(48.0))
                                 .h(px(36.0))
                                 .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .rounded(px(6.0))
                                 .border_1()
                                 .border_color(light().border.strong)
-                                .bg(light().bg.panel),
+                                .bg(light().bg.panel)
+                                .child(icon(Icon::Appearance).text_color(light().text.secondary)),
                         )
                         .child(
                             div()
@@ -241,6 +245,10 @@ impl AppView {
                     .child(self.settings_note(
                         "settings-appearance-effect",
                         t("settings.appearance.effect_note"),
+                    ))
+                    .child(self.settings_note(
+                        "settings-appearance-shortcuts",
+                        t("settings.appearance.shortcut_note"),
                     )),
             )
             .child(

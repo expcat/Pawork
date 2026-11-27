@@ -1051,6 +1051,15 @@ impl AppView {
                     .child(summary_row(t("changes.branch"), branch))
                     .child(summary_row(t("changes.dirty_files"), dirty_files))
                     .child(summary_row(t("changes.work_dir"), work_dir))
+                    .child(
+                        div()
+                            .pt_2()
+                            .whitespace_normal()
+                            .text_size(font::META)
+                            .line_height(font::META_LINE_HEIGHT)
+                            .text_color(light().text.tertiary)
+                            .child(t("changes.checkpoint_scope")),
+                    )
                     .into_any_element()
             }
         };

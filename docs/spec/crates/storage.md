@@ -28,7 +28,7 @@
 | `src/sqlite/migration.rs` | ~650 | 通用 migration 框架：`Migration`/`migrate`/`schema_version`/`MigrationReport`/`MigrationError`；账本表按命名空间隔离（不用 `PRAGMA user_version`），升级前 `.pre-migration-v<from>.bak` 备份，单事务整批应用 |
 | `src/session/mod.rs` | ~230 | `SessionStore`（open/open_read_only/schema_version/shutdown）、`SessionStoreError` 全量错误枚举、子模块 re-export（`compaction` 随 feature） |
 | `src/session/migration.rs` | ~1280 | `CURRENT_SCHEMA_VERSION = 14` 与 v1–v14 迁移清单；内嵌 v12–v14 迁移测试、升级 golden 断言与孤儿 fail-closed 回归 |
-| `src/session/event_store.rs` | ~2250 | 事件读写核心：`create_session(_with_identity/_with_workspace)`/`create_branch`/`switch_branch`/`append_event`/`replay_events`/`tail_events`/`events_by_branch`；`set_session_workspace`（ADR-043 既有会话归属写穿）；写前 Secret 脱敏（`redact_sensitive_json`、`sanitize_reasoning_metadata`）与 legacy provider hint 键只读映射；`persist_event_in_transaction` 供导入复用 |
+| `src/session/event_store.rs` | ~2250 | 事件读写核心：`create_session(_with_identity/_with_workspace)`/`create_branch`/`switch_branch`/`append_event`/`replay_events`/`tail_events`/`events_by_branch`；`set_session_workspace`（ADR-043 既有会话归属写穿）；写前 Secret 脱敏（`redact_sensitive_json`、`sanitize_reasoning_metadata`）与 legacy provider hint 键只读映射；`redact_tool_result_for_persistence` 让 Host 在写 artifact 前复用同一边界；`persist_event_in_transaction` 供导入复用 |
 | `src/session/projection.rs` | ~1590 | 投影写入 `apply_projection`、读取 `ProjectionSnapshot`（messages/runs/tool_calls/server_tool_events/program_output/screenshots/transcript_envelopes）、compaction 水位折叠、`rebuild_projection` |
 | `src/session/session_tree.rs` | ~580 | 分支树单点：`load_ancestor_lineage`/`visible_on_lineage`/`events_on_lineage`/`fork_from_event`/`session_tree`；fork 边界校验与幂等 |
 | `src/session/catalog.rs` | ~610 | 会话目录：`list_sessions`/`get_session` 与 `SessionRecord`（v13 起含 `workspace_id: Option<String>` 归属弱引用）；`list_sessions_including_archived`（R-20 维护查询：覆盖归档会话，供崩溃清扫/启动对账，用户列表仍隐藏归档）；`rename_session`/`rename_session_if_title`/`archive_session`（ADR-054：更新 title/archived 与 `updated_at_ms`，缺失报 `SessionNotFound`）；`list_session_workspace_bindings` 返回含 archived 的全部非 NULL 绑定；v14 起含项目注册表 `WorkspaceRecord` 与 `register_workspace`/`list_workspaces` |
@@ -37,7 +37,7 @@
 | `src/session/test_support.rs` | ~340 | `cfg(test)` 种子场景（fork_tree/interleaved/compaction），供迁移 golden 复现历史库形态 |
 | `src/session/compaction/mod.rs` | ~60 | feature `compaction` 门面：`TokenEstimator` trait（依赖倒置，估算器由 engine 侧注入）、`CompactionError`、re-export |
 | `src/session/compaction/engine.rs` | ~760 | `CompactionEngine::compact`：读 lineage → 建 recovery 分支 → 套 retention 策略 → 产出 `CompactionSnapshot`（不写事件流） |
-| `src/session/compaction/retention.rs` | ~765 | `RetentionPolicy`/`RetentionInputs`/`RetentionDecision` 与纯函数 `apply`（last-N-turns、last-N-messages count 后缀、reasoning 条目、未决任务、用户约束、改动文件、pending/failed 工具调用等保留规则；消息维度保留集必须为连续后缀，早期 System 不豁免） |
+| `src/session/compaction/retention.rs` | ~765 | `RetentionPolicy`/`RetentionInputs`/`RetentionDecision` 与纯函数 `apply`（last-N-turns、last-N-messages 完整交互后缀、reasoning 条目、未决任务、用户约束、改动文件、pending/failed 工具调用等保留规则；消息维度保留集必须为连续后缀，早期 System 不豁免） |
 | `src/session/compaction/snapshot.rs` | ~150 | `CompactionSnapshot` v1（serde 形状冻结）与 `SnapshotVersion` |
 | `src/session/import/mod.rs` | ~15 | 导入门面：re-export formats 解析层，声明 persist_* 持久化层 |
 | `src/session/import/formats/mod.rs` | ~15 | formats 门面 re-export |
@@ -128,7 +128,7 @@
 ### 3.9 compaction（feature `compaction`）
 
 - `CompactionEngine::new(&SessionStore, Arc<dyn TokenEstimator>)`（默认策略）/ `with_policy(store, RetentionPolicy, estimator)`；`compact(session, branch_id, reason: CompactionReason, summary_text, &RetentionInputs) -> CompactionResult { reason, snapshot, decision, total_events, .. }`。引擎读 active branch lineage → 在 head 事件处建 `compaction-recovery-<branch>-<head_seq>` recovery 分支（完整历史逃生门，同 head 重试幂等复用）→ 过滤掉 lineage 外的输入后 `retention::apply` 决策保留集 → 产出 `CompactionSnapshot` 与 token 估算。**引擎不追加 `CompactionStarted/Completed` 事件、不改写历史**——事件化由调用方（engine crate）走 `append_event`，投影层在收到 `CompactionCompleted` 时执行水位折叠（§4.3）。
-- `RetentionPolicy` 字段：`retained_turns`（轮后缀）、`retained_messages`（count 后缀，0 关闭，与 engine 折叠边界同语义，R-07）、`retained_reasoning_items`、`keep_unresolved_tasks`、`keep_user_constraints`、`keep_modified_files`、`keep_pending_tool_calls`、`keep_failed_tool_calls`；`RetentionInputs` 由调用方提供各维度候选（消息回合、任务、约束、改动文件、带 `ToolCallRetentionState::{Pending, Failed, …}` 状态的工具调用），每项挂 `event_id`。**后缀约束**：`retained_turns` 与 `retained_messages` 都是后缀规则，并集仍是连续后缀——单一折叠水位（`compacted_through`）只能表达连续后缀，因此消息维度的保留集不允许是非后缀（早期 System 不再特殊保留）。
+- `RetentionPolicy` 字段：`retained_turns`（轮后缀）、`retained_messages`（至少 N 条的后缀，0 关闭；与 engine 共用 domain 的完整工具交互切点）、`retained_reasoning_items`、`keep_unresolved_tasks`、`keep_user_constraints`、`keep_modified_files`、`keep_pending_tool_calls`、`keep_failed_tool_calls`；`RetentionInputs` 由调用方提供各维度候选（消息回合、任务、约束、改动文件、带 `ToolCallRetentionState::{Pending, Failed, …}` 状态的工具调用），每项挂 `event_id`。**完整交互**：消息 count/turn 候选切点都回退到 `tool_interaction_boundaries` 最近闭合点，同条助手消息中的并行调用取得全部结果才可切分，未完成尾组继续保留。App 只提供当前投影可见消息；原事件流不变。**后缀约束**：`retained_turns` 与 `retained_messages` 都是后缀规则，并集仍是连续后缀——单一折叠水位（`compacted_through`）只能表达连续后缀，因此消息维度的保留集不允许是非后缀（早期 System 不再特殊保留）。
 - `apply(policy, inputs)` 为纯函数：逐规则把命中项的 `EventId` 并入保留集，输出 `RetentionDecision { retained_event_ids, dropped_count, reasons }`——`reasons` 是人可读的保留理由清单，供快照与日志展示。
 
 ### 3.10 blob 三区
@@ -149,6 +149,8 @@
 2. 读**全 session** `MAX(sequence)`，要求新事件 sequence 严格 = 其 +1（首条 =1、必须 >0），否则 `NonContiguousSequence { expected, actual }`——sequence 在 session 内全局唯一且连续，跨分支不复用编号。
 3. `parent_event_id` 非空时校验父事件存在于本 session（`ParentEventNotFound`）。
 4. 信封序列化为 JSON 后进入**写前净化**（`redact_event_for_persistence`）：a) `canonicalize_legacy_hint_keys` 只作用于 `opaque_metadata`/`continuation_metadata` 两个地图，把 V1 legacy 拼写（`responses.summary_entries`/`openai.responses.summary_entries`/`anthropic_block_kind`）改名为 `provider_hints.<provider>.<key>` 规范键（映射表来自 [pawork-domain](domain.md) 的 `provider_hints`；新旧并存时规范键优先）——读老库时 `decode_persisted_json` 做同样映射（不含旧拼写的载荷走免 Value 往返快路径），**旧拼写永不落盘**；b) `redact_sensitive_json` 递归**保形脱敏**（string 换 `"[REDACTED]"`、number 归 0、bool 归 false）：命中归一化键名片段 `authorization`/`apikey`/`accesskey`/`privatekey`/`secret`/`password`/`cookie`/`oauthcode`、token 凭证族（单数 `token` 默认敏感，`*tokens`/`token_usage`/`token_count` 等计数统计键豁免）、reasoning 凭证碎片（`encrypted_content`/`signature`/`reasoning_content`/`continuation_bytes`）与 `credential(s)`；`headers`/`request_headers`/`response_headers` 容器整体脱敏；c) `opaque_metadata`/`continuation_metadata` 整图改走 `sanitize_reasoning_metadata`：非 JSON 对象 fail-closed 整体脱敏；对象内仅 `provider_hints.<provider>.<key>` 语法合法、非敏感且序列化 ≤ `MAX_HINT_VALUE_BYTES` 的键可能保留——`.responses.summary_entries` 数组逐条只留 `{"type","text"}` 字符串字段、`.block_kind` 仅 string 放行、其余合法键递归通用扫描；违规值一律保形脱敏。
+
+R4 公开的 `redact_tool_result_for_persistence(&ToolResult)` 对单个工具结果执行同一 canonicalize + 结构化敏感键脱敏，供 Host 在写大输出 artifact 前使用。它不会解析或扫描 Text 内的任意 stdout/stderr 字符串，artifact 仍是明文内容寻址 blob；调用方不得把该入口描述为通用 Secret 检测器。
 5. 单事务内：INSERT `session_events`（`event_id` 为全表主键，重复 id 直接被约束拒绝）→（同事务）`apply_projection` 更新物化表 → 更新分支 `head_sequence` 与 session `updated_at_ms`（取事件时间戳）→ COMMIT，返回 `AppendReceipt`。任一步失败整体回滚，账本与投影不会脱节。
 6. 信封的 `event_id`/`run_id`/`timestamp` 由调用方生成并原样保留；storage 只校验、脱敏、编号落位，不改写业务字段。
 
@@ -163,9 +165,9 @@
 ### 4.3 compaction 水位折叠
 
 1. 引擎（feature `compaction`）`compact`：取 active branch lineage 事件 → 直接 `create_branch` 在 lineage head 事件处建 `compaction-recovery-<branch>-<head_seq>` 分支（保留完整历史；raw 建分支不受四类 fork 边界限制，同 head 重试幂等复用）→ `retention::apply` 得保留集 → `TokenEstimator` 估算前后 token → 产出 `CompactionSnapshot`（v1，serde 冻结：`version`/`summary`/`retained_event_ids`/`replaced_range`/`token_usage_before`/`token_usage_after`/可选 `recovery_branch_id`）。
-2. 调用方把 `CompactionStarted` / `CompactionCompleted{ compacted_through, snapshot }` 作为普通事件 `append_event` 到工作分支。
+2. 调用方把 `CompactionStarted` / `MessageCommitted(summary)` / `CompactionCompleted{ summary_message_id, compacted_through }` 作为普通事件 `append_event` 到工作分支。
 3. 投影层收到 `CompactionCompleted` 时执行**本分支物化折叠**：`DELETE FROM messages WHERE branch_id = 本分支 AND sequence <= compacted_through`（v12 冻结语义：只删本分支行，不动祖先/兄弟分支）。
-4. 读侧水位由 projection 内部的 lineage 水位查询单点提供：沿祖先链取可见 `CompactionCompleted` 的最大 `compacted_through`，仅在读取路径内部过滤 messages（§3.5：不进 `ProjectionSnapshot` 结构、不向消费方暴露）。水位是单一序号，故调用方给出的消息保留集必须是连续后缀（R-07：app 侧 `loop_ctx` 用 `retained_messages` count 后缀策略，与 engine 折叠边界同界，保证当前请求窗口与重启重放水位一致）。
+4. 读侧水位由 projection 内部的 lineage 水位查询单点提供：沿祖先链取可见 `CompactionCompleted` 的最大 `compacted_through`，仅在读取路径内部过滤 messages（§3.5：不进 `ProjectionSnapshot` 结构、不向消费方暴露）。水位是单一序号，故调用方给出的消息保留集必须是连续后缀（R-07：app 侧 `loop_ctx` 用当前可见消息的 `retained_messages` 完整交互后缀策略，与 engine 折叠边界同界，保证当前请求窗口与重启重放水位一致）。
 5. 读侧双保险：`ProjectionSnapshot.messages` 从事件账本按水位重建，因此即便物化表未折叠/被重建，读到的消息窗口一致；recovery 分支不受水位影响，可整段回看。
 
 ### 4.4 CommandLedger 幂等 check/record
@@ -285,6 +287,8 @@ cargo test -p pawork-storage --offline --lib --tests --features compaction,check
 ```
 
 升级 golden 重生成：置 `PAWORK_WRITE_STORAGE_GOLDEN=1` 运行 `session/migration.rs` 中带 `#[ignore]` 的 writer 测试，随后人工 diff `src/session/fixtures/`；未置该环境变量时 writer 拒绝覆盖。
+
+R2 的跨包回归 `app_core::tests::compact_suffix_matches_projection_after_restart` 验证并行工具结果不拆散、原事件逐项不变、recovery 分支、二次压缩和重开 store 后的顺序一致；快照/事件 serde 形状未变。
 
 ## 8. 注意事项与已知限制
 

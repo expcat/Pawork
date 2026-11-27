@@ -238,33 +238,6 @@ impl AppView {
             })
     }
 
-    pub(super) fn on_attach_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_attach_image() {
-            return;
-        }
-        self.files.attachment_target = self
-            .projection
-            .active_workspace_id()
-            .zip(self.projection.active_session_id.as_deref())
-            .map(|(workspace, session)| (workspace.to_string(), session.to_string()));
-        self.close_open_menu(cx);
-        self.select_inspector_tab(InspectorTab::Files, cx);
-        if !self.inspector_open {
-            self.on_toggle_inspector(window, cx);
-        }
-        self.ensure_files(cx);
-        if let Some(ws) = self
-            .inspector_workspace_id()
-            .and_then(|id| self.files.workspaces.get_mut(&id))
-        {
-            ws.sidebar = true;
-            if let Some(filter) = &ws.filter {
-                filter.update(cx, |input, cx| input.set_text("", cx));
-            }
-        }
-        cx.notify();
-    }
-
     pub(super) fn files_panel_tabs(&self, cx: &App) -> Vec<PanelTab> {
         let Some(id) = self.inspector_workspace_id() else {
             return vec![];
@@ -1699,35 +1672,9 @@ mod tests {
                     "分析这张图 @\"图片/屏幕 截图.PNG\" "
                 );
                 assert!(view.projection.active_run_id.is_none());
-                assert!(view.files.workspaces["one"].reading.is_none());
-                assert!(view.files.workspaces["one"].documents.is_empty());
-                // The same picker attaches text without opening or sending it.
-                view.files
-                    .workspaces
-                    .get_mut("one")
-                    .unwrap()
-                    .tree
-                    .get_mut(".")
-                    .unwrap()
-                    .push(FileEntry {
-                        path: "docs/需求 说明.md".into(),
-                        name: "需求 说明.md".into(),
-                        is_dir: false,
-                    });
-                view.activate_composer_action(
-                    super::super::input_area::ComposerAction::ProjectFiles,
-                    window,
-                    cx,
-                );
-                view.files_action("files-entry-docs/需求 说明.md", window, cx);
-                assert!(view
-                    .text_input
-                    .read(cx)
-                    .text()
-                    .ends_with("@\"docs/需求 说明.md\" "));
-                assert!(view.projection.active_run_id.is_none());
                 assert!(view.files.attachment_target.is_none());
                 assert!(view.files.workspaces["one"].reading.is_none());
+                assert!(view.files.workspaces["one"].documents.is_empty());
             })
         });
         cx.run_until_parked();

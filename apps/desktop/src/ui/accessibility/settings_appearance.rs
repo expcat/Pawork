@@ -117,6 +117,16 @@ impl AppView {
 
         page = page.child(
             AxNode::new(
+                "settings-appearance-shortcuts",
+                AxRole::StaticText,
+                t("settings.appearance.scope_title"),
+                self.settings_element_bounds("settings-appearance-shortcuts"),
+            )
+            .value(t("settings.appearance.shortcut_note")),
+        );
+
+        page = page.child(
+            AxNode::new(
                 "settings-appearance-language",
                 AxRole::StaticText,
                 t("settings.appearance.language"),

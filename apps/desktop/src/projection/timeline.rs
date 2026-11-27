@@ -4,7 +4,7 @@ use pawork_client::{TimelineItemKind, TimelinePage};
 
 use crate::ui::i18n::t;
 
-use super::{DesktopProjection, ForkBoundary, TimelineEntry, TimelineEntryKind};
+use super::{DesktopProjection, ForkBoundary, RunDiagnostic, TimelineEntry, TimelineEntryKind};
 
 /// Timeline 渲染行（R4 Wave A F-08 组装纯数据）：连续 ToolCall（同 run
 /// 相邻）合并为 tool activity 组；run 终态条目（fork_boundary 单点判型）
@@ -97,6 +97,11 @@ pub fn run_footer_label(entry: &TimelineEntry) -> Option<&'static str> {
 impl DesktopProjection {
     pub fn apply_timeline_page(&mut self, page: &TimelinePage) {
         for item in &page.items {
+            if item.kind == TimelineItemKind::Diagnostic {
+                if let Some(diagnostic) = history_diagnostic(item) {
+                    self.record_run_diagnostic(diagnostic);
+                }
+            }
             if item.kind == TimelineItemKind::UserMessage {
                 if let Some(run_id) = item.run_id.as_deref() {
                     let echo_id = format!("local-echo-{run_id}");
@@ -254,4 +259,22 @@ impl DesktopProjection {
         });
         true
     }
+}
+
+fn history_diagnostic(item: &pawork_client::TimelineItem) -> Option<RunDiagnostic> {
+    let detail = item.detail.as_deref()?;
+    let (code, raw_details) = detail.split_once(": ")?;
+    let details: serde_json::Value = serde_json::from_str(raw_details).ok()?;
+    let run_id = if code == "goal.run_started" {
+        details["run_id"].as_str().map(str::to_string)
+    } else {
+        item.run_id.clone()
+    };
+    Some(RunDiagnostic {
+        sequence: item.sequence,
+        event_id: item.event_id.clone(),
+        code: code.to_string(),
+        details,
+        run_id,
+    })
 }

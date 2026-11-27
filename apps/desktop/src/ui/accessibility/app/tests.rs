@@ -40,7 +40,7 @@ fn text_scale_feedback_expires_without_clearing_errors(cx: &mut gpui::TestAppCon
             let with_feedback = v.composer_outer_height(40.0, window);
             v.status_hint = Some("new error".into());
             assert_eq!(v.composer_notes().len(), 0);
-            assert_eq!(v.status_bar_trailing_text(), "new error");
+            assert_eq!(v.status_bar_trailing_text().as_deref(), Some("new error"));
             assert!(with_feedback > 0.0);
             cx.notify();
         })
@@ -52,7 +52,7 @@ fn text_scale_feedback_expires_without_clearing_errors(cx: &mut gpui::TestAppCon
             assert!(v.status_feedback.is_none());
             assert_eq!(v.status_hint.as_deref(), Some("new error"));
             assert_eq!(v.composer_notes(), Vec::<(&str, String)>::new());
-            assert_eq!(v.status_bar_trailing_text(), "new error");
+            assert_eq!(v.status_bar_trailing_text().as_deref(), Some("new error"));
             assert_eq!(v.text_scale, TextScale::Percent150);
             let with_error = v.composer_outer_height(40.0, window);
             v.status_hint = None;
@@ -86,7 +86,10 @@ fn text_scale_feedback_expires_without_clearing_errors(cx: &mut gpui::TestAppCon
             );
             assert_eq!(v.status_feedback.as_deref(), Some(t("timeline.copied")));
             v.status_hint = Some("persistent copy error".into());
-            assert_eq!(v.status_bar_trailing_text(), "persistent copy error");
+            assert_eq!(
+                v.status_bar_trailing_text().as_deref(),
+                Some("persistent copy error")
+            );
         });
     });
     cx.run_until_parked();
@@ -95,7 +98,10 @@ fn text_scale_feedback_expires_without_clearing_errors(cx: &mut gpui::TestAppCon
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(v.status_feedback.is_none());
-        assert_eq!(v.status_bar_trailing_text(), "persistent copy error");
+        assert_eq!(
+            v.status_bar_trailing_text().as_deref(),
+            Some("persistent copy error")
+        );
     });
 }
 
@@ -369,6 +375,7 @@ fn header_actions_and_disconnect_hierarchy(cx: &mut gpui::TestAppContext) {
                 session_id: "s-1".into(),
                 started_at_ms: crate::ui::now_unix_ms(),
             });
+            view.projection.active_run_id = Some("r-1".into());
             cx.notify();
         })
     });
@@ -583,7 +590,8 @@ fn conversation_bubbles_and_model_navigation_preserve_draft(cx: &mut gpui::TestA
                 );
                 assert!((bubble.x + bubble.width - actions.x - actions.width).abs() < 2.);
                 let tree = v.accessibility_tree(window, cx);
-                assert!(tree.find("run-status").is_some());
+                assert!(tree.find("status-bar").is_none());
+                assert!(tree.find("run-status").is_none());
                 let ax = tree.find(&entry_menu_identifier("short")).unwrap();
                 assert_eq!(ax.bounds, actions);
                 assert!(ax.actions.contains(&AxAction::Press));
@@ -602,11 +610,11 @@ fn conversation_bubbles_and_model_navigation_preserve_draft(cx: &mut gpui::TestA
             assert!(v.focus_handle.is_focused(window));
             assert_eq!(v.text_input.read(cx).text(), "保留草稿");
             v.on_close_settings(window, cx);
-            assert!(v.run_status_visible());
+            assert!(!v.run_status_visible());
             v.route = AppRoute::Settings;
             assert!(!v.run_status_visible());
             v.route = AppRoute::Workspace;
-            assert!(v.run_status_visible());
+            assert!(!v.run_status_visible());
         })
     });
 }
@@ -1685,6 +1693,192 @@ fn composer_layout_keeps_controls_in_card_and_ax_aligned(cx: &mut gpui::TestAppC
     );
 }
 
+#[gpui::test]
+fn composer_at_candidates_work_across_keyboard_pointer_and_ax(cx: &mut gpui::TestAppContext) {
+    use crate::projection::{SessionSummary, WorkspaceSummary};
+
+    let platform = std::sync::Arc::new(crate::platform::Platform::new());
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        AppView::new(
+            platform,
+            std::env::temp_dir().join("composer-at.sock"),
+            None,
+            cx,
+        )
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.projection.set_connection(ConnectionState::Connected {
+                instance_id: "test".into(),
+            });
+            view.projection.workspaces = vec![WorkspaceSummary {
+                id: "project".into(),
+                name: "Example".into(),
+            }];
+            view.projection.sessions = vec!["s-1", "s-2"]
+                .into_iter()
+                .map(|session_id| SessionSummary {
+                    session_id: session_id.into(),
+                    title: "Draft".into(),
+                    updated_at_ms: 1,
+                    workspace_id: Some("project".into()),
+                    parent_branch_id: None,
+                    forked_from_event_id: None,
+                    active: true,
+                    unstarted: false,
+                })
+                .collect();
+            view.projection.active_session_id = Some("s-1".into());
+            view.activate_composer_action(
+                super::super::super::input_area::ComposerAction::ProjectFiles,
+                window,
+                cx,
+            );
+            assert_eq!(view.text_input.read(cx).text(), "@");
+            assert_eq!(view.composer_at.request.as_ref().unwrap().2, ".");
+            view.composer_at_result(
+                "project".into(),
+                ".".into(),
+                0,
+                Ok(serde_json::json!({"entries": [], "truncated": false})),
+                cx,
+            );
+            assert!(view.composer_at.loading, "stale receipts stay ignored");
+            let epoch = view.composer_at.epoch;
+            view.composer_at_result(
+                "project".into(),
+                ".".into(),
+                epoch,
+                Ok(serde_json::json!({
+                    "entries": [
+                        {"path": "docs", "name": "docs", "is_dir": true},
+                        {"path": "README.md", "name": "README.md", "is_dir": false}
+                    ],
+                    "truncated": false
+                })),
+                cx,
+            );
+        });
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let tree = view.read(cx).accessibility_tree(window, cx);
+        let menu = tree.find("composer-at-menu").unwrap();
+        assert!(menu.find("composer-at-entry-0").is_some());
+        assert!(menu.find("composer-at-entry-1").is_some());
+    });
+
+    // macOS 的 Return key equivalent 会绕过 root key_down，直接提交 action。
+    cx.dispatch_action(crate::ui::SendMessage);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.text_input.read(cx).text(), "@\"docs/");
+            assert_eq!(view.composer_at.request.as_ref().unwrap().2, "docs");
+            let epoch = view.composer_at.epoch;
+            view.composer_at_result(
+                "project".into(),
+                "docs".into(),
+                epoch,
+                Ok(serde_json::json!({
+                    "entries": [
+                        {"path": "docs/api reference.md", "name": "api reference.md", "is_dir": false},
+                        {"path": "docs/notes.md", "name": "notes.md", "is_dir": false}
+                    ],
+                    "truncated": false
+                })),
+                cx,
+            );
+        });
+    });
+    cx.simulate_keystrokes("r");
+    cx.simulate_keystrokes("e");
+    cx.simulate_keystrokes("f");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = view.read(cx);
+        assert_eq!(view.text_input.read(cx).text(), "@\"docs/ref");
+        assert_eq!(view.composer_at_entries().len(), 1);
+        assert_eq!(view.composer_at_entries()[0].path, "docs/api reference.md");
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    let hit = cx.debug_bounds("composer-at-entry-0").unwrap();
+    cx.simulate_click(hit.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.text_input.read(cx).text(),
+            "@\"docs/api reference.md\" "
+        );
+        assert!(view.open_menu.is_none());
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.projection.active_session_id = Some("s-2".into());
+            view.text_input
+                .update(cx, |input, cx| input.reset_text("@", cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let epoch = view.composer_at.epoch;
+            view.composer_at_result(
+                "project".into(),
+                ".".into(),
+                epoch - 1,
+                Ok(serde_json::json!({
+                    "entries": [
+                        {"path": "stale.md", "name": "stale.md", "is_dir": false}
+                    ],
+                    "truncated": false
+                })),
+                cx,
+            );
+            assert!(view.composer_at.loading);
+            assert!(view.composer_at.entries.is_empty());
+            view.composer_at_result(
+                "project".into(),
+                ".".into(),
+                epoch,
+                Ok(serde_json::json!({
+                    "entries": [
+                        {"path": "docs", "name": "docs", "is_dir": true},
+                        {"path": "README.md", "name": "README.md", "is_dir": false}
+                    ],
+                    "truncated": false
+                })),
+                cx,
+            );
+        });
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let tree = view.accessibility_tree(window, cx);
+            let request = AxRequest {
+                identifier: "composer-at-entry-1".into(),
+                action: AxAction::Press,
+                value: None,
+            };
+            assert!(tree.permits(&request));
+            view.handle_accessibility_request(request, window, cx);
+            assert_eq!(view.text_input.read(cx).text(), "@\"README.md\" ");
+        });
+    });
+}
+
 /// UX-03：项目筛选不重绑任务，项目新建入口、限制和上下文共用可换行的元信息。
 #[gpui::test]
 fn project_task_guidance_preserves_context_and_wraps(cx: &mut gpui::TestAppContext) {
@@ -1881,7 +2075,10 @@ fn project_task_guidance_preserves_context_and_wraps(cx: &mut gpui::TestAppConte
             assert!(!view.composer_file_tools_unavailable_visible());
             assert!(!view.composer_project_task_visible());
             assert_eq!(view.composer_notes(), Vec::<(&str, String)>::new());
-            assert_eq!(view.status_bar_trailing_text(), "keep status");
+            assert_eq!(
+                view.status_bar_trailing_text().as_deref(),
+                Some("keep status")
+            );
             let tree = view.accessibility_tree(window, cx);
             assert!(tree.find("composer-file-tools-hint").is_none());
             assert!(tree.find("composer-project-task").is_none());
@@ -7670,6 +7867,177 @@ fn work_panel_refresh_layout_keyboard_pointer_and_ax(cx: &mut gpui::TestAppConte
             view.activate_changes_refresh(cx);
         })
     });
+}
+
+/// R6: Run evidence reveals the existing command result through pointer,
+/// keyboard and AX, without borrowing another Run's active state.
+#[gpui::test]
+fn resources_reveal_run_evidence_across_pointer_keyboard_and_ax(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size, Modifiers};
+
+    let platform = std::sync::Arc::new(crate::platform::Platform::new());
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        AppView::new(
+            platform,
+            std::env::temp_dir().join("r6-resources-reveal.sock"),
+            None,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(1440.0), px(1024.0)));
+    let tool =
+        |sequence, event_id: &str, name: &str, arguments: &str, result: &str| TimelineEntry {
+            sequence,
+            event_id: event_id.into(),
+            kind: TimelineEntryKind::ToolCall {
+                name: name.into(),
+                status: "succeeded".into(),
+                detail: Some(result.into()),
+                arguments: Some(arguments.into()),
+            },
+            fork_boundary: None,
+            timestamp: sequence.to_string(),
+            run_id: Some("r-evidence".into()),
+        };
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.projection.active_session_id = Some("s-evidence".into());
+            view.projection.timeline.entries = vec![
+                TimelineEntry {
+                    sequence: 1,
+                    event_id: "user-evidence".into(),
+                    kind: TimelineEntryKind::UserMessage {
+                        text: "verify @src/lib.rs".into(),
+                    },
+                    fork_boundary: None,
+                    timestamp: "1".into(),
+                    run_id: Some("r-evidence".into()),
+                },
+                tool(
+                    2,
+                    "read-evidence",
+                    "read_file",
+                    r#"{"path":"src/lib.rs"}"#,
+                    "source",
+                ),
+                tool(
+                    3,
+                    "command-evidence",
+                    "run_command",
+                    r#"{"command":"cargo test -p pawork-desktop"}"#,
+                    "exit 0\nartifact-test-result",
+                ),
+                TimelineEntry {
+                    sequence: 4,
+                    event_id: "terminal-evidence".into(),
+                    kind: TimelineEntryKind::RunState("run completed".into()),
+                    fork_boundary: Some(ForkBoundary::Completed),
+                    timestamp: "4".into(),
+                    run_id: Some("r-evidence".into()),
+                },
+            ];
+            view.projection.run_diagnostics = vec![
+                crate::projection::RunDiagnostic {
+                    sequence: 5,
+                    event_id: "explicit-evidence".into(),
+                    code: "resources.explicit_files".into(),
+                    details: serde_json::json!({"files":[{
+                        "kind":"file","resource_id":"src/lib.rs","status":"truncated"
+                    }]}),
+                    run_id: Some("r-evidence".into()),
+                },
+                crate::projection::RunDiagnostic {
+                    sequence: 6,
+                    event_id: "budget-evidence".into(),
+                    code: "context.request_budget".into(),
+                    details: serde_json::json!({
+                        "estimated_input_tokens":321,
+                        "tool_names":["read_file","run_command"]
+                    }),
+                    run_id: Some("r-evidence".into()),
+                },
+            ];
+            view.resources.fetch = ResourcesFetch::Ready;
+            view.inspector_tab = InspectorTab::Resources;
+            view.timeline_changed();
+            cx.notify();
+        })
+    });
+
+    let reveal_id: &'static str =
+        Box::leak(crate::ui::resources::resources_reveal_run_id("r-evidence").into_boxed_str());
+    for channel in 0..4 {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.expanded_timeline_details.clear();
+                view.timeline_following = true;
+                view.timeline_navigation.reading = false;
+                view.inspector_open = true;
+                view.inspector_motion.snap(metrics::INSPECTOR_WIDTH);
+                cx.notify();
+            })
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let hit = cx
+            .debug_bounds(reveal_id)
+            .expect("visible Run reveal button");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let tree = view.accessibility_tree(window, cx);
+                let section = tree
+                    .find(&crate::ui::resources::resources_run_section_id(
+                        "r-evidence",
+                    ))
+                    .expect("Run evidence AX group");
+                let value = section.value.as_deref().unwrap();
+                assert!(value.contains("src/lib.rs · truncated"));
+                assert!(value.contains("read_file · run_command"));
+                assert!(tree.find(reveal_id).unwrap().enabled);
+                view.handle_accessibility_request(
+                    AxRequest {
+                        identifier: reveal_id.into(),
+                        action: AxAction::Focus,
+                        value: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(view.resources.run_focus[reveal_id].is_focused(window));
+            })
+        });
+        match channel {
+            0 => cx.simulate_click(hit.center(), Modifiers::none()),
+            1 => cx.simulate_keystrokes("enter"),
+            2 => cx.simulate_keystrokes("space"),
+            _ => cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.handle_accessibility_request(
+                        AxRequest {
+                            identifier: reveal_id.into(),
+                            action: AxAction::Press,
+                            value: None,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            }),
+        }
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |view, _cx| {
+                assert!(!view.inspector_open, "channel {channel}");
+                assert!(!view.timeline_following, "channel {channel}");
+                assert!(view.expanded_timeline_details.contains("read-evidence"));
+                assert!(view
+                    .expanded_timeline_details
+                    .contains("command-evidence:result"));
+            })
+        });
+    }
 }
 
 #[gpui::test]

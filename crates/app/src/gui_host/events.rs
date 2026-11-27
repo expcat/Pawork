@@ -60,12 +60,16 @@ pub(in crate::gui_host) fn broadcast_event(envelope: &AgentEventEnvelope) -> Opt
             run_id: run,
             state: RunState::Failed,
         },
-        AgentEvent::Diagnostic { code, details } => map_diagnostic(code, details),
+        AgentEvent::Diagnostic { code, details } => map_diagnostic(code, details, &run),
         _ => return None,
     })
 }
 
-fn map_diagnostic(code: &str, details: &serde_json::Value) -> AppEvent {
+fn map_diagnostic(
+    code: &str,
+    details: &serde_json::Value,
+    source_run_id: &pawork_domain::RunId,
+) -> AppEvent {
     if code.starts_with("degrade.") {
         let level = details
             .get("severity")
@@ -82,6 +86,12 @@ fn map_diagnostic(code: &str, details: &serde_json::Value) -> AppEvent {
             code: code.to_string(),
             message,
         };
+    }
+    let mut details = details.clone();
+    if let Some(object) = details.as_object_mut() {
+        object
+            .entry("source_run_id")
+            .or_insert_with(|| serde_json::Value::String(source_run_id.as_str().into()));
     }
     AppEvent::Diagnostic {
         level: DiagnosticLevel::Info,
@@ -101,7 +111,7 @@ fn diagnostic_level_from_str(value: &str) -> DiagnosticLevel {
 
 // Pin: degrade.* Diagnostic codes stay on AppEvent::Diagnostic. Do not add a
 // dedicated AppEvent arm; desktop projection currently ignores these codes.
-const _: fn(&str, &serde_json::Value) -> AppEvent = map_diagnostic;
+const _: fn(&str, &serde_json::Value, &pawork_domain::RunId) -> AppEvent = map_diagnostic;
 
 /// 幂等按 GUI 客户端列式隔离：command_id / key 保持原值，scope 单独成列。
 pub(in crate::gui_host) fn client_scope_from_source(source: &CommandSource) -> String {
@@ -264,8 +274,39 @@ mod tests {
             AppEvent::Diagnostic {
                 level: DiagnosticLevel::Info,
                 code: "model.switched".into(),
-                message: details.to_string(),
+                message: json!({"from": {"model": "a"}, "source_run_id": "run-1"}).to_string(),
             }
         );
+    }
+
+    #[test]
+    fn goal_diagnostic_keeps_actual_run_distinct_from_tracking_run() {
+        let details = json!({"goal_id": "goal-1", "run_id": "actual-run"});
+        let event = broadcast_event(&envelope(AgentEvent::Diagnostic {
+            code: "goal.run_started".into(),
+            details: details.clone(),
+        }))
+        .expect("mapped");
+        let AppEvent::Diagnostic { message, .. } = event else {
+            panic!("expected diagnostic");
+        };
+        let mapped: serde_json::Value = serde_json::from_str(&message).expect("JSON details");
+        assert_eq!(mapped["goal_id"], "goal-1");
+        assert_eq!(mapped["run_id"], "actual-run");
+        assert_eq!(mapped["source_run_id"], "run-1");
+    }
+
+    #[test]
+    fn existing_source_run_id_is_not_overwritten() {
+        let event = broadcast_event(&envelope(AgentEvent::Diagnostic {
+            code: "resources.injected".into(),
+            details: json!({"source_run_id": "original", "layers": []}),
+        }))
+        .expect("mapped");
+        let AppEvent::Diagnostic { message, .. } = event else {
+            panic!("expected diagnostic");
+        };
+        let mapped: serde_json::Value = serde_json::from_str(&message).expect("JSON details");
+        assert_eq!(mapped["source_run_id"], "original");
     }
 }

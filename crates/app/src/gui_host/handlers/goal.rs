@@ -361,18 +361,19 @@ async fn run_goal(
         if goal.remaining_runs() == 0 {
             break "run_limit_reached".into();
         }
+        let progress = match adapter
+            .core
+            .read()
+            .await
+            .goal_progress(session, &goal)
+            .await
+        {
+            Ok(progress) => progress,
+            Err(_) => break "goal_replay_failed".into(),
+        };
         let command = AppCommand::RunStart {
             session_id: session.clone(),
-            user_message: format!(
-                "Continue this explicit goal: {}\nSuccess criteria:\n{}\nDirection:\n{}\nPerform the next useful step and report evidence. Do not declare user-reviewed criteria achieved yourself.",
-                goal.title,
-                goal.criteria
-                    .iter()
-                    .map(|c| c.description.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                goal.steering.join("\n")
-            ),
+            user_message: crate::goal_host::goal_prompt(&goal, &progress),
             model: Some(model.clone()),
             provider: Some(provider.clone()),
             profile: None,
@@ -397,11 +398,57 @@ async fn run_goal(
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        // The run's terminal event is durable. Hold the existing session slot
+        // across next_sequence + append so Plan and other Host commands cannot
+        // allocate the same sequence in between.
+        let linkage_slot = loop {
+            if let Ok(slot) = SessionSlotGuard::acquire(adapter, session) {
+                break Some(slot);
+            }
+            if adapter.runs.is_stopping() {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let tracking_failed = if let Some(_linkage_slot) = linkage_slot {
+            match adapter
+                .core
+                .read()
+                .await
+                .persist_goal_run_started(session, &goal.goal_id, &run)
+                .await
+            {
+                Ok(()) => false,
+                Err(error) => {
+                    tracing::error!(%error, "goal run linkage persistence failed");
+                    true
+                }
+            }
+        } else {
+            false
+        };
         if adapter.runs.is_stopping() {
             break "host_stopped".into();
         }
         if stop.is_cancelled() {
             break "user_paused".into();
+        }
+        if tracking_failed {
+            break "goal_run_tracking_failed".into();
+        }
+        match adapter
+            .core
+            .read()
+            .await
+            .goal_progress(session, &goal)
+            .await
+        {
+            Ok(progress) => {
+                if let Some(reason) = progress.stall_reason {
+                    break reason;
+                }
+            }
+            Err(_) => break "goal_replay_failed".into(),
         }
         match adapter.core.read().await.goal_snapshot(session).await {
             Ok(Some(goal)) if goal.remaining_tokens() == 0 => {

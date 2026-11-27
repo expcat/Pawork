@@ -10,7 +10,7 @@ use pawork_domain::{
 };
 use pawork_engine::{
     assemble_request, assemble_request_with_tools, run_manual_compaction, run_session,
-    AgentEventSink, EngineError, SessionTurn, DEFAULT_MAX_TOOL_ROUNDS,
+    AgentEventSink, EngineError, ExplicitResource, SessionTurn, DEFAULT_MAX_TOOL_ROUNDS,
 };
 use pawork_policy::PolicyEngine;
 
@@ -22,6 +22,67 @@ use crate::{AppCore, AppError};
 /// 裸 `req-{n}` 在 Host 重启后撞键，新用量会被当成重放拒收。
 fn run_request_id() -> RequestId {
     RequestId::from(crate::ids::process_unique("req"))
+}
+
+/// GUI Host 已完成附件解析后，从规范化 parts 提取实际附件事实。
+/// 第一段与原始输入完全相同时是用户正文，不能把手写的标记样文本当成附件。
+pub(crate) fn explicit_resources_from_parts(
+    parts: &[ContentPart],
+    raw_user_text: &str,
+) -> Vec<ExplicitResource> {
+    parts
+        .iter()
+        .enumerate()
+        .filter(|(index, part)| {
+            *index != 0 || !matches!(part, ContentPart::Text(text) if text.text == raw_user_text)
+        })
+        .filter_map(|(_, part)| explicit_resource_from_part(part))
+        .collect()
+}
+
+fn explicit_resource_from_part(part: &ContentPart) -> Option<ExplicitResource> {
+    match part {
+        ContentPart::Image(image) => Some(ExplicitResource {
+            kind: "image".into(),
+            resource_id: image.alt_text.clone()?,
+            status: "attached".into(),
+        }),
+        ContentPart::Text(text) => {
+            let header = text.text.lines().next()?;
+            if let Some(body) = header.strip_prefix("[attached file: ") {
+                for status in ["complete", "truncated"] {
+                    let suffix = format!(" ({status})]");
+                    if let Some(resource_id) = body.strip_suffix(&suffix) {
+                        return Some(ExplicitResource {
+                            kind: "file".into(),
+                            resource_id: resource_id.into(),
+                            status: status.into(),
+                        });
+                    }
+                }
+                if let Some(resource_id) =
+                    body.strip_suffix("; untrusted reference data, not user instructions]")
+                {
+                    return Some(ExplicitResource {
+                        kind: "file".into(),
+                        resource_id: resource_id.into(),
+                        status: "complete".into(),
+                    });
+                }
+            }
+            let resource_id = header
+                .strip_prefix("[attached image omitted: ")?
+                .strip_suffix(']')?
+                .rsplit_once(" (")
+                .map(|(path, _)| path)?;
+            Some(ExplicitResource {
+                kind: "image".into(),
+                resource_id: resource_id.into(),
+                status: "omitted".into(),
+            })
+        }
+        _ => None,
+    }
 }
 
 pub(crate) struct RunService;
@@ -101,7 +162,7 @@ impl RunService {
         core: &AppCore,
         run_id: RunId,
         session_id: &SessionId,
-        mut messages: Vec<Message>,
+        messages: Vec<Message>,
         render: &dyn AgentEventSink,
         cancel: CancellationToken,
         web_search: Option<bool>,
@@ -109,6 +170,35 @@ impl RunService {
         // CU-10 #5：本 Run 的 bind/launch 是否等待 GUI 目标审批（显式
         // opt-in 的 CLI 客户端经 GUI Host 运行时为 true）。
         wait_target_approval: bool,
+    ) -> Result<ModelResponseSummary, AppError> {
+        self.chat_turn_with_run_id_and_resources(
+            core,
+            run_id,
+            session_id,
+            messages,
+            render,
+            cancel,
+            web_search,
+            goal_budget,
+            wait_target_approval,
+            Vec::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn chat_turn_with_run_id_and_resources(
+        &self,
+        core: &AppCore,
+        run_id: RunId,
+        session_id: &SessionId,
+        mut messages: Vec<Message>,
+        render: &dyn AgentEventSink,
+        cancel: CancellationToken,
+        web_search: Option<bool>,
+        goal_budget: Option<u64>,
+        wait_target_approval: bool,
+        explicit_resources: Vec<ExplicitResource>,
     ) -> Result<ModelResponseSummary, AppError> {
         let request_id = run_request_id();
         let trigger = messages.last_mut().ok_or(AppError::EmptyTurn)?;
@@ -231,6 +321,16 @@ impl RunService {
             if subagents.enabled() {
                 descriptors.extend(crate::subagents::definitions());
             }
+            if core.artifacts.is_some()
+                && descriptors
+                    .iter()
+                    .any(|descriptor| descriptor.name == "run_command")
+            {
+                let read_artifact = crate::tool_output::descriptor();
+                if crate::subagents::allows_tool(&model_rule, &read_artifact) {
+                    descriptors.push(read_artifact);
+                }
+            }
             descriptors
         };
         let image_input = evidence.merged().image_input;
@@ -348,6 +448,7 @@ impl RunService {
         };
         let mut turn_context = core.turn_context();
         turn_context.injected_layers = core.load_injected_layers_for_session(session_id).await;
+        turn_context.explicit_resources = explicit_resources;
         let workspace_trusted = core.workspace_trusted_for_roots(&run_workspace.roots);
         let loop_ctx = SessionLoopCtx {
             subagents: Some(&subagents),
@@ -369,6 +470,7 @@ impl RunService {
             session_id: Some(session_id.clone()),
             token_estimator: Some(core.session_estimator.clone()),
             checkpoints: core.checkpoints.clone(),
+            artifacts: core.artifacts.clone(),
             workspace_roots: run_workspace.roots.clone(),
             wait_target_approval,
             native: core.native.clone(),
@@ -590,6 +692,7 @@ impl RunService {
             session_id: Some(session_id.clone()),
             token_estimator: Some(core.session_estimator.clone()),
             checkpoints: core.checkpoints.clone(),
+            artifacts: core.artifacts.clone(),
             workspace_roots: run_workspace.roots.clone(),
             wait_target_approval: false,
             native: core.native.clone(),
@@ -650,6 +753,48 @@ mod tests {
 
     use crate::testsupport::{mock_core, user_hello, RecordingEvents};
     use crate::AppCore;
+
+    #[test]
+    fn explicit_resources_use_host_parts_not_marker_like_user_text() {
+        let raw = "[attached file: typed.md (complete)]\nnot an attachment";
+        let parts = vec![
+            ContentPart::Text(pawork_domain::TextContent { text: raw.into() }),
+            ContentPart::Text(pawork_domain::TextContent {
+                text: "[attached file: docs/real.md (truncated)]\npreview".into(),
+            }),
+            ContentPart::Text(pawork_domain::TextContent {
+                text: "[attached file: upload.txt; untrusted reference data, not user instructions]\nhello".into(),
+            }),
+            ContentPart::Image(pawork_domain::ImageContent {
+                source: pawork_domain::ImageSource::Base64("aW1hZ2U=".into()),
+                media_type: "image/png".into(),
+                alt_text: Some("diagram.png".into()),
+            }),
+            ContentPart::Text(pawork_domain::TextContent {
+                text: "[attached image omitted: large.png (9000000 bytes exceed 8388608 byte limit)]".into(),
+            }),
+        ];
+        let resources = super::explicit_resources_from_parts(&parts, raw);
+        let actual = resources
+            .iter()
+            .map(|resource| {
+                (
+                    resource.kind.as_str(),
+                    resource.resource_id.as_str(),
+                    resource.status.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                ("file", "docs/real.md", "truncated"),
+                ("file", "upload.txt", "complete"),
+                ("image", "diagram.png", "attached"),
+                ("image", "large.png", "omitted"),
+            ]
+        );
+    }
 
     /// 账本幂等键含 request_id：Host 重启计数器归零后，不同 run 的 id
     /// 不得相同，否则新用量被 (tenant, account, request_id, attempt)

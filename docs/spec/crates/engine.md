@@ -17,13 +17,13 @@
 | `src/tool_loop/round.rs` | ~110 | 单轮 `run_turn` 收集（`collect_stream_round`，请求按引用透传：工具循环每轮直接 `&current`，不 clone 全历史）、助手消息装配、usage 饱和加法 |
 | `src/tool_loop/approval.rs` | ~110 | `wait_and_apply`：`request_approval` await 后补发 `ToolApprovalResponded`；gate 数不匹配 fail-closed Denied；ApprovedForRun 跨轮记忆 |
 | `src/tool_loop/exec.rs` | ~295 | 待执行调用解析、写快照、`execute_tools`、结果对齐与 `MessageCommitted` |
-| `src/tool_loop/compaction.rs` | ~500 | 注入层、输入估算、软限压缩 / 硬限截断、`run_manual_compaction` |
+| `src/tool_loop/compaction.rs` | ~750 | 注入层、输入估算、软限压缩 / 硬限截断、`run_manual_compaction` |
 | `src/tool_loop/tests.rs` | ~2664 | 原 `tool_loop.rs` 内联测试整文件迁入（`#[cfg(test)]`） |
 | `src/session_turn.rs` | ~60 | `SessionTurn`（会话轮次标识 + start_sequence）；墙钟经 `Timestamp::now()`；工具循环共享的 usage 归并 helper（`optional_usage` / `last_stream_usage`，`pub(crate)`） |
 | `src/appender.rs` | ~330 | `AssembledTurn`：把 `ProviderStreamEvent` 流折叠成一条助手 `Message`（text / thinking / reasoning / tool_calls / summary）；`PendingToolCall`；`ToolCallResult`；`tool_results_message` |
 | `src/cancel.rs` | ~120 | `CancelHandle`（原子幂等 cancel：只取消根 token）；`CancelReason` / `CancelReceipt`（`already_cancelled`） |
 | `src/event.rs` | ~245 | `EngineError`；`AgentEventSink` trait；`EventEmitter`（pub(crate)，sequence 分配 + 信封封装）；`LoopEventEmitter`（工具流事件入口）；`LoopSink`（pub(crate)，Provider 事件双写：映射转发 + 缓冲）；`map_provider_event` |
-| `src/context/mod.rs` | ~65 | `context` 门面；`ContextLimits`（硬预算 + 历史软限）；`InjectedLayer`（宿主注入的系统提示层）；`TurnContext`（默认全禁用，retained 4） |
+| `src/context/mod.rs` | ~76 | `context` 门面；`ContextLimits`（硬预算 + 历史软限）；`InjectedLayer`（宿主注入的系统提示层）；`ExplicitResource`（宿主已展开的显式附件事实）；`TurnContext`（默认全禁用，retained 4，显式资源默认为空） |
 | `src/context/budget.rs` | ~90 | `ContextBudget`（`from_context_window` 推导 `max_input_tokens`，serde 形状冻结）；`ContextBudgetBreakdown` 占用明细 |
 | `src/context/compaction.rs` | ~150 | `compute_compaction` 触发判定纯函数（硬限优先于软限）；`CompactionReason` / `CompactionTrigger`（serde snake_case）；`AutoCompactionReason`（engine → host 原因，含 `Manual`） |
 | `src/context/token.rs` | ~290 | `TokenEstimator` trait（`count_text` 为核心，message / content part / tool schema 计数为默认实现）；`HeuristicEstimator`（非 CJK chars/4，CJK/Kana/Hangul 按 1 字符/token）；`ToolSchema`；`MESSAGE_FRAMING_TOKENS` 由 `count_message` 直接使用；`reply_primer_tokens`（pub(crate)） |
@@ -58,7 +58,7 @@
 
 ### 3.4 手动压缩
 
-- `run_manual_compaction(provider, request, turn, events, cancel, loop_ctx, context) -> Result<Vec<Message>, EngineError>`：REPL `/compact` 等入口。不是 run：不发 `RunStarted` / `RunCancelled`，事件序直接 `CompactionStarted → MessageCommitted(summary) → CompactionCompleted`（复用自动链同一内部函数，reason 为 `AutoCompactionReason::Manual`）。`messages.len() <= retained_messages` 时返回 `Err`（nothing to compact）。返回重建后的消息列表（summary + retained tail）。**取消语义（R-18）**：摘要请求的 `Cancelled` 不再降级为结构摘要——直接上抛；摘要返回时令牌已取消同样按取消处理；持久提交（`compact_history`）前再查一次取消。取消路径不产生任何压缩事件，手动入口返回 `EngineError::Provider(Cancelled)`（`is_cancelled()` 为真）。
+- `run_manual_compaction(provider, request, turn, events, cancel, loop_ctx, context) -> Result<Vec<Message>, EngineError>`：REPL `/compact` 等入口。不是 run：不发 `RunStarted` / `RunCancelled`，事件序为 `Diagnostic(context.compaction_summary) → CompactionStarted → MessageCommitted(summary) → CompactionCompleted`（复用自动链同一内部函数，reason 为 `AutoCompactionReason::Manual`）。没有位于保留尾部之前的完整交互切点时返回 `Err`（nothing to compact）。返回与持久恢复同序的消息列表（retained tail + summary）。**取消语义（R-18）**：摘要请求的 `Cancelled` 不再降级为结构摘要——直接上抛；摘要返回时令牌已取消同样按取消处理；持久提交（`compact_history`）前再查一次取消。预取消无事件；摘要已发出后取消只允许 `context.compaction_summary` 安全诊断，不产生压缩提交事件，手动入口返回 `EngineError::Provider(Cancelled)`（`is_cancelled()` 为真）。
 - `SessionTurn { session_id, run_id, provider_id, model, start_sequence, trigger_message, timestamp }`；`SessionTurn::new` 以 `Timestamp::now()` 取当前时间。ADR-057：`run_session` 与手动压缩以该 turn 的真实 session_id 覆盖请求值；工具续轮与自动/手动摘要请求保留此身份，不按 Provider 名称分支。
 
 ### 3.5 事件与错误
@@ -78,7 +78,10 @@
 | `RunStarted` | run 开始，携带 trigger_message_id |
 | `MessageCommitted` | 用户触发消息 / 每轮助手消息 / 每轮工具结果消息 / 压缩摘要消息 |
 | `Diagnostic(resources.injected)` | 注入层非空时一次 |
+| `Diagnostic(resources.explicit_files)` | 显式资源非空时一次；details.files 保留 Host 已展开的 kind / resource_id / status，Engine 不解析附件标记文本 |
 | `ContextPrepared` | 每轮请求前（硬限截断后重发一次） |
+| `Diagnostic(context.request_budget)` | 配置 estimator 时每轮 Provider 请求前一次；details 含 request/provider/model、实际请求 tool_names、message/tool 数、system/tool schema/history/tool result/other history 与总输入估算、estimator 标记，不发于未知 estimator 的 Run |
+| `Diagnostic(context.compaction_summary)` | 内部摘要完成/失败/已开始后取消；只记录状态、降级原因枚举、截断标记、估算与可选实际用量，不含正文和错误详情；不计入正式 usage/Goal 预算 |
 | `CompactionStarted / CompactionCompleted` | 软限压缩链或手动压缩 |
 | `Diagnostic(context_hard_truncated)` | 硬限截断发生时 |
 | `Diagnostic(context.observation_images_trimmed)` | CU-12 请求侧观测图像裁剪发生时（每轮最多一次），details 含 trimmed / retained 图像数与字节及预算 |
@@ -103,9 +106,11 @@
 - `ContextBudget::from_context_window(window, output_reserve, thinking_reserve)`：`max_input_tokens = window - reserves`（饱和到 0）；默认 128k/4k/0。serde 形状与 V1 一致（冻结）。
 - `compute_compaction(&ContextBudgetBreakdown, history_soft_limit) -> Option<CompactionTrigger>`：`estimated_input_tokens > max_input_tokens` → `InputBudgetExceeded`（优先）；否则 `history_tokens > soft` → `HistorySoftLimit`；否则 None。
 - `TokenEstimator`：`count_text` 唯一必须实现的核心；`count_message`（+4 framing）/ `count_content_part`（图片 85 placeholder；Reasoning 只数 summary）/ `count_tool_schemas`（JSON 序列化 + 每工具 +8）均为默认实现。`HeuristicEstimator::new(chars_per_token)`（默认 4；CJK 类字符恒按 1 字符/token）。
+- R4 `context.request_budget` 复用上述 estimator 分解每次实际请求；`tool_result_tokens` 只统计 Tool 角色消息，`other_history_tokens = history_tokens - tool_result_tokens`（饱和减法）。这些是配置估算器的计数，不等同 Provider 实报 usage 或费用。
+- R6 `ExplicitResource { kind, resource_id, status }` 是 Host 已展开并放入本轮用户消息的显式文件 / 图片事实；`TurnContext.explicit_resources` 只转发这份结构化事实，非空时发 `resources.explicit_files`，不在 Engine 内解析 Host 标记。
 - `trim_observation_images(&mut [Message], retained_image_bytes) -> ObservationImageTrim`（CU-12，请求侧截图历史裁剪）：只处理 `Tool` 角色消息内 `ToolResultContent` 的 `ImageSource::Base64` 图像（用户附图、`Url` / `Artifact` 来源不动；`Tool` 消息顶层直接挂的图像也不动——生产循环把工具结果统一包装为 `ToolResult`，顶层图像既不裁剪也不参与最新观测判定）；最后一条含图像的 `Tool` 消息（最新观测）全部图像无条件保留、不占预算；更早图像从新到旧在预算内保留；被裁剪图像原位替换为 `[image trimmed: … retained in session history]` 文本说明（不用 `ArtifactRef`——Chat / Responses 会丢弃 Artifact 类型图像来源），同一 tool result 的文本部分（观测 metadata 等）原样保留。
 - `observation_image_budget_bytes(&ContextBudget) -> u64`：旧观测图像保留预算 = `max_input_tokens` × 4 字符/token（与 `HeuristicEstimator` 默认口径一致）。token 估算器对图像只计 85 placeholder token，反映不了 base64 在请求体中的真实体量，图像因此单独按字节设限。最新观测全部保留且不占该预算，所以它不是请求全部图像的总字节上限；CU-12 主路径中旧图预算 3_000，最终请求的 B+C 载荷为 4_000 字节。
-- `TurnContext { limits, estimator, retained_messages（默认 4）, injected_layers }`：`Default` 全禁用，行为与未接线时完全一致（估算 0、不压缩、不截断、不注入）。
+- `TurnContext { limits, estimator, retained_messages（默认 4）, injected_layers, explicit_resources }`：`Default` 全禁用且资源列表为空，行为与未接线时完全一致（估算 0、不压缩、不截断、不注入、无显式资源诊断）。
 
 ## 4. 核心行为与数据流
 
@@ -113,13 +118,13 @@
 
 1. 校验 `start_sequence >= 1`；创建 `EventEmitter`（原子 sequence 分配器）。
 2. 发 `RunStarted { trigger_message_id }` → `MessageCommitted`（用户触发消息）。已取消则发 `RunCancelled` 返回。
-3. 注入资源层：`injected_layers` 非空时拼为一条 `System` 消息（固定 id `msg-resources`，格式 `[kind] resource_id\ncontent` 以空行连接）插到消息最前（幂等：先移除同 id 旧条目），并发 `Diagnostic { code: "resources.injected" }`（含每层 byte_len）。
+3. 注入资源层：`injected_layers` 非空时拼为一条 `System` 消息（固定 id `msg-resources`，格式 `[kind] resource_id\ncontent` 以空行连接）插到消息最前（幂等：先移除同 id 旧条目），并发 `Diagnostic { code: "resources.injected" }`（含每层 byte_len）。`explicit_resources` 非空时另发 `Diagnostic { code: "resources.explicit_files" }`，逐项保留 kind / resource_id / status；空列表不发该诊断。
 4. **每轮循环**：
    1. 取消检查（命中 → `RunCancelled` + `Err(cancelled)`）。
     2. CU-12 观测图像裁剪（`limits` 配置时）：对请求副本执行 `trim_observation_images`（语义见 §3.7），有裁剪时发 `Diagnostic { code: "context.observation_images_trimmed" }`；只改请求副本，`MessageCommitted` 持久历史与重放不受影响。
     3. 估算输入 token 并发 `ContextPrepared { message_count, estimated_input_tokens }`（estimator 未配置时 estimated 恒 0）。
-    4. 上下文收敛（须同时配置 limits 与 estimator）：软限命中先走压缩链（见 4.2）并重建消息 + 重注入资源层 + 重估算；压缩后仍超硬限、或纯硬限（软限未命中，压缩无收益）时 `truncate_for_budget` 从最旧非 System 消息开始丢弃（永不丢最后 `retained_messages` 条），发 `Diagnostic { code: "context_hard_truncated" }` 并重发 `ContextPrepared`。
-    5. 发 `ProviderRequestStarted` → 内部 `run_turn`（`LoopSink` 把每个 `ProviderStreamEvent` 映射为 AgentEvent 实时转发 + 原样缓冲；sink persist 失败被记录并优先返回，不再补终态事件）。
+    4. 上下文收敛（须同时配置 limits 与 estimator）：软限命中先走压缩链（见 4.2）并重建消息 + 重注入资源层 + 重估算；压缩后仍超硬限、或纯硬限（软限未命中，压缩无收益）时 `truncate_for_budget` 从最旧完整工具交互开始丢弃非 System 消息（保留至少最后 `retained_messages` 条，切点命中交互内部时整组保留），发 `Diagnostic { code: "context_hard_truncated" }` 并重发 `ContextPrepared`。
+    5. estimator 已配置时发 `Diagnostic { code: "context.request_budget" }`，随后发 `ProviderRequestStarted` → 内部 `run_turn`（`LoopSink` 把每个 `ProviderStreamEvent` 映射为 AgentEvent 实时转发 + 原样缓冲；sink persist 失败被记录并优先返回，不再补终态事件）。
     6. 成功：`AssembledTurn` 折叠缓冲事件为助手消息（metadata 带 usage / stop_reason / provider / model），发 `MessageCommitted(assistant)`，usage 累计入 run。无 tool call → 发 `RunCompleted`（usage 为 run 累计）并返回。
     7. 有 tool call：调 `request_approval(invocations, run_approved, ...)`。返回后再查取消。**gate 数与调用数不匹配 → 协议违约，fail-closed**：全部按 `Denied` 处理、不执行任何调用，且由 engine 补发每个调用的 `ToolApprovalRequested`；正常路径由 `apply_approval_gates` 求出放行集（`NotRequired` 直接放行；`Asked(ApprovedOnce | ApprovedForRun)` 放行，`ApprovedForRun` 置位 run 级记忆，此后同 run 的非拒绝决策自动升级为 `ApprovedForRun`）。对每个 `Asked` 决策发 `ToolApprovalResponded { decision }`。
     8. `snapshot_write_tools(to_run)` → 每个快照发 `CheckpointCreated`。
@@ -130,12 +135,15 @@
 
 ### 4.2 压缩链（自动软限 / 手动共用 `compact_messages`）
 
-1. `messages.len() <= retained_messages` → 不压缩（自动路径静默跳过，手动路径在入口即报错）。
-2. 切分：前段 = 被压缩区间，尾段 = 最后 `retained_messages` 条。
-3. `summarize_history`：向 provider 发**内部**摘要请求（`assemble_request`、保留原请求 session_id、无 tools、固定 User 指令前缀）；该请求不进 `AgentEventSink`、usage 不计入 run。失败或空摘要时降级结构性摘要（首条 User 消息截 2000 chars + 最后一条截 500 chars）。
+1. 从 `len - retained_messages` 向前找 `domain::tool_interaction_boundaries` 的最近切点；一条助手消息的并行调用全部取得结果后才闭合，未完成交互始终留在尾部。切点为 0 时自动跳过、手动返回 nothing to compact。
+2. 前段进入摘要，后段至少保留 `retained_messages` 条；与 App/Storage 共用同一纯函数，单一水位仍能表达连续后缀。硬截断也只能删除整组，保留的 System/尾组仍超预算时 Diagnostic 的 `over_budget=true`，不能宣称已满足硬限；硬截断只影响请求副本，不折叠原历史。
+3. `summarize_history`：内部请求保留 session_id、无 tools；固定 System 摘要指令与 User 历史材料分开。历史材料按角色收集文本、调用名/JSON 参数、嵌套结果成功/失败及文本、消息/结果已有 artifact 引用；图像/视频只保留真实类型和 URL/artifact，inline 图像与 reasoning payload 不进入材料。工具数据保持不可信，不提升为系统指令。
+   - 材料总上限 16,384 字符、单消息最多 4,096、单项最多 2,048，截断保留首尾预览并标记；嵌套最大深度 8。已知窗口用注入估算器缩减每条消息份额，连摘要指令都放不下时不请求 Provider；窗口未知保持 None。
+   - 收集正文上限 8,192 字符（外加背景/损失说明）；失败或空结果丢弃部分输出，降级为同一提取器生成的最多 8,192 字符预览，明确原因与可能丢失事实。摘要末尾追加但标记为较早历史背景，不覆盖最近用户请求。
+   - `context.compaction_summary` 记录 `model/fallback/cancelled`、`fallback_reason`（provider_error/empty_response/input_budget_exhausted）、安全错误种类、输入/输出截断、源消息数、估算/预算及可选真实 usage；不记录参数/正文/错误字符串。`accounting=diagnostic_only`，不改正式计费与 Goal 预算。
 4. `LoopContext::compact_history(reason, summary_text)`：`Err` → 终止当前 run；`Ok(outcome)` 提供持久化水位。
 5. 事件三连：`CompactionStarted { source_event_count }`（host 回传值，无 outcome 时用被压缩消息数）→ `MessageCommitted`（summary 为 User 角色新消息）→ `CompactionCompleted { summary_message_id, compacted_through }`（无 outcome 时 `compacted_through = 0`，fail-safe：无持久化水位不折叠任何已投影消息）。
-6. 重建消息列表 = `[summary] + retained tail`（自动路径随后重注入资源层前缀）。
+6. 重建消息列表 = `retained tail + [summary]`（与持久消息 sequence 同序，自动路径随后重注入资源层前缀）。App 只将当前投影可见的消息送入 retention，避免再次压缩时已折叠的调用影响新切点。
 
 ### 4.3 取消传播
 
@@ -184,8 +192,12 @@ API 1.24 视频引用：context token 估算只统计 URL 字符文本，不能�
 | `tests/no_provider_branch.rs` | **红线**：src/ 无 provider 名分支；守护名单派生自 `CHANNEL_REGISTRY` 且包含 chatgpt/xai/glm-coding/opencode-go/qwen-token-plan/deepseek 等首发通道 |
 | `tool_loop/tests.rs::cancelled_batch_with_dispatch_fact_pairs_all_invocations` | CU-10 取消后整批配对：success / 严格布尔派发事实、Denied / 缺项 / 非布尔反例、诊断顺序、唯一工具消息、RunCancelled 与零二次 Provider 请求 |
 | `lib.rs` 内联测试 | 装配默认值冻结断言；`run_turn` 透传（含 Thinking/ToolCallStarted 等变体）、预取消不调 provider、流中取消 |
-| `tool_loop/tests.rs`（27 个，原内联测试整文件迁入） | 多轮循环（`mock_provider_completes_multi_turn_tool_loop`）、并行只读工具、工具失败回填续跑、`max_tool_rounds_emits_run_failed_without_extra_stream`、审批事件对与 ApprovedOnce/ForRun/Denied（`approval_event_pair_then_execute_on_approved_once`、`short_approval_gates_fail_closed_without_executing`、`denied_fills_tool_result_and_continues_without_executing`、`approved_for_run_remembers_across_tool_rounds`）、取消（长工具中取消、`cancel_while_waiting_for_approval_emits_requested_without_responded`）、S5 上下文（默认关闭现状、注入层、软限压缩、硬限截断、`compaction_outcome_metadata_flows_into_events`、`compact_history_error_fails_the_run_instead_of_being_swallowed`、手动压缩两例、R-18 压缩取消两例 `manual_compaction_pre_cancelled_token_fails_without_provider_call` / `manual_compaction_cancelled_summary_is_not_degraded`、长对话恒不超硬限）、CU-12 观测图像裁剪（`observation_images_trimmed_in_request_copy_but_persisted_in_events`：多步截图请求图像受控 + 最新观测保留 + 已提交事件图像完整 + Diagnostic 留痕；`observation_images_untouched_without_context_limits`：默认上下文不裁剪）、checkpoint（快照先于执行、回滚追加事件）、sandbox fallback 诊断 |
+| `tool_loop/tests.rs`（原内联测试整文件迁入） | 多轮循环（`mock_provider_completes_multi_turn_tool_loop`）、并行只读工具、工具失败回填续跑、`max_tool_rounds_emits_run_failed_without_extra_stream`、审批事件对与 ApprovedOnce/ForRun/Denied（`approval_event_pair_then_execute_on_approved_once`、`short_approval_gates_fail_closed_without_executing`、`denied_fills_tool_result_and_continues_without_executing`、`approved_for_run_remembers_across_tool_rounds`）、取消（长工具中取消、`cancel_while_waiting_for_approval_emits_requested_without_responded`）、S5 上下文（默认关闭现状、注入层、软限压缩、硬限截断、`compaction_outcome_metadata_flows_into_events`、`compact_history_error_fails_the_run_instead_of_being_swallowed`、手动压缩两例、R-18 压缩取消两例 `manual_compaction_pre_cancelled_token_fails_without_provider_call` / `manual_compaction_cancelled_summary_is_not_degraded`、长对话恒不超硬限）、CU-12 观测图像裁剪（`observation_images_trimmed_in_request_copy_but_persisted_in_events`：多步截图请求图像受控 + 最新观测保留 + 已提交事件图像完整 + Diagnostic 留痕；`observation_images_untouched_without_context_limits`：默认上下文不裁剪）、checkpoint（快照先于执行、回滚追加事件）、sandbox fallback 诊断 |
 | `appender.rs` / `cancel.rs` / `context/*` 内联测试 | 流式折叠、取消幂等与预取消、预算推导 / 触发优先级 / 估算口径、观测图像裁剪（最新观测保留 / 预算内保留 / 嵌套结果递归 / 用户附图、Url 来源与 Tool 消息顶层图像不动 / 预算折算） |
+
+R2 在现有软限/手动/硬截断回归中覆盖只存在工具结果的事实、artifact/多模态、完整交互切点与用量隔离；新增唯一降级回归 `manual_compaction_fallback_is_bounded_and_observable` 覆盖错误/空结果、正文边界、未知窗口与安全诊断。真实 GLM 对照见 [R2 验证记录](../../plan/agent-harness-r2-compaction.md)。
+
+R6 扩充 `injected_layers_prepend_system_and_emit_diagnostic`，在同一主路径核对显式文件 / 图片状态进入 `resources.explicit_files`，以及 `context.request_budget` 的 provider/model、实际请求 tool_names 与输入估算；真实 Desktop 证据见 [R6 验证记录](../../plan/agent-harness-r6-desktop-evidence.md)。
 
 默认验证命令：`cargo test -p pawork-engine --offline --lib --tests`。
 
@@ -198,6 +210,6 @@ ADR-057 的会话身份语义现由工具循环与压缩路径承载：相关测
 - 精确 tokenizer（tiktoken）刻意不迁入本包；需要时由宿主实现 `TokenEstimator` 注入，默认只有 `HeuristicEstimator`。
 - CU-12 请求侧观测图像裁剪 `trim_observation_images` 由 `run_session` 在 `limits` 配置时每轮执行，只改请求副本（语义见 §3.7 / §4.1）。
 - `AssembledTurn` 对 `ToolCallArgumentsDelta` 早于 `ToolCallStarted` 到达的乱序容错（补建空名调用）；参数 JSON 解析失败时降级 `Value::Null`，不报错。
-- 结构性摘要（降级路径）只截取文本 part，非文本内容不进入摘要。
+- 摘要是有界、有损表示；截断和降级会明确标记，不能保证任意长输出的中间事实都保留。R2 不新增 artifact 存储；R4 已由 Host 对 `run_command` 大输出填充引用并提供分页重读。
 - `ToolStreamEvent::Progress` 与 `ArtifactAvailable` 目前在 `LoopEventEmitter::emit_tool_event` 中被静默忽略，不映射为 AgentEvent。
 - 相关文档：[architecture](../../architecture.md) · [design](../../design.md) · [flows](../flows.md) · [Spec 总览](../README.md) · [AGENTS.md](../../../AGENTS.md)；相邻包：[domain.md](domain.md) · [app.md](app.md) · [providers.md](providers.md)。

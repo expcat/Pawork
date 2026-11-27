@@ -369,6 +369,17 @@ impl TextInput {
         self.selected_range.clone()
     }
 
+    pub(crate) fn replace_byte_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.range_to_utf16(&range);
+        self.replace_text_in_range(Some(range), text, window, cx);
+    }
+
     pub(crate) fn reset_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
         let end = if self.code_editor {

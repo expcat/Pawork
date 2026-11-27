@@ -23,8 +23,8 @@ pub use appender::{tool_results_message, AssembledTurn, PendingToolCall, ToolCal
 pub use cancel::{CancelHandle, CancelReason, CancelReceipt};
 pub use context::{
     compute_compaction, AutoCompactionReason, CompactionReason, CompactionTrigger, ContextBudget,
-    ContextBudgetBreakdown, ContextLimits, HeuristicEstimator, InjectedLayer, TokenEstimator,
-    ToolSchema, TurnContext,
+    ContextBudgetBreakdown, ContextLimits, ExplicitResource, HeuristicEstimator, InjectedLayer,
+    TokenEstimator, ToolSchema, TurnContext,
 };
 pub use event::{map_provider_event, AgentEventSink, EngineError, LoopEventEmitter};
 pub use session_turn::SessionTurn;

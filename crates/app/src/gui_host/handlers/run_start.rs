@@ -569,6 +569,8 @@ async fn start(
             "message or attachment is required",
         ));
     }
+    let explicit_resources =
+        crate::services::run::explicit_resources_from_parts(&content, user_message);
     // CU-10 #5：显式 opt-in 的 CLI 客户端（握手名恰为 pawork-cli）经本
     // Host 运行时，本 Run 的 bind/launch 可等待 GUI 目标审批。握手名只
     // 打开等待开关，不授身份或更高权限；无连接登记、记录不存在、来源
@@ -640,6 +642,7 @@ async fn start(
                 web_search,
                 goal_budget,
                 wait_target_approval,
+                explicit_resources,
             )
             .await
         };

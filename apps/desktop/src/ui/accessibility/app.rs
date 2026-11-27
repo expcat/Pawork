@@ -178,6 +178,19 @@ impl AppView {
                 "model-search-input" => window.focus(&self.model_search_focus),
                 "changes-refresh" => window.focus(&self.changes_refresh_focus),
                 "resources-refresh" => window.focus(&self.resources_refresh_focus),
+                id if id.starts_with("resources-reveal-run-") => {
+                    if let Some(run_id) = self
+                        .projection
+                        .evidence_run_ids()
+                        .into_iter()
+                        .find(|run_id| crate::ui::resources::resources_reveal_run_id(run_id) == id)
+                    {
+                        let id = crate::ui::resources::resources_reveal_run_id(&run_id);
+                        if let Some(focus) = self.resources.run_focus.get(&id) {
+                            window.focus(focus);
+                        }
+                    }
+                }
                 id if id.starts_with("resources-error-details-")
                     || id == "resources-query-error-details" =>
                 {
@@ -441,22 +454,25 @@ impl AppView {
         )
     }
 
-    /// R6 Wave A：Activity 触发器迁至 Workspace Header（header_ax），
-    /// StatusBar 只发布居中的 run-status；左右栏视觉不进 AX。
+    /// R6 Wave A：Activity 触发器迁至 Workspace Header（header_ax）。
+    /// StatusBar 只在存在 Run 时发布居中的 run-status；左右栏视觉不进 AX。
     fn status_ax(&self, frame: AxRect) -> AxNode {
         let now = crate::ui::now_unix_ms();
         // 用量串仍占整行框，避免与左右栏重复发布同源文案。
         let run_status_width = frame.width;
         let run_status_x = frame.x;
-        let status = AxNode::new("status-bar", AxRole::Group, "Status", frame).child(
-            AxNode::new(
-                "run-status",
-                AxRole::StaticText,
-                "Run status",
-                AxRect::new(run_status_x, frame.y, run_status_width, frame.height),
-            )
-            .value(self.projection.run_status_label(now)),
-        );
+        let mut status = AxNode::new("status-bar", AxRole::Group, "Status", frame);
+        if self.projection.status_run_id().is_some() {
+            status = status.child(
+                AxNode::new(
+                    "run-status",
+                    AxRole::StaticText,
+                    "Run status",
+                    AxRect::new(run_status_x, frame.y, run_status_width, frame.height),
+                )
+                .value(self.projection.run_status_label(now)),
+            );
+        }
         status
     }
 }

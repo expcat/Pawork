@@ -31,7 +31,7 @@ pub use command_ledger::{
 };
 #[cfg(feature = "compaction")]
 pub use compaction::*;
-pub use event_store::{AppendReceipt, DEFAULT_BRANCH_ID};
+pub use event_store::{redact_tool_result_for_persistence, AppendReceipt, DEFAULT_BRANCH_ID};
 pub use import::{
     CompatImportHistoryEntry, CompatImportHistoryPage, CompatImportReport, ExportedBranch,
     ExportedEvent, ExternalRecord, ExternalSource, ParsedExternalSession, PiEntryKind,

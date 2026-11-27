@@ -60,7 +60,7 @@
   - `cwd`：workspace 相对，经 `resolve_write_rel` 解析（默认第一 root）。
   - `timeout_ms`：clamp 100..600_000，默认 30_000；`max_output_bytes`：≤8 MiB，默认 8 MiB。
   - `env{}`：显式注入对（仍过 denylist）；资源四项 `cpu_seconds`（默认 60/上限 600）、`memory_mb`（2048/8192）、`open_fds`（1024/4096）、`max_procs`（64/256）。
-  - 输出：stdout 文本 + 非空时 `[stderr]` 段 + 非零退出时 `[exit N]`；metadata：exit_code / timed_out / truncated / limits / **sandbox**（backend/isolation/fallback/note/attempted）。
+  - 输出：stdout 文本 + 非空时 `[stderr]` 段 + 非零退出时 `[exit N]`；metadata：exit_code / timed_out / truncated / limits / **sandbox**（backend/isolation/fallback/note/attempted）。Host 可对超过 16 KiB 的单文本结果做 artifact 预览与分页重读，执行器本身的输出预算、exit/success/truncated 语义不变，见 [app](app.md#42-cli-chat_turn-单轮)。
 
 四个只读工具 `allowed_in_untrusted_workspace=true`；四个副作用工具为 false（untrusted workspace 里被 policy 信任门直接 Deny）。
 
@@ -210,6 +210,7 @@ CU-07 补 `targeted_partial_keeps_platform_counts_and_refusal_is_not_resent`。�
 
 ## 8. 注意事项与已知限制
 
+- R4 的大输出 artifact 捕获与 `read_artifact` 位于 Host（pawork-app），不是本包新增工具，也不改变 `RunCommandTool` 的执行或沙箱边界。
 - 默认配置（`ReadOnly` 档 + untrusted）下只有四个只读工具可用；一切副作用工具被 policy 直接 Deny——宿主必须显式提升 `ApprovalMode` 并提供 `ApprovalResolver` 才能写盘/执行命令。
 - `run_command` 的沙箱策略固定派生（Enforce 网络、deny secret 路径、env_clear），不随 workspace 信任度放宽；放宽属 R7 策略分层。真实隔离强度取决于平台后端（macOS Seatbelt 最强；无硬后端时 NativeRestricted 挡不住命令内部越权读，见 [exec.md](exec.md) §8）。
 - `find_files` / `search_text` 尊重 `.gitignore`（被 ignore 的文件搜不到，有意行为）；`find_files` 还跳过隐藏文件，`search_text` 不跳过；`search_text` 单文件读取上限 4 MiB（R-14），超限文件跳过并在 metadata 计数报告，结果标记不完整。

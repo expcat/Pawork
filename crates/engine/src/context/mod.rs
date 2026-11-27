@@ -39,6 +39,16 @@ pub struct InjectedLayer {
     pub content: String,
 }
 
+/// 宿主已经展开并放入本轮用户消息的显式附件。
+///
+/// Engine 只转发这份结构化事实，不解析 Host 的附件标记文本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplicitResource {
+    pub kind: String,
+    pub resource_id: String,
+    pub status: String,
+}
+
 /// `run_session` 的上下文配置。
 ///
 /// [`TurnContext::default`] 全禁用（limits/estimator 为 None、retained 4），
@@ -49,6 +59,8 @@ pub struct TurnContext {
     pub retained_messages: usize,
     /// 资源注入层。空则不改请求、不发 `resources.injected`。
     pub injected_layers: Vec<InjectedLayer>,
+    /// 本轮实际展开的显式附件。空则不发 `resources.explicit_files`。
+    pub explicit_resources: Vec<ExplicitResource>,
 }
 
 impl Default for TurnContext {
@@ -58,6 +70,7 @@ impl Default for TurnContext {
             estimator: None,
             retained_messages: 4,
             injected_layers: Vec::new(),
+            explicit_resources: Vec::new(),
         }
     }
 }
