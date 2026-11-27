@@ -2,6 +2,8 @@
 
 import type { ApiVersion } from "./ApiVersion";
 
-export const API_VERSION: ApiVersion = { major: 1, minor: 27 };
+/** Current wire version: 1.27 */
+export const API_VERSION: ApiVersion;
 
-export const SUPPORTED_API_VERSIONS: ReadonlyArray<ApiVersion> = [{ major: 1, minor: 0 }, { major: 1, minor: 1 }, { major: 1, minor: 2 }, { major: 1, minor: 3 }, { major: 1, minor: 4 }, { major: 1, minor: 5 }, { major: 1, minor: 6 }, { major: 1, minor: 7 }, { major: 1, minor: 8 }, { major: 1, minor: 9 }, { major: 1, minor: 10 }, { major: 1, minor: 11 }, { major: 1, minor: 12 }, { major: 1, minor: 13 }, { major: 1, minor: 14 }, { major: 1, minor: 15 }, { major: 1, minor: 16 }, { major: 1, minor: 17 }, { major: 1, minor: 18 }, { major: 1, minor: 19 }, { major: 1, minor: 20 }, { major: 1, minor: 21 }, { major: 1, minor: 22 }, { major: 1, minor: 23 }, { major: 1, minor: 24 }, { major: 1, minor: 25 }, { major: 1, minor: 26 }, { major: 1, minor: 27 }];
+/** Supported wire versions: 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 1.10, 1.11, 1.12, 1.13, 1.14, 1.15, 1.16, 1.17, 1.18, 1.19, 1.20, 1.21, 1.22, 1.23, 1.24, 1.25, 1.26, 1.27 */
+export const SUPPORTED_API_VERSIONS: ReadonlyArray<ApiVersion>;

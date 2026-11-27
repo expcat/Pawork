@@ -3,7 +3,12 @@
 //! 覆盖：assistant 去重合并、分页去重与 committed 替换、live/分页交错、
 //! resume 三态基线、run 态文案两端一致（CR08-08）。
 
-use pawork_protocol::projection::{TimelineEntryKind, TimelineProjection};
+use pawork_domain::{
+    AgentEvent, AgentEventEnvelope, Citation, EventSequence, RunId, ServerToolEvent, ToolCallId,
+};
+use pawork_protocol::projection::{
+    project_event, project_server_tool_event, TimelineEntryKind, TimelineProjection,
+};
 use pawork_protocol::{
     AppEventEnvelope, GlobalSequence, ResumeDisposition, TimelineItem, TimelineItemKind,
 };
@@ -444,8 +449,10 @@ fn duplicate_live_start_enriches_legacy_history_tool_anchor() {
         None,
     ));
 
-    assert!(!projection.apply_event(&tool_started(10, "call-1", "fs_read")));
-    assert!(projection.apply_event(&tool_output(11, "call-1", "42 bytes")));
+    let output = tool_output(11, "call-1", "42 bytes");
+    assert!(!projection.apply_event(&output));
+    assert!(projection.apply_event(&tool_started(10, "call-1", "fs_read")));
+    assert!(!projection.apply_event(&output));
     assert!(projection.apply_event(&tool_completed(12, "call-1", true)));
 
     assert_eq!(projection.entries.len(), 1);
@@ -471,6 +478,231 @@ fn duplicate_live_tool_output_is_not_appended_twice() {
         TimelineEntryKind::ToolCall { detail, .. }
             if detail.as_deref() == Some("chunk")
     ));
+}
+
+#[test]
+fn history_recovers_live_tool_output_dispatched_before_its_start() {
+    let mut projection = TimelineProjection::default();
+    let output = tool_output(11, "call-1", "chunk");
+    assert!(!projection.apply_event(&output));
+
+    let call = Some(r#"{"_pawork_tool_call_id":"call-1"}"#);
+    let start = item_with(
+        history_item(10, TimelineItemKind::ToolStarted),
+        None,
+        Some("fs_read"),
+        None,
+        call,
+    );
+    let history_output = item_with(
+        history_item(11, TimelineItemKind::ToolOutput),
+        Some("chunk"),
+        None,
+        None,
+        call,
+    );
+    projection.apply_item(&history_output);
+    assert!(projection.entries.is_empty());
+    projection.apply_item(&start);
+    assert!(matches!(
+        &projection.entries[0].kind,
+        TimelineEntryKind::ToolCall { detail, .. }
+            if detail.as_deref() == Some("chunk")
+    ));
+    let entries = projection.entries.clone();
+    projection.apply_item(&history_output);
+    assert!(!projection.apply_event(&output));
+    assert_eq!(projection.entries, entries);
+}
+
+#[test]
+fn history_backfills_older_tool_output_in_sequence_order() {
+    let start = tool_started(10, "call-1", "fs_read");
+    let older = tool_output(11, "call-1", "A");
+    let newer = tool_output(12, "call-1", "B");
+    let mut live = TimelineProjection::default();
+    for event in [&start, &older, &newer] {
+        assert!(live.apply_event(event));
+    }
+
+    let mut mixed = TimelineProjection::default();
+    assert!(mixed.apply_event(&start));
+    assert!(mixed.apply_event(&newer));
+    let history_older = item_with(
+        history_item(11, TimelineItemKind::ToolOutput),
+        Some("A"),
+        None,
+        None,
+        Some(r#"{"_pawork_tool_call_id":"call-1"}"#),
+    );
+    mixed.apply_item(&history_older);
+    assert!(!mixed.apply_event(&older));
+
+    assert!(matches!(
+        &live.entries[0].kind,
+        TimelineEntryKind::ToolCall { detail, .. } if detail.as_deref() == Some("AB")
+    ));
+    assert_eq!(mixed.entries, live.entries);
+}
+
+#[test]
+fn history_backfills_older_citation_after_status_only_completion() {
+    let run = RunId::from("r-1");
+    let call = ToolCallId::from("search-1");
+    let citation = |title: &str| ServerToolEvent::CitationAdded {
+        tool_call_id: call.clone(),
+        citation: Citation {
+            title: Some(title.into()),
+            ..Citation::empty()
+        },
+    };
+    let events = [
+        ServerToolEvent::Started {
+            tool_call_id: call.clone(),
+            name: "web_search".into(),
+            arguments: None,
+        },
+        citation("A"),
+        citation("B"),
+        ServerToolEvent::Completed {
+            tool_call_id: call,
+            summary: None,
+            artifacts: vec![],
+        },
+    ];
+    let mut live = TimelineProjection::default();
+    let mut mixed = TimelineProjection::default();
+    let mut before_start = TimelineProjection::default();
+    let mut frames = Vec::new();
+    let mut page = Vec::new();
+    for (sequence, server_event) in (1..).zip(events) {
+        let payload = project_server_tool_event(&run, &server_event).unwrap();
+        let wire = event(sequence, serde_json::to_value(payload).unwrap());
+        let stored = AgentEventEnvelope::new(
+            wire.event_id.clone(),
+            "s-1".into(),
+            run.clone(),
+            EventSequence::new(sequence),
+            wire.timestamp,
+            AgentEvent::ServerTool(server_event),
+        );
+        assert!(live.apply_event(&wire));
+        if sequence != 2 {
+            assert!(mixed.apply_event(&wire));
+        }
+        match sequence {
+            3 => assert!(!before_start.apply_event(&wire)),
+            4 => assert!(before_start.apply_event(&wire)),
+            _ => {}
+        }
+        frames.push(wire);
+        page.push(project_event(&stored).unwrap());
+    }
+    for item in &page {
+        mixed.apply_item(item);
+    }
+
+    assert_eq!(mixed.entries, live.entries);
+    assert!(matches!(
+        &mixed.entries[0].kind,
+        TimelineEntryKind::ToolCall { status, detail, .. }
+            if status == "succeeded" && detail.as_deref() == Some("A\nB\n")
+    ));
+
+    // B and the completion arrived live. The page supplies the start and A.
+    for item in &page[..2] {
+        before_start.apply_item(item);
+    }
+    assert_eq!(before_start.entries, live.entries);
+
+    // B and the completion can also arrive in a page before the live start.
+    let mut history_first = TimelineProjection::default();
+    for item in &page[2..] {
+        history_first.apply_item(item);
+    }
+    for frame in &frames[..2] {
+        assert!(history_first.apply_event(frame));
+    }
+    assert_eq!(history_first.entries, live.entries);
+
+    let mut legacy_start = page[0].clone();
+    legacy_start.detail = None;
+    let mut legacy_a = page[1].clone();
+    legacy_a.detail = None;
+    for apply_legacy_a in [false, true] {
+        let mut legacy = TimelineProjection::default();
+        legacy.apply_item(&legacy_start);
+        if apply_legacy_a {
+            legacy.apply_item(&legacy_a);
+        }
+        assert!(!legacy.apply_event(&frames[2]));
+        assert!(legacy.apply_event(&frames[3]));
+
+        let mut paged = legacy.clone();
+        paged.apply_item(&page[0]);
+        paged.apply_item(&page[1]);
+        assert_eq!(paged.entries, live.entries);
+
+        let merged = legacy.apply_event(&frames[0]);
+        legacy.apply_item(&page[1]);
+        assert_eq!(legacy.entries, live.entries);
+        assert!(merged);
+    }
+}
+
+#[test]
+fn history_completion_keeps_newer_tool_output_already_visible() {
+    let call = Some(r#"{"_pawork_tool_call_id":"call-1"}"#);
+    let streamed = tool_output(11, "call-1", "streamed");
+    let after = tool_output(13, "call-1", "引用");
+    let result = item_with(
+        history_item(12, TimelineItemKind::ToolCompleted),
+        Some(""),
+        Some("fs_read"),
+        Some("succeeded"),
+        call,
+    );
+
+    let start = tool_started(9, "call-1", "fs_read");
+    let mut ordered = TimelineProjection::default();
+    ordered.apply_event(&start);
+    let mut mixed = ordered.clone();
+    ordered.apply_event(&tool_output(10, "call-1", "older"));
+    ordered.apply_event(&streamed);
+    ordered.apply_item(&result);
+    assert!(matches!(
+        &ordered.entries[0].kind,
+        TimelineEntryKind::ToolCall { detail, .. } if detail.as_deref() == Some("")
+    ));
+    ordered.apply_event(&after);
+
+    mixed.apply_event(&streamed);
+    mixed.apply_event(&tool_completed(12, "call-1", true));
+    mixed.apply_event(&after);
+    mixed.apply_item(&result);
+    mixed.apply_item(&item_with(
+        history_item(10, TimelineItemKind::ToolOutput),
+        Some("older"),
+        None,
+        None,
+        call,
+    ));
+    assert_eq!(mixed.entries, ordered.entries);
+    assert!(matches!(
+        &mixed.entries[0].kind,
+        TimelineEntryKind::ToolCall { detail, .. } if detail.as_deref() == Some("引用")
+    ));
+
+    // The history completion can also create the first tool entry.
+    let mut completion_first = TimelineProjection::default();
+    assert!(!completion_first.apply_event(&streamed));
+    assert!(!completion_first.apply_event(&after));
+    completion_first.apply_item(&result);
+    let mut history_start = history_item(9, TimelineItemKind::ToolStarted);
+    history_start.event_id = start.event_id.to_string();
+    history_start.timestamp = start.timestamp.as_unix_millis().to_string();
+    completion_first.apply_item(&item_with(history_start, None, Some("fs_read"), None, call));
+    assert_eq!(completion_first.entries, ordered.entries);
 }
 
 #[test]
@@ -555,6 +787,7 @@ fn replay_continues_timeline_without_replacing_baseline() {
 fn snapshot_required_discards_stale_baseline() {
     let mut projection = TimelineProjection::default();
     assert!(projection.apply_event(&assistant_delta(1, "m-1", "stale")));
+    assert!(!projection.apply_event(&tool_output(3, "call-1", "stale")));
     assert_eq!(projection.entries.len(), 1);
 
     projection.apply_resume_disposition(&ResumeDisposition::SnapshotRequired {
@@ -563,6 +796,11 @@ fn snapshot_required_discards_stale_baseline() {
     assert_eq!(projection.entries.len(), 0);
     // 基线清空后同 sequence 重建不误判重复。
     assert!(projection.apply_event(&assistant_delta(1, "m-1", "fresh")));
+    assert!(projection.apply_event(&tool_started(2, "call-1", "fs_read")));
+    assert!(matches!(
+        &projection.entries[1].kind,
+        TimelineEntryKind::ToolCall { detail: None, .. }
+    ));
 }
 
 #[test]

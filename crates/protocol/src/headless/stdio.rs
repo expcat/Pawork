@@ -18,6 +18,7 @@ use super::translate::{
 };
 use super::wire::{
     HeadlessRequest, HeadlessResponse, HelloRequest, ProtocolErrorKind, TranslatedRequest,
+    MAX_FRAME_BYTES,
 };
 
 /// Host 接线层：接收解析后的请求帧，返回要写出的响应帧。
@@ -45,7 +46,7 @@ pub trait Handler: Send {
 pub struct LoopConfig {
     /// 批量模式：不逐行 flush，由写满缓冲或显式 [`StdioWriter::flush`] 触发。
     pub batch_mode: bool,
-    /// 单帧载荷上限（默认 [`MAX_FRAME_BYTES`](super::wire::MAX_FRAME_BYTES)）。
+    /// 输出待写字节上限（默认 [`MAX_FRAME_BYTES`]）。
     pub max_frame_bytes: usize,
 }
 
@@ -53,7 +54,7 @@ impl Default for LoopConfig {
     fn default() -> Self {
         Self {
             batch_mode: false,
-            max_frame_bytes: super::wire::MAX_FRAME_BYTES,
+            max_frame_bytes: MAX_FRAME_BYTES,
         }
     }
 }
@@ -72,30 +73,38 @@ where
 {
     let mut reader = reader;
     let mut writer = StdioWriter::new(writer, config);
-    let mut line = String::new();
+    let mut line = Vec::new();
+    let mut oversized = false;
     // 握手状态：`hello` 成功（HelloAck）后置 true；握手失败保持 false。
     let mut handshaked = false;
     loop {
         tokio::select! {
-            read = read_line(&mut reader, &mut line) => {
-                match read? {
+            read = read_line(&mut reader, &mut line, &mut oversized) => {
+                if !read? {
                     // EOF：先排空仍挂起的事件，避免 select 竞态把最后一帧丢掉。
-                    None => {
-                        while let Some(frame) = handler.poll_event().await {
-                            writer.write_frame(&frame).await?;
-                        }
-                        writer.flush().await?;
-                        return Ok(());
+                    while let Some(frame) = handler.poll_event().await {
+                        writer.write_frame(&frame).await?;
                     }
-                    Some(trimmed) => {
-                        if trimmed.is_empty() {
-                            continue;
-                        }
+                    writer.flush().await?;
+                    return Ok(());
+                }
+                if std::mem::take(&mut oversized) {
+                    writer.write_frame(&error_frame(
+                        None,
+                        ProtocolErrorKind::TooLarge,
+                        "request line exceeds MAX_FRAME_BYTES",
+                    )).await?;
+                } else {
+                    let trimmed = std::str::from_utf8(&line)
+                        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+                        .trim_end_matches('\r');
+                    if !trimmed.is_empty() {
                         for response in dispatch_line(trimmed, &mut handshaked, handler).await {
                             writer.write_frame(&response).await?;
                         }
                     }
                 }
+                line.clear();
             }
             event = handler.poll_event() => {
                 if let Some(frame) = event {
@@ -146,17 +155,33 @@ async fn dispatch_line<H: Handler>(
     }
 }
 
-async fn read_line<'a, R: AsyncBufRead + Unpin>(
-    reader: &'a mut R,
-    line: &'a mut String,
-) -> std::io::Result<Option<&'a str>> {
-    line.clear();
-    let read = reader.read_line(line).await?;
-    if read == 0 {
-        return Ok(None);
+/// 已消费的字节和超限状态留在循环外，事件分支取消本次读取时可以续读。
+async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    oversized: &mut bool,
+) -> std::io::Result<bool> {
+    loop {
+        let available = match reader.fill_buf().await {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if available.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let length = newline.unwrap_or(available.len());
+        if !*oversized {
+            let kept = length.min(MAX_FRAME_BYTES - line.len());
+            line.extend_from_slice(&available[..kept]);
+            // 行尾 CR 与 LF 不计入载荷，后续出现非 CR 才能确定超限。
+            *oversized = available[kept..length].iter().any(|&byte| byte != b'\r');
+        }
+        reader.consume(length + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(true);
+        }
     }
-    let trimmed = line.trim_end_matches(['\n', '\r']);
-    Ok(Some(trimmed))
 }
 
 /// 有界异步输出写入器：统计待写字节，超过上限时报背压错误。

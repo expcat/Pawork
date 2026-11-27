@@ -22,6 +22,7 @@
 //! 消费方适配层，reducer 只管 entries 语义。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{self, Excluded, Unbounded};
 use std::ops::Deref;
 
 use pawork_domain::{
@@ -488,13 +489,107 @@ struct ToolAnchor {
     name: Option<String>,
     event_id: String,
     sequence: u64,
-    completed_sequence: Option<u64>,
+    // A status-only completion leaves earlier output eligible for backfill.
+    result_sequence: Option<u64>,
+    // Byte lengths of the ordered output suffix in the entry's detail.
+    output_lengths: BTreeMap<u64, usize>,
+}
+
+impl ToolAnchor {
+    fn output_offset(&mut self, detail: &str, from: Bound<u64>) -> usize {
+        let later_bytes = self
+            .output_lengths
+            .range((from, Unbounded))
+            .map(|(_, &len)| len)
+            .sum();
+        if let Some(offset) = detail
+            .len()
+            .checked_sub(later_bytes)
+            .filter(|&offset| detail.is_char_boundary(offset))
+        {
+            return offset;
+        }
+        // The public entry may have been edited. Discard invalid offsets.
+        self.output_lengths.clear();
+        detail.len()
+    }
+
+    fn insert_output(&mut self, detail: &mut Option<String>, sequence: u64, delta: &str) -> bool {
+        // The persisted result supersedes output through its sequence.
+        if delta.is_empty()
+            || self
+                .result_sequence
+                .is_some_and(|result| sequence <= result)
+        {
+            return false;
+        }
+        let detail = detail.get_or_insert_with(String::new);
+        let offset = self.output_offset(detail, Excluded(sequence));
+        detail.insert_str(offset, delta);
+        self.output_lengths.insert(sequence, delta.len());
+        true
+    }
+
+    fn replace_result(
+        &mut self,
+        detail: &mut Option<String>,
+        sequence: u64,
+        text: Option<&str>,
+        extra: Option<&str>,
+    ) {
+        let Some(result) = text.or(extra) else {
+            return;
+        };
+        let detail = detail.get_or_insert_with(String::new);
+        // A historical result replaces output through completion. Later
+        // output, such as citations, may already be visible.
+        let offset = self.output_offset(detail, Excluded(sequence));
+        if text.is_some() {
+            match extra.filter(|extra| !extra.is_empty()) {
+                Some(extra) => detail.replace_range(..offset, &format!("{result}\n{extra}")),
+                None => detail.replace_range(..offset, result),
+            }
+        } else {
+            let separator = if offset > 0 { "\n" } else { "" };
+            detail.insert_str(offset, &format!("{separator}{result}"));
+        }
+        self.output_lengths.retain(|&seq, _| seq > sequence);
+        self.result_sequence = Some(self.result_sequence.unwrap_or(sequence).max(sequence));
+    }
+
+    fn merge_start_output(
+        &mut self,
+        detail: &mut Option<String>,
+        mut start: ToolAnchor,
+        start_detail: &str,
+    ) {
+        // Legacy pages can already have attached output to the ID-less row.
+        // Recover its segments so they interleave with the placeholder's output by sequence.
+        let offset = start.output_offset(start_detail, Unbounded);
+        let (prefix, mut suffix) = start_detail.split_at(offset);
+        match (self.result_sequence, start.result_sequence) {
+            (current, Some(result)) if current.is_none_or(|current| current < result) => {
+                self.replace_result(detail, result, Some(prefix), None);
+            }
+            (None, None) => detail.get_or_insert_with(String::new).insert_str(0, prefix),
+            _ => {}
+        }
+        for (sequence, len) in start.output_lengths {
+            let Some((delta, rest)) = suffix.split_at_checked(len) else {
+                break;
+            };
+            self.insert_output(detail, sequence, delta);
+            suffix = rest;
+        }
+    }
 }
 
 struct TimelineIdentity {
     event_id: String,
     sequence: u64,
 }
+
+type ToolOutputChunks = BTreeMap<u64, String>;
 
 /// Timeline 投影 reducer：历史臂（[`TimelineItem`]）与 live 臂
 /// （[`AppEventEnvelope`]）共用去重 / 有序插入 / 锚点合并核。
@@ -506,6 +601,8 @@ pub struct TimelineProjection {
     seen: BTreeSet<u64>,
     assistant_anchors: Vec<AssistantAnchor>,
     tool_anchors: Vec<ToolAnchor>,
+    /// Output awaiting its (run_id, tool_call_id) anchor, ordered by session sequence.
+    pending_tool_outputs: BTreeMap<(Option<String>, String), ToolOutputChunks>,
     tool_arguments: BTreeMap<(String, String), BTreeMap<u64, String>>,
     run_usages: BTreeMap<String, TokenUsage>,
 }
@@ -582,39 +679,29 @@ impl TimelineProjection {
                 );
             }
             TimelineItemKind::ToolStarted => {
-                if !self.seen.insert(item.sequence) {
-                    return;
-                }
                 let (tool_call_id, display_detail) =
                     parse_tool_timeline_context(item.detail.as_deref());
-                let name = item.tool_name.clone().unwrap_or_else(|| "tool".into());
-                // A live completion can arrive before its paged start. Move that
-                // placeholder onto the persisted start instead of creating another row.
-                if let Some(anchor_ix) = self.tool_anchors.iter().position(|anchor| {
-                    anchor.run_id == item.run_id
-                        && tool_call_id.is_some()
-                        && anchor.tool_call_id == tool_call_id
-                }) {
-                    let anchor = &self.tool_anchors[anchor_ix];
-                    if let Some(ix) =
-                        self.entry_index_by_identity(&anchor.event_id, anchor.sequence)
-                    {
-                        let mut entry = self.entries.remove(ix);
-                        entry.sequence = item.sequence;
-                        entry.event_id = item.event_id.clone();
-                        entry.timestamp = item.timestamp.clone();
-                        if let TimelineEntryKind::ToolCall { name: old_name, .. } = &mut entry.kind
-                        {
-                            *old_name = name.clone();
-                        }
-                        self.insert_entry(entry);
-                        let anchor = &mut self.tool_anchors[anchor_ix];
-                        anchor.sequence = item.sequence;
-                        anchor.event_id = item.event_id.clone();
-                        anchor.name = Some(name);
-                        self.refresh_tool_arguments();
-                        return;
+                if !self.seen.insert(item.sequence) {
+                    if let Some(tool_call_id) = tool_call_id.as_deref() {
+                        self.enrich_tool_anchor(
+                            item.sequence,
+                            item.run_id.as_deref(),
+                            tool_call_id,
+                            item.tool_name.as_deref(),
+                        );
                     }
+                    return;
+                }
+                let name = item.tool_name.clone().unwrap_or_else(|| "tool".into());
+                if self.merge_tool_start(
+                    item.sequence,
+                    &item.event_id,
+                    &item.timestamp,
+                    item.run_id.as_deref(),
+                    tool_call_id.as_deref(),
+                    &name,
+                ) {
+                    return;
                 }
                 self.insert_entry(TimelineEntry {
                     sequence: item.sequence,
@@ -630,47 +717,51 @@ impl TimelineProjection {
                     run_id: item.run_id.clone(),
                 });
                 if let Some(identity) = self.anchor_after_insert(&item.event_id, item.sequence) {
-                    self.tool_anchors.push(ToolAnchor {
+                    self.add_tool_anchor(ToolAnchor {
                         run_id: item.run_id.clone(),
                         tool_call_id,
                         name: Some(name),
                         event_id: identity.event_id,
                         sequence: identity.sequence,
-                        completed_sequence: None,
+                        result_sequence: None,
+                        output_lengths: BTreeMap::new(),
                     });
                 }
                 self.refresh_tool_arguments();
             }
             TimelineItemKind::ToolOutput => {
-                if self.seen.insert(item.sequence) {
-                    let (tool_call_id, _) = parse_tool_timeline_context(item.detail.as_deref());
-                    self.update_tool_entry(
-                        item.sequence,
-                        item.run_id.as_deref(),
-                        tool_call_id.as_deref(),
-                        item.tool_name.as_deref(),
-                        None,
-                        Some(item.text.as_deref().unwrap_or_default()),
-                    );
-                }
+                let (tool_call_id, _) = parse_tool_timeline_context(item.detail.as_deref());
+                self.apply_tool_output(
+                    item.sequence,
+                    item.run_id.as_deref(),
+                    tool_call_id.as_deref(),
+                    item.tool_name.as_deref(),
+                    item.text.as_deref().unwrap_or_default(),
+                );
             }
             TimelineItemKind::ToolCompleted => {
                 let fresh = self.seen.insert(item.sequence);
                 let status = item.status.as_deref().unwrap_or("succeeded");
                 let (tool_call_id, display_detail) =
                     parse_tool_timeline_context(item.detail.as_deref());
-                if let Some(index) = self.update_tool_entry(
-                    item.sequence,
+                if let Some((anchor, entry_status, detail)) = self.tool_entry_mut(
                     item.run_id.as_deref(),
                     tool_call_id.as_deref(),
                     item.tool_name.as_deref(),
-                    Some(status),
-                    None,
                 ) {
-                    self.replace_tool_result(index, item, display_detail.as_deref());
+                    entry_status.replace_range(.., status);
+                    anchor.replace_result(
+                        detail,
+                        item.sequence,
+                        item.text.as_deref(),
+                        display_detail.as_deref(),
+                    );
+                    self.refresh_tool_arguments();
                     return;
                 } else if fresh {
                     let name = item.tool_name.clone().unwrap_or_else(|| "tool".into());
+                    let result_sequence =
+                        (item.text.is_some() || display_detail.is_some()).then_some(item.sequence);
                     self.insert_entry(TimelineEntry {
                         sequence: item.sequence,
                         event_id: item.event_id.clone(),
@@ -687,13 +778,14 @@ impl TimelineProjection {
                         timestamp: item.timestamp.clone(),
                         run_id: item.run_id.clone(),
                     });
-                    self.tool_anchors.push(ToolAnchor {
+                    self.add_tool_anchor(ToolAnchor {
                         run_id: item.run_id.clone(),
                         tool_call_id,
                         name: Some(name),
                         event_id: item.event_id.clone(),
                         sequence: item.sequence,
-                        completed_sequence: Some(item.sequence),
+                        result_sequence,
+                        output_lengths: BTreeMap::new(),
                     });
                     self.refresh_tool_arguments();
                 }
@@ -881,11 +973,24 @@ impl TimelineProjection {
                 name,
             } => {
                 if !self.seen.insert(sequence) {
-                    // 历史页可能先以同 sequence 建立条目；live 重放虽然不应
-                    // 重复渲染，仍需补上历史 wire 未显式暴露的 tool_call_id，
-                    // 让后续 live output/completed 精确命中同一锚点。
-                    self.enrich_tool_anchor(sequence, run_id.as_str(), tool_call_id.as_str(), name);
-                    return false;
+                    // live 重放补上已有历史条目的 tool_call_id，
+                    // 并归并该调用已建立的完成占位。
+                    return self.enrich_tool_anchor(
+                        sequence,
+                        Some(run_id.as_str()),
+                        tool_call_id.as_str(),
+                        Some(name),
+                    );
+                }
+                if self.merge_tool_start(
+                    sequence,
+                    &event_id,
+                    &timestamp,
+                    Some(run_id.as_str()),
+                    Some(tool_call_id.as_str()),
+                    name,
+                ) {
+                    return true;
                 }
                 let run = Some(run_id.as_str().to_string());
                 self.insert_entry(TimelineEntry {
@@ -902,13 +1007,14 @@ impl TimelineProjection {
                     run_id: run.clone(),
                 });
                 if let Some(anchor) = self.anchor_after_insert(&event_id, sequence) {
-                    self.tool_anchors.push(ToolAnchor {
+                    self.add_tool_anchor(ToolAnchor {
                         run_id: run,
                         tool_call_id: Some(tool_call_id.as_str().to_string()),
                         name: Some(name.clone()),
                         event_id: anchor.event_id,
                         sequence: anchor.sequence,
-                        completed_sequence: None,
+                        result_sequence: None,
+                        output_lengths: BTreeMap::new(),
                     });
                 }
                 return true;
@@ -919,22 +1025,13 @@ impl TimelineProjection {
                 delta,
                 ..
             } => {
-                if !self.seen.insert(sequence) {
-                    return false;
-                }
-                if self
-                    .update_tool_entry(
-                        sequence,
-                        Some(run_id.as_str()),
-                        Some(tool_call_id.as_str()),
-                        None,
-                        None,
-                        Some(delta),
-                    )
-                    .is_some()
-                {
-                    return true;
-                }
+                return self.apply_tool_output(
+                    sequence,
+                    Some(run_id.as_str()),
+                    Some(tool_call_id.as_str()),
+                    None,
+                    delta,
+                );
             }
             AppEvent::ToolCompleted {
                 run_id,
@@ -945,17 +1042,10 @@ impl TimelineProjection {
                     return false;
                 }
                 let status = if *success { "succeeded" } else { "failed" };
-                if self
-                    .update_tool_entry(
-                        sequence,
-                        Some(run_id.as_str()),
-                        Some(tool_call_id.as_str()),
-                        None,
-                        Some(status),
-                        None,
-                    )
-                    .is_some()
+                if let Some((_, entry_status, _)) =
+                    self.tool_entry_mut(Some(run_id.as_str()), Some(tool_call_id.as_str()), None)
                 {
+                    entry_status.replace_range(.., status);
                     return true;
                 }
                 self.insert_entry(TimelineEntry {
@@ -971,13 +1061,14 @@ impl TimelineProjection {
                     timestamp,
                     run_id: Some(run_id.as_str().to_string()),
                 });
-                self.tool_anchors.push(ToolAnchor {
+                self.add_tool_anchor(ToolAnchor {
                     run_id: Some(run_id.as_str().into()),
                     tool_call_id: Some(tool_call_id.as_str().into()),
                     name: None,
                     event_id,
                     sequence,
-                    completed_sequence: Some(sequence),
+                    result_sequence: None,
+                    output_lengths: BTreeMap::new(),
                 });
                 return true;
             }
@@ -1026,25 +1117,6 @@ impl TimelineProjection {
         }
     }
 
-    fn replace_tool_result(&mut self, index: usize, item: &TimelineItem, extra: Option<&str>) {
-        if let TimelineEntryKind::ToolCall { detail, .. } = &mut self.entries[index].kind {
-            if let Some(text) = &item.text {
-                *detail = Some(match extra {
-                    Some(extra) if !extra.is_empty() => format!("{text}\n{extra}"),
-                    _ => text.clone(),
-                });
-            } else if let Some(extra) = extra {
-                let text = detail.take().unwrap_or_default();
-                *detail = Some(if text.is_empty() {
-                    extra.into()
-                } else {
-                    format!("{text}\n{extra}")
-                });
-            }
-        }
-        self.refresh_tool_arguments();
-    }
-
     /// resume 三态的基线语义：Replay 保留基线、SnapshotRequired 清基线、
     /// UpToDate 不动。消费 [`crate::compute_resume_disposition`] 的输出。
     pub fn apply_resume_disposition(&mut self, disposition: &ResumeDisposition) {
@@ -1060,6 +1132,7 @@ impl TimelineProjection {
         self.seen.clear();
         self.assistant_anchors.clear();
         self.tool_anchors.clear();
+        self.pending_tool_outputs.clear();
         self.tool_arguments.clear();
         self.run_usages.clear();
     }
@@ -1302,83 +1375,198 @@ impl TimelineProjection {
         })
     }
 
-    fn enrich_tool_anchor(&mut self, sequence: u64, run_id: &str, tool_call_id: &str, name: &str) {
-        let run = Some(run_id.to_string());
-        if let Some(anchor) = self
-            .tool_anchors
-            .iter_mut()
-            .find(|anchor| anchor.sequence == sequence && anchor.run_id == run)
-        {
-            anchor.tool_call_id = Some(tool_call_id.to_string());
-            anchor.name = Some(name.to_string());
+    /// Move a completion placeholder to the start, folding in any legacy start already there.
+    fn merge_tool_start(
+        &mut self,
+        sequence: u64,
+        event_id: &str,
+        timestamp: &str,
+        run_id: Option<&str>,
+        tool_call_id: Option<&str>,
+        name: &str,
+    ) -> bool {
+        let Some(tool_call_id) = tool_call_id else {
+            return false;
+        };
+        let Some(mut anchor_index) = self.tool_anchors.iter().position(|anchor| {
+            anchor.run_id.as_deref() == run_id
+                && anchor.tool_call_id.as_deref() == Some(tool_call_id)
+        }) else {
+            return false;
+        };
+        let anchor = &self.tool_anchors[anchor_index];
+        let Some(entry_index) = self.entry_index_by_identity(&anchor.event_id, anchor.sequence)
+        else {
+            return false;
+        };
+        let mut entry = self.entries.remove(entry_index);
+        if let Some(start_index) = self.tool_anchors.iter().position(|start| {
+            start.sequence == sequence
+                && start.run_id.as_deref() == run_id
+                && start.tool_call_id.is_none()
+        }) {
+            let start = self.tool_anchors.remove(start_index);
+            if start_index < anchor_index {
+                anchor_index -= 1;
+            }
+            let start_detail = self
+                .entry_index_by_identity(&start.event_id, sequence)
+                .and_then(|index| match self.entries.remove(index).kind {
+                    TimelineEntryKind::ToolCall { detail, .. } => detail,
+                    _ => None,
+                });
+            if let (TimelineEntryKind::ToolCall { detail, .. }, Some(start_detail)) =
+                (&mut entry.kind, start_detail)
+            {
+                self.tool_anchors[anchor_index].merge_start_output(detail, start, &start_detail);
+            }
         }
+        entry.sequence = sequence;
+        entry.event_id = event_id.to_string();
+        entry.timestamp = timestamp.to_string();
+        if let TimelineEntryKind::ToolCall { name: old_name, .. } = &mut entry.kind {
+            *old_name = name.to_string();
+        }
+        self.insert_entry(entry);
+        let anchor = &mut self.tool_anchors[anchor_index];
+        anchor.sequence = sequence;
+        anchor.event_id = event_id.to_string();
+        anchor.name = Some(name.to_string());
+        self.flush_tool_outputs(anchor_index);
+        self.refresh_tool_arguments();
+        true
     }
 
-    /// 按 run + tool_call_id 精确回填；兼容旧历史条目时只接受唯一候选，
-    /// 绝不把无身份 output 随意写进同 run 最近的并发工具。
-    fn update_tool_entry(
+    fn add_tool_anchor(&mut self, anchor: ToolAnchor) {
+        let index = self.tool_anchors.len();
+        self.tool_anchors.push(anchor);
+        self.flush_tool_outputs(index);
+    }
+
+    fn enrich_tool_anchor(
+        &mut self,
+        sequence: u64,
+        run_id: Option<&str>,
+        tool_call_id: &str,
+        name: Option<&str>,
+    ) -> bool {
+        let Some(index) = self.tool_anchors.iter().position(|anchor| {
+            anchor.sequence == sequence
+                && anchor.run_id.as_deref() == run_id
+                && anchor.tool_call_id.is_none()
+        }) else {
+            return false;
+        };
+        let start = &self.tool_anchors[index];
+        let name = name.or(start.name.as_deref()).unwrap_or("tool").to_string();
+        if let Some(entry_index) = self.entry_index_by_identity(&start.event_id, sequence) {
+            let entry = &self.entries[entry_index];
+            let event_id = entry.event_id.clone();
+            let timestamp = entry.timestamp.clone();
+            if self.merge_tool_start(
+                sequence,
+                &event_id,
+                &timestamp,
+                run_id,
+                Some(tool_call_id),
+                &name,
+            ) {
+                return true;
+            }
+        }
+        let anchor = &mut self.tool_anchors[index];
+        anchor.tool_call_id = Some(tool_call_id.to_string());
+        anchor.name = Some(name);
+        self.flush_tool_outputs(index)
+    }
+
+    fn apply_tool_output(
         &mut self,
         sequence: u64,
         run_id: Option<&str>,
         tool_call_id: Option<&str>,
         name: Option<&str>,
-        new_status: Option<&str>,
-        detail_delta: Option<&str>,
-    ) -> Option<usize> {
-        let run = run_id.map(str::to_string);
-        let candidates = self
+        delta: &str,
+    ) -> bool {
+        if self.seen.contains(&sequence) {
+            return false;
+        }
+        if let Some((anchor, _, detail)) = self.tool_entry_mut(run_id, tool_call_id, name) {
+            anchor.insert_output(detail, sequence, delta);
+            self.seen.insert(sequence);
+            return true;
+        }
+        // A call ID is needed to tie buffered output to the right tool.
+        if let Some(call) = tool_call_id.filter(|_| !delta.is_empty()) {
+            self.pending_tool_outputs
+                .entry((run_id.map(str::to_string), call.to_string()))
+                .or_default()
+                .entry(sequence)
+                .or_insert_with(|| delta.to_string());
+        }
+        false
+    }
+
+    fn flush_tool_outputs(&mut self, anchor_index: usize) -> bool {
+        if self.pending_tool_outputs.is_empty() {
+            return false;
+        }
+        let anchor = &self.tool_anchors[anchor_index];
+        let Some(call) = &anchor.tool_call_id else {
+            return false;
+        };
+        let key = (anchor.run_id.clone(), call.clone());
+        let Some(mut pending) = self.pending_tool_outputs.remove(&key) else {
+            return false;
+        };
+        pending.retain(|sequence, _| !self.seen.contains(sequence));
+        if pending.is_empty() {
+            return false;
+        }
+        let Some((anchor, _, detail)) = self.tool_entry_mut(key.0.as_deref(), Some(&key.1), None)
+        else {
+            self.pending_tool_outputs.insert(key, pending);
+            return false;
+        };
+        let mut changed = false;
+        for (&sequence, delta) in &pending {
+            changed |= anchor.insert_output(detail, sequence, delta);
+        }
+        self.seen.extend(pending.into_keys());
+        changed
+    }
+
+    /// 按 run + tool_call_id 精确回填；兼容旧历史条目时只接受唯一候选，
+    /// 绝不把无身份 output 随意写进同 run 最近的并发工具。
+    fn tool_entry_mut(
+        &mut self,
+        run_id: Option<&str>,
+        tool_call_id: Option<&str>,
+        name: Option<&str>,
+    ) -> Option<(&mut ToolAnchor, &mut String, &mut Option<String>)> {
+        let mut candidates = self
             .tool_anchors
             .iter()
             .enumerate()
-            .filter(|(_, anchor)| anchor.run_id == run)
+            .filter(|(_, anchor)| anchor.run_id.as_deref() == run_id)
             .filter(|(_, anchor)| match tool_call_id {
                 Some(expected) => anchor.tool_call_id.as_deref() == Some(expected),
                 None => self.entry_index_by_identity(&anchor.event_id, anchor.sequence)
                     .is_some_and(|ix| matches!(&self.entries[ix].kind, TimelineEntryKind::ToolCall {status, ..} if status == "running" || status == "pending"))
                     && name.is_none_or(|expected| anchor.name.as_deref() == Some(expected)),
             })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let anchor_index = match candidates.as_slice() {
-            [only] => *only,
-            _ => return None,
-        };
-        let anchor = &mut self.tool_anchors[anchor_index];
-        if new_status.is_some_and(|status| matches!(status, "succeeded" | "failed" | "cancelled")) {
-            anchor.completed_sequence = Some(anchor.completed_sequence.unwrap_or(0).max(sequence));
+            .map(|(index, _)| index);
+        let anchor_index = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
         }
-        // 已完成工具的旧增量不得污染权威结果；完成之后产生的新引用仍可追加。
-        let newer_than_completion = anchor
-            .completed_sequence
-            .is_none_or(|completed| sequence > completed);
-        let event_id = anchor.event_id.clone();
-        let anchor_sequence = anchor.sequence;
-        let Some(index) = self.entry_index_by_identity(&event_id, anchor_sequence) else {
+        let anchor = &self.tool_anchors[anchor_index];
+        let index = self.entry_index_by_identity(&anchor.event_id, anchor.sequence)?;
+        let TimelineEntryKind::ToolCall { status, detail, .. } = &mut self.entries[index].kind
+        else {
             return None;
         };
-        if let Some(TimelineEntryKind::ToolCall { status, detail, .. }) =
-            self.entries.get_mut(index).map(|entry| &mut entry.kind)
-        {
-            if let Some(next) = new_status {
-                status.clear();
-                status.push_str(next);
-            }
-            if let Some(delta) =
-                detail_delta.filter(|_| new_status.is_some() || newer_than_completion)
-            {
-                if !delta.is_empty() {
-                    let text = detail.take().unwrap_or_default();
-                    let separator = if new_status.is_some() && !text.is_empty() {
-                        "\n"
-                    } else {
-                        ""
-                    };
-                    detail.replace(text + separator + delta);
-                }
-            }
-            return Some(index);
-        }
-        None
+        Some((&mut self.tool_anchors[anchor_index], status, detail))
     }
 }
 

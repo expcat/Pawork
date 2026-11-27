@@ -99,7 +99,9 @@ impl VideoContent {
                 .url
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
-            || authority.is_none_or(|a| a.is_empty() || a.contains(['@', '%']))
+            || authority.is_none_or(|a| {
+                a.is_empty() || a.starts_with(':') || a.starts_with("[]") || a.contains(['@', '%'])
+            })
         {
             return Err("Video requires an HTTP(S) URL without embedded credentials");
         }
@@ -238,6 +240,22 @@ pub enum StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_content_requires_a_nonempty_host() {
+        for (url, valid) in [
+            ("https://example.com:443/clip.mp4", true),
+            ("https://[::1]:443/clip.mp4", true),
+            ("https://:443/clip.mp4", false),
+            ("https://[]:443/clip.mp4", false),
+        ] {
+            let video = VideoContent {
+                url: url.into(),
+                media_type: "video/mp4".into(),
+            };
+            assert_eq!(video.validate().is_ok(), valid, "{url}");
+        }
+    }
 
     #[test]
     fn every_content_part_round_trips_through_json() {

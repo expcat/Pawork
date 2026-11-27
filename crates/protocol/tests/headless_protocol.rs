@@ -194,11 +194,11 @@ mod stdio_tests {
     use pawork_protocol::headless::stdio::{run_loop, LoopConfig};
     use pawork_protocol::headless::translate::encode_request;
     use pawork_protocol::headless::wire::HelloRequest;
-    use std::collections::VecDeque;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::oneshot;
 
     struct EchoHandler {
-        /// poll_event 待投递的事件帧（测试事件交错路径）。
-        pending_events: VecDeque<HeadlessResponse>,
+        pending_event: Option<(HeadlessResponse, oneshot::Receiver<()>)>,
         /// 握手次数（重复 hello 由 Host 接线层策略决定，本 handler 幂等应答）。
         handshakes: u32,
     }
@@ -206,7 +206,7 @@ mod stdio_tests {
     impl EchoHandler {
         fn new() -> Self {
             Self {
-                pending_events: VecDeque::new(),
+                pending_event: None,
                 handshakes: 0,
             }
         }
@@ -260,7 +260,9 @@ mod stdio_tests {
         }
 
         async fn poll_event(&mut self) -> Option<HeadlessResponse> {
-            self.pending_events.pop_front()
+            let (_, ready) = self.pending_event.as_mut()?;
+            ready.await.expect("release test event");
+            self.pending_event.take().map(|(frame, _)| frame)
         }
     }
 
@@ -384,11 +386,13 @@ mod stdio_tests {
     }
 
     #[tokio::test]
-    async fn run_loop_interleaves_events_with_responses() {
-        let input = format!("{}\n{}\n", sample_hello_line(), sample_command_line());
-        let mut output = Vec::new();
+    async fn run_loop_keeps_partial_request_when_an_event_interleaves() {
+        let (client, host) = tokio::io::duplex(32);
+        let (responses, mut requests) = tokio::io::split(client);
+        let (input, output) = tokio::io::split(host);
+        let (release_event, event_ready) = oneshot::channel();
         let mut handler = EchoHandler::new();
-        handler.pending_events.push_back(HeadlessResponse::Event {
+        let event = HeadlessResponse::Event {
             envelope: pawork_protocol::AppEventEnvelope {
                 api_version: pawork_protocol::API_VERSION,
                 instance_id: pawork_domain::CoreInstanceId::from("test-instance"),
@@ -405,42 +409,98 @@ mod stdio_tests {
                     },
                 },
             },
-        });
+        };
+        handler.pending_event = Some((event, event_ready));
+
+        let client = async {
+            let mut responses = BufReader::new(responses).lines();
+            requests
+                .write_all(format!("{}\n", sample_hello_line()).as_bytes())
+                .await
+                .unwrap();
+            let hello = responses.next_line().await.unwrap().unwrap();
+            assert!(matches!(
+                serde_json::from_str::<HeadlessResponse>(&hello).unwrap(),
+                HeadlessResponse::HelloAck { .. }
+            ));
+
+            let command = format!("{}\n", sample_command_line());
+            let (prefix, suffix) = command.split_at(command.len() / 2);
+            assert!(prefix.len() > 32, "prefix must exceed the pipe capacity");
+            requests.write_all(prefix.as_bytes()).await.unwrap();
+            release_event.send(()).unwrap();
+            let event = responses.next_line().await.unwrap().unwrap();
+            assert!(matches!(
+                serde_json::from_str::<HeadlessResponse>(&event).unwrap(),
+                HeadlessResponse::Event { .. }
+            ));
+
+            requests.write_all(suffix.as_bytes()).await.unwrap();
+            requests.shutdown().await.unwrap();
+            let response = responses.next_line().await.unwrap().unwrap();
+            assert!(
+                matches!(
+                    serde_json::from_str::<HeadlessResponse>(&response).unwrap(),
+                    HeadlessResponse::Response { .. }
+                ),
+                "unexpected command response: {response}"
+            );
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                run_loop(
+                    BufReader::new(input),
+                    output,
+                    LoopConfig::default(),
+                    &mut handler
+                ),
+                client
+            )
+        })
+        .await
+        .expect("request and event exchange finishes");
+        result.expect("run loop");
+    }
+
+    #[tokio::test]
+    async fn run_loop_rejects_an_oversized_line_and_reads_the_next_request() {
+        let limit = pawork_protocol::headless::MAX_FRAME_BYTES;
+        let mut input = sample_hello_line().into_bytes();
+        input.resize(limit, b' ');
+        input.extend_from_slice(b"\r\n");
+        input.resize(input.len() + limit, b' ');
+        input.extend_from_slice(b"\xff\r\n");
+        input.extend_from_slice(sample_command_line().as_bytes());
+
+        let mut output = Vec::new();
+        let mut handler = EchoHandler::new();
         run_loop(
-            tokio::io::BufReader::new(input.as_bytes()),
+            BufReader::new(input.as_slice()),
             &mut output,
             LoopConfig::default(),
             &mut handler,
         )
         .await
         .expect("run loop");
-        let lines: Vec<&str> = std::str::from_utf8(&output)
+        let frames: Vec<HeadlessResponse> = std::str::from_utf8(&output)
             .unwrap()
-            .trim_end()
-            .split('\n')
-            .collect();
-        assert_eq!(lines.len(), 3, "hello_ack + response + event: {lines:?}");
-        let frames: Vec<HeadlessResponse> = lines
-            .iter()
+            .lines()
             .map(|line| serde_json::from_str(line).expect("frame"))
             .collect();
         assert!(
-            frames
-                .iter()
-                .any(|f| matches!(f, HeadlessResponse::HelloAck { .. })),
-            "hello_ack frame present: {frames:?}"
-        );
-        assert!(
-            frames
-                .iter()
-                .any(|f| matches!(f, HeadlessResponse::Response { .. })),
-            "response frame present: {frames:?}"
-        );
-        assert!(
-            frames
-                .iter()
-                .any(|f| matches!(f, HeadlessResponse::Event { .. })),
-            "event frame present: {frames:?}"
+            matches!(
+                frames.as_slice(),
+                [
+                    HeadlessResponse::HelloAck { .. },
+                    HeadlessResponse::Error {
+                        kind: ProtocolErrorKind::TooLarge,
+                        request_id: None,
+                        ..
+                    },
+                    HeadlessResponse::Response { .. },
+                ]
+            ),
+            "unexpected responses: {frames:?}"
         );
     }
 

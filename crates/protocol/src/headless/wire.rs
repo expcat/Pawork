@@ -13,8 +13,8 @@ use thiserror::Error;
 #[cfg(feature = "typegen")]
 use ts_rs::TS;
 
-/// 单帧 JSON 载荷上限（字节）。防止损坏或恶意的行声明超大内容；
-/// 超过上限的行在分配之前即被拒绝（`TooLarge`）。
+/// 单帧 JSON 载荷上限（字节）。stdio 读取超限行时只缓冲到上限，并以
+/// `TooLarge` 拒绝整行。
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// 协议对外可协商的能力（与 GUI Connection Protocol 的 capabilities 正交）。

@@ -40,7 +40,7 @@ OPT-1 / [ADR-053](../settings.md#adr-053opt-1-设置持久化2026-09-05)：Setti
 | `src/headless/mod.rs` | ~50 | headless-json 门面：re-export wire 类型；`stdio` 子模块由 feature `headless` 门控（wire / translate / json_mapping 恒可用） |
 | `src/headless/wire.rs` | ~320 | NDJSON wire：`MAX_FRAME_BYTES = 4 MiB`；`SdkCapability` 5 变体（sessions / runs / streaming / compat_import / compat_history）；`HeadlessRequest` 5 变体 + `HelloRequest`；`HeadlessResponse` 6 变体；`ProtocolErrorKind` 9 变体（UnknownRequestType / UnsupportedCapability / IncompatibleApiVersion / NotHandshaked / MalformedFrame / TooLarge / CompatRejected / Backpressure / Internal）；`HeadlessError{kind, message}`；compat 词汇：`CompatSource` 4 变体（claude / codex / grok / cursor）、`CompatImportOptions` / `CompatImportReport` / `CompatHistoryEntry`、`CompatImportRequest` / `CompatHistoryQuery`；内部分发形状 `TranslatedRequest` |
 | `src/headless/translate.rs` | ~170 | 纯翻译层（无 IO）：`parse_request_line`（大小闸 → JSON 解析 → 类型分发）、`translate_request(_line)`（信封 api_version 兼容闸）、`encode_response_line` / `encode_event_line` / `encode_protocol_response` / `encode_request`、`error_frame`；错误一律折叠为 `HeadlessResponse::Error` 帧而非中断 |
-| `src/headless/stdio.rs` | ~320 | feature `headless`：`run_loop(reader, writer, handler, config)`——逐行读、握手前只接受 hello、`Handler` trait（handshake / handle / poll_event）回调宿主、`LoopConfig`（批模式 / 帧上限）；`StdioWriter` 有界写队列，队列满即发 `backpressure` 错误帧并终止（fail-closed，不静默丢帧） |
+| `src/headless/stdio.rs` | ~320 | feature `headless`：`run_loop(reader, writer, config, handler)` 逐行读，握手前只接受 hello，经 `Handler` trait（handshake / handle / poll_event）回调宿主。`LoopConfig` 设置批模式和输出待写字节上限，`StdioWriter` 队列满时发 `backpressure` 并终止 |
 | `src/headless/json_mapping.rs` | ~340 | `JSON_TO_HEADLESS_EVENT_MAP`：`AgentEvent` 持久化 `type` 名 → headless `AppEvent` tag 的静态映射表 + `app_event_tag_for_json_type()`；内嵌测试保证映射目标是真实 `AppEvent` tag、表内事件名唯一 |
 | `src/projection/mod.rs` | ~1440 | 共享投影 reducer（消费 `app::` 的 `TimelineItem` / `TimelineItemKind`）：`project_event(&AgentEventEnvelope) -> Option<TimelineItem>`（历史臂降维）；`TimelineProjection` 状态机（`apply_event` live 臂 / `apply_item` 历史臂 / `apply_resume_disposition` / `reset_baseline`）与渲染态 `TimelineEntry`（`TimelineEntryKind` 6 类：UserMessage / AssistantMessage / Thinking / ToolCall{name, status, detail, arguments} / RunState / Error）；`project_server_tool_event(run_id, &ServerToolEvent) -> Option<AppEvent>` 把 Provider 服务端工具事件实时投影（CitationAdded→ToolOutput，与历史臂共用，§3.5）：去重、有序插入、assistant delta 合并、`MessageCommitted` 替换 delta 累积体、run 终态文案两端一致 |
 | `src/typegen.rs` | ~320 | feature `typegen`：`generate()` / `check()` / `run()`——把 core-api / gui-protocol / headless-json 三组类型经 `ts-rs` 导出 `.d.ts`，与检入的 `schemas/{core-api,gui-protocol,headless-json}/` 逐文件 diff；`write_core_api_versions`（API 版本 TS 常量，检入后为 `core-api/versions.d.ts`）；`find_workspace_root` 定位仓库根；`TypegenError` |
@@ -212,7 +212,7 @@ UI-6b / API 1.15（[ADR-059](../settings.md#adr-059ui-6b-命名账号与持久�
 - 每行一个 JSON 帧，行 ≤4 MiB。请求 5 型：`hello`（`HelloRequest{client_name, client_version, supported_api_versions, capabilities}`）、`command` / `query`（复用 core-api 信封）、`compat_import`（Claude / Codex / Grok / Cursor 会话导入；`CompatImportOptions{dry_run}` → `CompatImportReport{source?, session_id, original_id?, imported_events/messages/tool_calls/tool_results/usages/reviews, raw_records, deduplicated, unknown_fields}`）、`compat_history`（统一历史清单，游标分页，条目 `CompatHistoryEntry{session_id, source, original_id?, imported_events, imported_at_unix_ms}`）。
 - 响应 6 型：`hello_ack{instance_id, negotiated, granted}`（能力交集）、`response{envelope}` / `event{envelope}`（事件推送需 `streaming` 能力）、`compat_import_result{request_id, report}` / `compat_history_result{request_id, entries, cursor?}`、`error{request_id?, kind, message}`（`ProtocolErrorKind` 9 变体）。
 - `translate.rs` 是无 IO 纯函数层（宿主可单独复用做单测或嵌入其他 loop）：`parse_request_line` 三段闸（大小 → JSON → 类型分发），`translate_request` 加信封版本闸，`encode_response_line` / `encode_event_line` / `error_frame` 组装出站行。
-- `stdio.rs::run_loop(reader, writer, handler, config)` 提供参考事件循环：`Handler` trait 三个 async 方法——`handshake(HelloRequest) -> HeadlessResponse`（决定 hello_ack 或 error）、`handle(TranslatedRequest) -> Vec<HeadlessResponse>`（一请求可多响应）、`poll_event() -> Option<HeadlessResponse>`（拉取要推送的事件）；`LoopConfig{batch_mode, max_frame_bytes}`（batch 模式读到 EOF 即收尾，交互模式常驻）。
+- `stdio.rs::run_loop(reader, writer, config, handler)` 经 `Handler` 的三个 async 方法接入宿主。`handshake(HelloRequest) -> HeadlessResponse` 决定 hello_ack 或 error，`handle(TranslatedRequest) -> Vec<HeadlessResponse>` 允许一个请求返回多帧，`poll_event() -> Option<HeadlessResponse>` 拉取待推送的事件。`LoopConfig{batch_mode, max_frame_bytes}` 控制输出 flush 和待写字节预算，请求行上限固定为 `MAX_FRAME_BYTES`。
 - `json_mapping.rs` 维护持久化 `AgentEvent` type 名 → headless `AppEvent` tag 的静态映射（如 `assistant_text_delta` → `assistant_delta`），供宿主把重放历史翻成 headless 事件流。
 
 ### 3.4 adapter 与外部身份（feature `adapter`）
@@ -229,13 +229,13 @@ UI-6b / API 1.15（[ADR-059](../settings.md#adr-059ui-6b-命名账号与持久�
 - `ForkBoundary` 3 变体（Completed / Cancelled / Failed）：R6（ADR-040 D5）规定 fork 只许切在闭合 turn 边界，reducer 单点判型——仅历史 `RunCompleted/RunCancelled/RunFailed` 与 live `RunState` 三终态打此标记；`TimelineEntry::is_fork_boundary()` 是 Desktop 唯一判界入口，禁止对 `kind` 文案做字符串匹配。
 - 入口汇总：`TimelineProjection::{apply_item, apply_event, entries, reset_baseline}` + `apply_resume_disposition`——`UpToDate` 保持、`Replay` 保留基线等待补帧、`SnapshotRequired` 触发 `reset_baseline`（丢弃 live 增量、以快照重建）。
 
-`project_server_tool_event(run_id, event) -> Option<AppEvent>` 将 hosted 工具的 Started / CitationAdded / Completed / Failed 映射到既有 ToolStarted / ToolOutput / ToolCompleted，供 Host live 与 `project_event` 历史臂共用；保留调用 ID、来源标题 / URL / 摘录与成功 / 失败，不进入本地工具执行链、不改 wire。reducer 记录完成序号，拒绝完成前的迟到增量，同时允许完成后产生的引用继续追加。两臂对拍与去重回归位于 `pawork-app` 的 `gui_host/events.rs`。
+`project_server_tool_event(run_id, event) -> Option<AppEvent>` 将 hosted 工具的 Started / CitationAdded / Completed / Failed 映射到既有 ToolStarted / ToolOutput / ToolCompleted，供 Host live 与 `project_event` 历史臂共用；保留调用 ID、来源标题 / URL / 摘录与成功 / 失败，不进入本地工具执行链、不改 wire。服务端工具的完成事件只更新状态，分页仍可按会话序号补回完成前的引用。两臂对拍与去重回归位于 `pawork-app` 的 `gui_host/events.rs`。
 
 ### 3.6 typegen（feature `typegen`）
 
 `cargo run -p pawork-protocol --features typegen --bin pawork-protocol-typegen` 重新生成 `schemas/{core-api,gui-protocol,headless-json}/`；`--check`（及 `tests/typegen.rs`）做逐文件 diff——缺文件、多余文件、内容漂移均失败。三组导出的类型闭包：
 
-- `core-api`：`AppCommandEnvelope` / `AppQueryEnvelope` / `AppResponseEnvelope` / `AppEventEnvelope` 四信封的 `export_all` 闭包 + `versions.d.ts`（`API_VERSION` / `SUPPORTED_API_VERSIONS` TS 常量），面向 SDK；
+- `core-api` 面向 SDK，导出 `AppCommandEnvelope` / `AppQueryEnvelope` / `AppResponseEnvelope` / `AppEventEnvelope` 四信封的 `export_all` 闭包。`versions.d.ts` 声明 `API_VERSION` 和 `SUPPORTED_API_VERSIONS`，当前与受支持的版本值由 Rust 常量生成到注释中。
 - `gui-protocol`：`ClientFrame` / `ServerFrame` 闭包，面向 Desktop GUI；
 - `headless-json`：`HeadlessRequest` / `HeadlessResponse` 闭包，面向 headless 消费方。
 
@@ -275,9 +275,9 @@ ADR-061 / API 1.17：`auth_account_add_api_key` / `auth_account_start` 的 `disp
 
 1. **GUI 连接生命周期**：连接建立 → 客户端发 `ClientFrame::Handshake` → `HandshakeService::accept`（版本协商 → 认证 → 能力交集 → 按宿主记录的 `last_global_sequence` 与 `ResumeContext` 算 resume disposition）→ `Accepted` 可附 Host 注入的 `host_data_dir`，随后客户端 `Subscribe`（按 `EventStream` 过滤）→ 服务端推 `Event` 流、客户端周期 `Ack{global_sequence}` 推进服务端记录的已确认序号 → `Heartbeat` / `Pong`（nonce 回显）保活；入站/出站信封逐帧过 `validate_*_frame_api_version` 版本闸。
 2. **断线重连**：重握手（服务端凭自己记录的确认序号算 disposition）或客户端显式发 `Resume{last_global_sequence}` → `Replay` 则服务端按 `[from_sequence, through_sequence]` 补发、`SnapshotRequired` 则客户端 `SnapshotRequest` 取全量分节快照（大节走 artifact 分块）→ 投影 `apply_resume_disposition` 决定保留基线还是重建。
-3. **headless run_loop**：逐行读 stdin → 未握手时仅 `hello` 合法（其余回 `not_handshaked` 错误帧）→ `hello` 经 `Handler::handshake` 协商 → 后续行经 `parse_request_line`（超限 `too_large`、非法 JSON `malformed_frame`、未知类型 `unknown_request_type`）→ `TranslatedRequest` 交 `Handler::handle`；事件由 `Handler::poll_event` 拉取写出；`StdioWriter` 队列满 → 发 `backpressure` 错误帧并终止循环（fail-closed）。
+3. **headless run_loop** 逐行读 stdin，写出 `Handler::poll_event` 提供的事件后可续读未完成的请求。每行最多保留 4 MiB 载荷，超限时丢弃整行，返回 `too_large` 后继续读下一行。未握手时仅 `hello` 合法（其余回 `not_handshaked`），`hello` 经 `Handler::handshake` 协商。请求经 `parse_request_line` 解析（非法 JSON 返回 `malformed_frame`，未知类型返回 `unknown_request_type`），再将 `TranslatedRequest` 交给 `Handler::handle`。`StdioWriter` 队列满时发 `backpressure` 并终止循环。
 4. **三通道闸门**：宿主收到 wire 名 → registry 查 `RegistryEntry` → GUI 通道 `available=false` 或缺 `required_capability`、headless 缺对应 `SdkCapability`、ACP `acp=false`，任一不满足即拒绝；`since` 高于协商版本的形状对旧客户端不可用。穷尽 match 保证新增 `AppCommand` / `AppQuery` 变体时 registry 不补齐则编译失败。
-5. **投影归一（CR08-08）**：同一事件序列无论走「历史分页（`project_event` → `apply_item`）」还是「live 广播（`apply_event`）」，终态 `entries()` 必须逐字段一致；golden 夹具同时钉住分页交错、Lagged→Snapshot、fork 切支三个难点。
+5. **投影归一（CR08-08）**：同一事件序列无论走「历史分页（`project_event` → `apply_item`）」还是「live 广播（`apply_event`）」，终态 `entries()` 必须逐字段一致；golden 夹具同时钉住分页交错、Lagged→Snapshot、fork 切支三个难点。带工具调用 ID 的输出若先于工具条目到达，按 run 和工具调用暂存。开始或完成事件建立条目后，按会话序号拼接并去重。若完成先到，后到的开始事件将占位移至开始序号并保留状态和输出。带调用 ID 的开始项可经 live 或分页重放补全同序号的旧历史开始项，将完成占位合并到原开始项。重置基线时清空暂存。历史完成项的正文（包括空串）替换截至完成序号的输出，保留序号更大的引用，并屏蔽已被替换的迟到输出。
 6. **外部客户端接入**：外部 wire → `ClientAdapter::decode` → `Attach`（校验 `ExternalAgentIdentity` + `bind_tenant`）→ `SessionRegistry` 建档/CAS 转移 → 后续 Command/Query 复用 core-api 信封；核心侧回程帧经 `encode` 翻回外部 wire；断连走 `Disconnect` 或记录保留待 `Reattach`（`ownership_epoch` + `revision` 双计数防旧持有者写回）。
 7. **typegen 生成/校验**：`find_workspace_root` 定位仓库根 → 在 scratch 目录经 `ts-rs` 导出三组类型 → `collect_declarations` 收集 `.ts` 产物、生成 `index.d.ts` barrel → 生成模式 `write_declarations` 覆写 `schemas/<组>/`、校验模式 `check_declarations` 逐文件 diff——任何差异即 `TypegenError`；CI 语义由 `tests/typegen.rs` 承载。
 8. **GUI token 生命周期**（feature `client-auth`）：宿主 `TokenStore::generate` → 确保父目录存在并置 0700 → `getrandom` 取 32 字节熵转 64 位十六进制 → 以 `create_new` 写入（文件已存在报 `AlreadyExists`，绝不覆盖）并置 0600；客户端持 token 以 `scheme = "pawork-token"` 发起握手 → 服务端 `TokenAuthenticator` 先核 scheme、再 `constant_time_eq` 比对 proof，失败返回 `HandshakeResponse::Rejected{request_id, error: ProtocolError}`（`AuthenticationFailed`）；`TokenStore::load` 对缺失/空文件/非 UTF-8 分别报 `NotFound` / `Malformed`。
@@ -325,9 +325,9 @@ ADR-057：思考与正文按 run/message 分别累积有序增量，committed �
 | `tests/codec_framing.rs` | u32 LE 长度前缀、同步/异步读写、DeclaredLengthTooLarge / UnexpectedEof |
 | `tests/handshake.rs` | 版本协商矩阵、认证钩子（TokenAuthenticator 成功/失败/缺凭据）、能力交集、Accepted `host_data_dir` present/absent 与旧帧缺字段解码、`decode_*_checked` 信封版本闸 |
 | `tests/registry.rs` | 穷尽 match 守卫 59 命令 / 27 查询、wire 名与 serde tag 双射逐变体 round-trip、GUI 宣告向量 V2 快照冻结、三通道开关与 `since` 断言 |
-| `tests/headless_protocol.rs` | fixture 驱动翻译往返、错误帧形状、`run_loop` 输出（含握手闸与背压） |
+| `tests/headless_protocol.rs` | fixture 驱动翻译往返、错误帧形状、`run_loop` 握手、背压、事件交错下的半行续读与超限行后恢复 |
 | `tests/projection_golden.rs` | live 臂 vs 历史臂对拍 + 四组 golden 终态快照（分页交错 / Lagged→Snapshot / fork 切支 / thinking） |
-| `tests/projection_semantics.rs` | reducer 语义：assistant 去重合并、分页去重与 committed 替换、live/分页交错、resume 三态基线、run 终态文案两端一致 |
+| `tests/projection_semantics.rs` | reducer 语义：assistant 去重合并、分页去重与 committed 替换、live/分页交错时按序回补工具输出、工具条目出现前暂存输出、状态完成后补回早期引用、live 与分页重放旧开始项时合并完成占位、结果替换时保留后续引用、resume 三态基线、run 终态文案两端一致 |
 | `tests/resume.rs` | `compute_resume_disposition` 三态边界 |
 | `tests/snapshot.rs` | data/artifact_id 互斥与 256 KiB 界 |
 | `tests/reasoning.rs` | ADR-063 effort / 1.22 附件词汇 additive round-trip 与 minor 门 |
