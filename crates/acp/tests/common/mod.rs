@@ -139,6 +139,7 @@ struct MockInner {
     next_seq: AtomicU64,
     script: MockScript,
     captured_messages: Mutex<Vec<String>>,
+    captured_query_ids: Mutex<Vec<QueryId>>,
     instance_id: CoreInstanceId,
 }
 
@@ -164,6 +165,7 @@ impl MockAcpCommandHost {
                 next_seq: AtomicU64::new(1),
                 script,
                 captured_messages: Mutex::new(Vec::new()),
+                captured_query_ids: Mutex::new(Vec::new()),
                 instance_id: CoreInstanceId::from("acp-mock"),
             }),
         }
@@ -199,6 +201,14 @@ impl MockAcpCommandHost {
             .captured_messages
             .lock()
             .expect("messages")
+            .clone()
+    }
+
+    pub fn captured_query_ids(&self) -> Vec<QueryId> {
+        self.inner
+            .captured_query_ids
+            .lock()
+            .expect("query IDs")
             .clone()
     }
 
@@ -485,6 +495,11 @@ impl AcpCommandHost for MockAcpCommandHost {
     }
 
     async fn query(&self, query: AppQueryEnvelope) -> Result<AppResponseEnvelope, AcpHostError> {
+        self.inner
+            .captured_query_ids
+            .lock()
+            .expect("query IDs")
+            .push(query.request_id.clone());
         match query.query {
             AppQuery::WorkspaceList => {
                 let workspaces = self

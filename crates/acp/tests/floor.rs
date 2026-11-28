@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -129,6 +130,31 @@ async fn session_new_creates_core_session_and_attaches() {
     assert_eq!(record.ownership_epoch, 1);
     assert_eq!(record.revision, 1);
     assert!(harness.mock.session_exists(&record.core_session_id));
+}
+
+#[tokio::test]
+async fn internal_query_ids_are_namespaced_across_hosts() {
+    let dir = temp_dir("acp-host-ws-");
+    let cwd = dir.path().to_str().expect("path");
+    let process_prefix = format!("acp-connection-{}-", std::process::id());
+    let mut seen = HashSet::new();
+    for _ in 0..2 {
+        let harness = common::TestHarness::new(MockScript::new()).await;
+        harness.prepare_workspace(dir.path()).await;
+        assert_eq!(harness.new_session(cwd).await, "sess-2");
+        let namespace = harness.host.connection_id().as_str();
+        assert!(namespace.starts_with(&process_prefix), "{namespace}");
+
+        let ids = harness.mock.captured_query_ids();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        for (id, kind) in ids.into_iter().zip(["cwd-resolve", "session-exists"]) {
+            assert!(
+                id.as_str().starts_with(&format!("{namespace}-{kind}-")),
+                "{id:?}"
+            );
+            assert!(seen.insert(id), "query ID reused across Hosts");
+        }
+    }
 }
 
 #[tokio::test]

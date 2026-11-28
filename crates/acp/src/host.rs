@@ -63,25 +63,27 @@ pub const ACP_AGENT_VERSION: &str = "0.0.0";
 /// 序号区分同进程多个 AcpHost；纳秒覆盖进程重启后 pid 复用，避免持久
 /// registry 里新旧连接撞上同一 id。
 static ACP_CONNECTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static ACP_QUERY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn internal_query_id(connection_id: &ConnectionId, kind: &str) -> QueryId {
+    let seq = ACP_QUERY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    QueryId::from(format!("{}-{kind}-{seq}", connection_id.as_str()))
+}
 
 /// cwd → workspace 解析：cwd 必须位于某个已登记 workspace root 内
 /// （组件级前缀匹配），否则显式 `HostUnavailable`。不静默 `WorkspaceAdd`。
 struct HostCwdResolver {
     command_host: Arc<dyn AcpCommandHost>,
     identity_name: String,
-    next_query: AtomicU64,
+    connection_id: ConnectionId,
 }
 
 #[async_trait::async_trait]
 impl CwdResolver for HostCwdResolver {
     async fn resolve(&self, cwd: &str) -> Result<WorkspaceId, AdapterError> {
-        let request_id = format!(
-            "cwd-resolve-{}",
-            self.next_query.fetch_add(1, Ordering::SeqCst)
-        );
         let envelope = AppQueryEnvelope {
             api_version: API_VERSION,
-            request_id: QueryId::from(format!("acp-{request_id}")),
+            request_id: internal_query_id(&self.connection_id, "cwd-resolve"),
             source: CommandSource::Automation,
             identity: ActorIdentity::Automation {
                 name: self.identity_name.clone(),
@@ -240,11 +242,6 @@ impl AcpHost {
     pub fn new(command_host: Arc<dyn AcpCommandHost>, registry: Arc<SessionRegistry>) -> Self {
         let event_rx = command_host.subscribe();
         let identity_name = format!("acp:{ACP_AGENT_NAME}");
-        let cwd_resolver = Arc::new(HostCwdResolver {
-            command_host: Arc::clone(&command_host),
-            identity_name: identity_name.clone(),
-            next_query: AtomicU64::new(0),
-        });
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -254,6 +251,11 @@ impl AcpHost {
             "acp-connection-{}-{nanos:x}-{seq}",
             std::process::id()
         ));
+        let cwd_resolver = Arc::new(HostCwdResolver {
+            command_host: Arc::clone(&command_host),
+            identity_name: identity_name.clone(),
+            connection_id: connection_id.clone(),
+        });
         let (mail_tx, mail_rx) = mpsc::unbounded_channel();
         let (urgent_tx, urgent_rx) = mpsc::unbounded_channel();
         let (snapshot_tx, snapshot_rx) = watch::channel(HostSnapshot::default());
@@ -1977,7 +1979,7 @@ impl AcpActor {
     async fn core_session_exists(&self, session_id: &SessionId) -> bool {
         let envelope = AppQueryEnvelope {
             api_version: API_VERSION,
-            request_id: QueryId::from(format!("acp-session-exists-{}", session_id.as_str())),
+            request_id: internal_query_id(&self.connection_id, "session-exists"),
             source: CommandSource::Automation,
             identity: ActorIdentity::Automation {
                 name: format!("acp:{ACP_AGENT_NAME}"),

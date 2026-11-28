@@ -48,17 +48,22 @@ where
     let writer = Arc::new(Mutex::new(writer));
     let pump_host = Arc::clone(&host);
     let pump_writer = Arc::clone(&writer);
+    // 泵退出后事件不再进入 actor：必须同时结束帧循环，否则新的 session/prompt
+    // 仍会被 Core 接受执行，却没有任何回译，挂到 stdin EOF 为止。
+    let (pump_stopped_tx, pump_stopped_rx) = tokio::sync::oneshot::channel::<&'static str>();
     let pump = tokio::spawn(async move {
         let mut subscription = pump_host.subscribe();
-        loop {
+        let reason = loop {
             let mut batch = Vec::new();
             match subscription.recv().await {
                 Ok(event) => batch.push(event),
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    break "event stream closed";
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     eprintln!("acp: event subscriber lagged; fail-closed");
                     pump_host.fail_closed_all_prompts("event subscription lagged");
-                    break;
+                    break "event subscription lagged";
                 }
             }
             while let Ok(event) = subscription.try_recv() {
@@ -67,12 +72,20 @@ where
             pump_host.pump_events(batch).await;
             if let Err(error) = flush_outbox(&pump_host, &pump_writer).await {
                 tracing::warn!(%error, "acp pump flush_outbox failed");
-                break;
+                break "outbound write failed";
             }
-        }
+        };
+        // 帧循环已先结束（EOF / 读错）时接收端已释放，发送失败无需处理。
+        let _ = pump_stopped_tx.send(reason);
     });
 
-    let (result, inflight) = run_frame_loop(Arc::clone(&host), Arc::clone(&writer), reader).await;
+    let (result, inflight) = run_frame_loop(
+        Arc::clone(&host),
+        Arc::clone(&writer),
+        reader,
+        pump_stopped_rx,
+    )
+    .await;
     let deadline = tokio::time::Instant::now() + ACP_DRAIN_TIMEOUT;
     while host.has_active_runs() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(ACP_PUMP_INTERVAL).await;
@@ -94,6 +107,7 @@ async fn run_frame_loop<R, W>(
     host: Arc<AcpHost>,
     writer: Arc<Mutex<W>>,
     reader: R,
+    mut pump_stopped: tokio::sync::oneshot::Receiver<&'static str>,
 ) -> (std::io::Result<()>, Vec<JoinHandle<()>>)
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -102,10 +116,23 @@ where
     let mut lines = reader.lines();
     let mut inflight = Vec::new();
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) => return (Err(error), inflight),
+        // biased：泵已停止时先于 stdin 分支判定，保证泵停止后不再处理新帧。
+        let line = tokio::select! {
+            biased;
+            reason = &mut pump_stopped => {
+                let reason = reason.unwrap_or("event pump exited without reporting");
+                return (
+                    Err(std::io::Error::other(format!(
+                        "acp event pump stopped: {reason}"
+                    ))),
+                    inflight,
+                );
+            }
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => return (Err(error), inflight),
+            },
         };
         let line = line.trim().to_string();
         if line.is_empty() {
@@ -193,7 +220,7 @@ where
         }
         if let Err(error) = flush_outbox(&host, &writer).await {
             tracing::warn!(%error, "acp frame flush_outbox failed");
-            break;
+            return (Err(error), inflight);
         }
     }
     (Ok(()), inflight)
@@ -509,5 +536,53 @@ mod tests {
 
         drop(second_host);
         second_store.shutdown().await.expect("close second SQLite");
+    }
+
+    #[tokio::test]
+    async fn acp_frame_loop_ends_once_event_pump_exits() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("create workspace");
+        let provider = Arc::new(MockProvider::new(
+            MockScript::new().text("streamed").complete(),
+        ));
+        let (host, store) =
+            test_host(&directory.path().join("session.db"), &workspace, provider).await;
+        let session = host
+            .handle_request(
+                json!(1),
+                "session/new",
+                Some(json!({ "cwd": workspace, "mcpServers": [] })),
+            )
+            .await
+            .expect("create session")["sessionId"]
+            .as_str()
+            .expect("session ID")
+            .to_string();
+
+        // stdin 保持打开、对端已不再读 stdout：泵写出第一个事件帧即失败退出，
+        // 帧循环必须随之结束，而不是继续等下一行。
+        let (mut stdin, reader) = tokio::io::duplex(4096);
+        let (stdout, dropped_reader) = tokio::io::duplex(64);
+        drop(dropped_reader);
+        let prompt = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": { "sessionId": session, "prompt": [{ "type": "text", "text": "hi" }] },
+        });
+        tokio::io::AsyncWriteExt::write_all(&mut stdin, format!("{prompt}\n").as_bytes())
+            .await
+            .expect("feed prompt frame");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_loop(host, tokio::io::BufReader::new(reader), stdout),
+        )
+        .await
+        .expect("frame loop must end once the event pump has exited");
+        let message = result.expect_err("pump failure is reported").to_string();
+        assert!(message.contains("acp event pump stopped"), "{message}");
+        store.shutdown().await.expect("close SQLite");
     }
 }

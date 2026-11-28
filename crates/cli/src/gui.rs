@@ -16,7 +16,7 @@ use pawork_protocol::client_auth::{TokenAuthenticator, TokenStore};
 use pawork_protocol::{HandshakeService, SUPPORTED_API_VERSIONS};
 use pawork_transport::{GuiTransportServer, LocalTransport, TransportEndpoint};
 
-use crate::ops::{gui_pid_path, gui_socket_path, gui_token_path, remove_pid_file, write_pid_file};
+use crate::ops::{gui_pid_path, gui_socket_path, gui_token_path, GuiPidRegistration};
 use crate::{CliError, GuiCommand};
 
 /// 活跃连接集合（R-11）：按连接 ID 登记，会话完成即移除。
@@ -131,9 +131,8 @@ pub async fn run_gui(
         .bind(TransportEndpoint::Local { address })
         .await
         .map_err(|error| CliError::Usage(error.to_string()))?;
-    // R-04：绑定成功后才发布 PID——status/shutdown 读到的 PID 必然对应
-    // 已持有端点的进程。
-    write_pid_file(&pid_path)?;
+    // R-04：绑定成功后发布 PID 和 GUI 专属的活跃登记。
+    let pid_registration = GuiPidRegistration::publish(&pid_path)?;
     eprintln!(
         "pawork gui serving on {} (instance {instance})",
         socket_path.display()
@@ -184,7 +183,7 @@ pub async fn run_gui(
     }
     let run_shutdown = runs.shutdown().await;
     // PID 必须在释放锁前删除；实例锁继续随 Core 持有至 shutdown 完成。
-    remove_pid_file(&pid_path);
+    drop(pid_registration);
     // 释放 Host 持有者（server 的 Inner 持有 Arc<adapter>），让 core 可独占。
     drop(server);
     drop(listener);

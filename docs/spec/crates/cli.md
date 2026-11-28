@@ -20,9 +20,9 @@
 | `src/auth.rs` | ~120 | `auth list/set-key/login/logout`；OAuth 登录等待 5 分钟（`LOGIN_TIMEOUT`）；只显示掩码 |
 | `src/gui.rs` | ~280 | `gui serve`：消费 `run_inner` 已解析的 Host data directory，派生单实例 socket/pid/token，向认证握手注入同一路径；单实例由实例级 `gui.lock` 独占锁保证（R-04，装配期获取，不再有探测-绑定竞态）、`TokenStore`、socket 目录 0o700、pid 文件（bind 成功后发布）、`GuiServer` accept 循环；握手能力由 `pawork_protocol::app::registry::gui_supported_capabilities()` **派生**（无手写清单）；R-11：`ConnectionSet` 登记活跃连接 + 每连接 reaper（`wait_done` 就绪即移除，探测短连接不再累积），退出按「关 listener → close 全部连接 → 逐 `wait_done` 收口 → 删除 PID → drop Host 持有者 → pty/Core shutdown → 随 Core 释放实例锁」排序，core 仍被共享时告警而不静默跳过 shutdown |
 | `src/headless.rs` | ~510 | `headless --json-stdio`：`HeadlessHandler`（hello 协商、capability gate、compat import/history、事件轮询）；`HOST_CAPABILITIES` 常量 |
-| `src/acp.rs` | ~510 | `acp serve` 进程循环：stdin 逐行 JSON-RPC 解析、`session/prompt` 并发 inflight、事件泵任务、outbox 冲刷、EOF 后 30s drain 收尾；SQLite 重开后的 ACP 命令幂等回归 |
+| `src/acp.rs` | ~590 | `acp serve` 进程循环：stdin 逐行 JSON-RPC 解析、`session/prompt` 并发 inflight、事件泵任务（泵退出即结束帧循环）、outbox 冲刷、EOF 后 30s drain 收尾；SQLite 重开后的 ACP 命令幂等回归；泵退出后帧循环结束的回归 |
 | `src/gateway.rs` | ~110 | `gateway serve`（绑 127.0.0.1、PID 发布、Ctrl-C/SIGTERM 收尾）与 token 管理 / status / shutdown 的 Core 前处理（见 §3） |
-| `src/ops.rs` | ~360 | `status` / `watch` / `shutdown` / `doctor`；`gui_socket_path` / `gui_token_path` / `gui_pid_path` 命名；token 文件读取组装握手 proof；`InstanceReport` |
+| `src/ops.rs` | ~500 | `status` / `watch` / `shutdown` / `doctor`；`gui_socket_path` / `gui_token_path` / `gui_pid_path` 命名；`GuiPidRegistration` 发布 GUI 专属 PID 登记，`shutdown` 发信号前查验该登记；token 文件读取组装握手 proof；`InstanceReport` |
 | `src/service.rs` | ~450 | `service install/start/stop`：三平台（launchd plist / systemd user unit / Windows SCM）定义生成（R-15：systemd ExecStart 双引号包裹 + 反斜杠/双引号转义 + `%` 翻倍，plist `<string>` XML 五字符转义——含空格或 `&`/`<` 的路径解析后 argv 完整）；默认 dry-run；`--apply` 执行；stop 回收步骤（`TeardownStep`） |
 | `src/vcs.rs` | ~200 | `diff`（分页 10 文件/页、git 概况走 stderr）与 `rollback`（列表 / 询问 / 确认 / Blob 还原） |
 | `src/mcp.rs` | ~50 | `mcp list/test`：`McpServerStatus` 行渲染（name / transport / state / tools / last_error），`--json` 直接序列化数组 |
@@ -114,7 +114,7 @@ OPT-1 / ADR-053：`gui::run_gui` 经 `AppCore::set_approval_host` 只接线 GUI 
 | --- | --- | --- | --- | --- |
 | `status` | 本机 gui serve 状态 | 全局 `--instance` | `InstanceReport`：instance / data_dir / socket(+listening) / pid_file / session_db / pid | 只做 300ms socket 探测 |
 | `watch` | 订阅本机 gui serve 事件直到 Ctrl-C | 全局 `--instance` | `--json` 输出 `HeadlessResponse::Event` JSONL；文本模式事件提示行走 stderr | 需 token 文件组装握手 proof，缺失显式失败 |
-| `shutdown` | 停止本机 gui serve | 全局 `--instance` | 读 pid 文件，Unix `kill -TERM`、Windows `taskkill /F`；无 pid 文件报错 | 只对 pid 文件记录的进程操作 |
+| `shutdown` | 停止本机 gui serve | 全局 `--instance` | 读取 pid 文件并核对该 PID 的 GUI 专属登记锁，再执行 Unix `kill -TERM` 或 Windows `taskkill /F` | PID 缺失或该登记锁未持有时返回错误，包括崩溃遗留 PID 和同实例网关 PID |
 | `doctor` | 本机装配自检 | 全局 `--instance` | status 全量 + 监听时追加握手探测（`GuiClient` 3s 超时，报告 client id 与能力数；失败原因附于 `handshake:` 行） | 同 `watch` |
 | `usage` | 用量与本地配额（LocalLedger） | `--session` | provider / session 用量 / ledger 累计 / 配额窗口（used / limit / remaining / confidence） | 只读 |
 | `tasks list/status/cancel/register` | 后台任务 | `register --kind`（默认 `automation`）、`status`/`cancel` 接 task id | 表格或 `--json`；cancel 回显级联取消的 id 列表 | — |
@@ -161,15 +161,15 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
    - `SessionClientContextReplace` 额外要求目标 session 是本连接经 SessionCreate / SessionOpen 打开的（`owned_sessions`），否则 `CompatRejected`。
    - `CompatImport` / `CompatHistory` 直连 `SessionStore`（支持 dry-run 与游标分页）。授予 Streaming 后 `poll_event` 持续转发事件帧，滞后发 `Backpressure`；未授予时仅节流休眠。协议循环本体（帧解析 / hello 时序）由 `pawork-protocol::headless::stdio::run_loop` 承载（见 [protocol.md](protocol.md)）。
 5. **ACP 会话驱动**（`acp serve`）：
-   - 进程循环逐行解析 JSON-RPC：`session/prompt` 请求 spawn 为 inflight 任务（prompt 阻塞至 run 终态），其余请求就地串行；通知与响应回执转交 `AcpHost`；每帧后冲刷 outbox。
+   - 进程循环逐行解析 JSON-RPC：`session/prompt` 请求 spawn 为 inflight 任务（prompt 阻塞至 run 终态），其余请求就地串行；通知与响应回执转交 `AcpHost`；每帧后冲刷 outbox。事件泵退出（订阅滞后、出站写失败或事件流关闭）后帧循环随之停止读取 stdin，不再接受新的 prompt；此后沿 drain 收尾路径以错误退出（非零），帧处理后 outbox 冲刷失败同样以错误退出。
    - `AcpHost` 内部是**单 actor**（独立 OS 线程 + current_thread runtime）独占全部可变状态：普通信箱（Mail）串行处理请求 / 事件泵 / outbox drain；`session/cancel` 与 `$/cancel_request` 走**紧急信箱**（UrgentMail，biased 优先），不被队头 prompt 或 Core dispatch 阻塞——Core 调用经 `interruptible_core_call` 挂起期间仍处理紧急件（其余邮件暂存 deferred 队列）。
    - **prompt 串行**只覆盖建立临界区：`reserve_prompt_occupancy`（同 session 已有活跃 prompt → `ERROR_INVALID_REQUEST` 拒绝）→ adapter decode → `RunStart` dispatch → 绑定 run id；绑定后 turn 执行期跨会话可并发。占用窗口内到达的 cancel 记入 `early_session_cancel` / `early_request_cancel` 标志，绑定完成后立即重放。
    - 事件回译：`RunChanged` 终态结算 prompt（映射见 §5），经 outbox 末尾的 `FlushBarrier` 保证此前全部帧写出后才释放；`ToolApprovalRequired` → `session/request_permission` 请求（选项固定 allow-once / reject-once），客户端响应回译为 `ToolApprove` 命令；其余可表示事件 → `session/update` 通知；`Diagnostic` 有意丢弃（不新增 update 臂）。run 归属未知的事件暂存 `held_events`，绑定后冲刷。
    - 订阅滞后 → `fail_closed_all_prompts`：清空 occupancy / pending / run 映射 / held_events，全部未决 prompt 以 Failed 释放，并释放 outbox 中全部屏障；清账本前先拍下已绑定 run 与挂起权限，清空后对每个 run 补发 `RunCancel`、对每个 pending permission 补发 `ToolApprove Deny`（best-effort 补偿，避免 Core 侧悬挂）。stdin EOF 后最多 drain 30 秒（`ACP_DRAIN_TIMEOUT`）等待活跃 run 收尾，inflight 任务 join 超时 2 秒后 abort。
 6. **gui serve 生命周期**：
    - 单实例由实例级 `gui.lock` 独占锁保证（R-04）：装配期（打开库与 bind 之前）按 `InstanceRole::GuiHost` 获取并持有整个生命周期，锁冲突即拒绝装配——不再有「探测-绑定」竞态，崩溃遗留 socket 文件由 bind 侧 stale 清理兜底。
-   - 以 `run_inner` 传入的同一 data directory 加载或生成 `gui.token`（`TokenStore`）→ `HandshakeService`（能力由 registry `gui_supported_capabilities()` 派生，并用 `with_host_data_dir` 注入该目录）+ `TokenAuthenticator` → bind 成功后写 pid 文件（读到的 PID 必然对应已持有端点的进程）→ 认证成功的 Accepted 握手发布可选只读元数据 → accept 循环把连接句柄登记进 `ConnectionSet` 并挂 reaper（R-11，`wait_done` 完成信号到达即移除；`SessionHandle` 提前 drop 会令客户端握手 Broken pipe）。
-   - SIGINT/SIGTERM 关闭监听后有序收口：触发所有 Run 取消 → close 全部连接并等待 `wait_done` → 等待受管理任务持久终态 → 删除 pid、释放 Host 持有者 → 关闭 PTY 与 Core；Core 仍被持有时显式报错，不再告警后跳过 shutdown。关闭单个 Desktop 窗口不触发 Host 退出。
+   - 以 `run_inner` 传入的同一 data directory 加载或生成 `gui.token`（`TokenStore`）→ `HandshakeService`（能力由 registry `gui_supported_capabilities()` 派生，并用 `with_host_data_dir` 注入该目录）+ `TokenAuthenticator` → bind 成功后独占 `gui-serve.<pid>.lock` 并写 pid 文件 → 认证成功的 Accepted 握手发布可选只读元数据 → accept 循环把连接句柄登记进 `ConnectionSet` 并挂 reaper（R-11，`wait_done` 完成信号到达即移除；`SessionHandle` 提前 drop 会令客户端握手 Broken pipe）。
+   - SIGINT/SIGTERM 关闭监听后有序收口：触发所有 Run 取消 → close 全部连接并等待 `wait_done` → 等待受管理任务持久终态 → 删除 pid、释放 PID 登记锁与 Host 持有者 → 关闭 PTY 与 Core；Core 仍被持有时显式报错，不再告警后跳过 shutdown。关闭单个 Desktop 窗口不触发 Host 退出。
 7. **审批五档与宿主选择**：
    - `--approval-mode` 五档：`always-ask` / `ask-for-writes` / `ask-for-dangerous` / `never-ask` / `read-only`（kebab 与 snake 拼写均可；缺省 `read-only`）。已移除的旧档 `on-failure` 保持拼写兼容，**映射为 `NeverAsk`**；未知档报错并列出合法值。
    - `--trust-workspaces` 与审批档正交：它只声明启动宿主对当前 workspace 的信任，不自动降低审批档，也不让 workspace 内容自我提权。
@@ -205,7 +205,7 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
 - **实例命名契约**（`ops.rs` 定义、lib.rs 测试钉死 default 命名不因 instance 参数化回归漂移）：
   - default instance：socket `pawork-gui.sock`、token `gui.token`、系统服务名 `pawork`；
   - 命名 instance `<i>`：socket `pawork-gui-<i>.sock`、token `gui-<i>.token`、服务名 `pawork.<i>`；
-  - pid 文件固定为 `<data_dir>/<instance>/gui-serve.pid`（`instance_dir` 来自 `pawork-app`，default 实例同样落在 `default/` 子目录）；`status` / `watch` / `doctor` / `shutdown` 与 `gui serve` 共用这一组命名函数，不得各自拼路径。
+  - pid 文件固定为 `<data_dir>/<instance>/gui-serve.pid`（`instance_dir` 来自 `pawork-app`，default 实例同样落在 `default/` 子目录），同目录的 `gui-serve.<pid>.lock` 由对应的 GUI Host 持有。旧版本的 GUI Host 需要重启以发布新登记，顶层 `shutdown` 才能校验其归属。`status` / `watch` / `doctor` / `shutdown` 与 `gui serve` 共用这一组命名函数，不得各自拼路径。
 - **ACP 单 actor 不变量**：全部可变状态由 actor 独占，公开 API 经信箱进出（快照经 `watch` 只读发布）；禁止 `std::sync::Mutex` / `RwLock`；同 session 同时至多一个 prompt；prompt 结果必须经 `FlushBarrier` 在此前帧全部写出后才释放；cwd 必须位于已登记 workspace root 内（组件级前缀匹配 + 两侧 canonicalize），不静默 `WorkspaceAdd`。
 
 ## 6. 依赖关系
@@ -244,11 +244,12 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
 | `src/approval.rs` tests | 审批提示格式（tool / path / risk / preview；edit 与 apply_patch 的 hunk preview） |
 | `src/render.rs` tests | 工具活动行（成功字节数 / 失败原因）、`run_command` 取消提示、stderr 红色仅限彩色终端、`已截断` 检测、沙箱回退 notice（现行 / 旧版 Diagnostic 形状、空 note、message 直传与默认串） |
 | `src/sessions.rs` tests | `.jsonl` 首行签名嗅探（Codex / Claude / Pi、首行无 message、首行超 8K 不误判）、本地源白名单（拒绝 grok）、`format_millis` epoch 断言 |
+| `src/ops.rs` tests | `shutdown` 发信号前核对 GUI 专属登记锁：放行持锁的 GUI PID，锁已释放或 pid 文件指向同实例的活跃 Gateway 时拒绝且不调用发信号函数 |
 | `src/service.rs` tests | 三平台 stop 回收计划（macOS unload + 删 plist、Linux stop + disable + 删 unit、Windows sc stop + delete）；`apply_teardown` 真删文件；R-15 systemd ExecStart 引号/转义与 plist XML 转义（纯文本生成断言，不安装系统服务） |
 | `src/headless.rs` tests | `WorkspaceAdd` 未映射 fail-closed；已授予 capability 放行；registry headless 列 ⊆ `HOST_CAPABILITIES`；`HOST_CAPABILITIES` 快照钉死 |
 | `src/error.rs` tests | 认证 / 限流 / 超时 / 网络四类错误文案（认证错误不透传上游消息） |
 | `src/adapter.rs` tests | ACP 身份戳：合法 `acp:<client>` Automation 原样保留、伪装 User / 非 ACP 身份回退 `acp`、`command_id` / `idempotency_key` 不改写 |
-| `src/acp.rs` tests | `acp_command_ids_survive_host_reopen`：真实 `CliAcpCommandHost → GuiHostAdapter → SQLite command_ledger`，两个顺序 ACP Host 重开同一 SQLite 并 resume；复用 prompt / 权限数字 ID 后产生不同 Run、成功工具结果和唯一完成终态，写入文件精确含末尾 LF；复用 `session/new` ID 创建不同会话 |
+| `src/acp.rs` tests | `acp_command_ids_survive_host_reopen`：真实 `CliAcpCommandHost → GuiHostAdapter → SQLite command_ledger`，两个顺序 ACP Host 重开同一 SQLite 并 resume；复用 prompt / 权限数字 ID 后产生不同 Run、成功工具结果和唯一完成终态，写入文件精确含末尾 LF；复用 `session/new` ID 创建不同会话；`acp_frame_loop_ends_once_event_pump_exits`：stdin 保持打开、stdout 对端已丢弃，泵写出失败后 `run_loop` 自行结束并报告 `acp event pump stopped` |
 
 ACP 的 `acp_fixtures` / `acp_floor` target 与 versioned fixtures 已迁入 [acp](acp.md)。共享 Host REPL 控制循环有上述内存连接层回归；真实 TTY / Unix socket、gui serve 网络路径与真实 Provider 不在这些模拟证据范围（验证策略见 [../verification.md](../verification.md)）。
 
