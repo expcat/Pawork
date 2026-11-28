@@ -414,8 +414,12 @@ impl DesktopProjection {
                         .unwrap_or_else(|| reason.clone()),
                     detail: existing.and_then(|item| item.detail),
                 };
-                self.snapshot_pendings
-                    .retain(|item| item.tool_call_id != pending.tool_call_id);
+                // 归属键与 Host tool_approve 同为 (run_id, tool_call_id)：
+                // 省略 id 的 Provider 回落 `call-{index}`，跨 run 同名，
+                // 只按 tool_call_id 挤出会抹掉另一 run 的待审批。
+                self.snapshot_pendings.retain(|item| {
+                    !(item.run_id == pending.run_id && item.tool_call_id == pending.tool_call_id)
+                });
                 self.snapshot_pendings.push(pending.clone());
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.pending_approval = Some(pending);

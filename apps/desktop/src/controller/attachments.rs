@@ -68,7 +68,10 @@ impl DesktopController {
         draft: Option<String>,
         browser: pawork_browser::ExternalBrowser,
     ) {
-        let events = self.event_sender();
+        // 首次连接成功前没有事件通道，回执无处投递，直接放弃。
+        let Some(events) = self.try_event_sender() else {
+            return;
+        };
         self.runtime.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let snapshot = pawork_browser::capture_external_page(browser)
@@ -105,7 +108,10 @@ impl DesktopController {
         paths: Vec<PathBuf>,
         images_only: bool,
     ) {
-        let events = self.event_sender();
+        // 同上：附件读取是本地操作，但结果只能经连接后的事件通道回传。
+        let Some(events) = self.try_event_sender() else {
+            return;
+        };
         self.runtime.spawn(async move {
             let result = tokio::task::spawn_blocking(move || read_files(paths, images_only))
                 .await
@@ -473,6 +479,16 @@ mod tests {
         for path in std::iter::once(text).chain(too_many) {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// 首次连接成功前没有事件通道：附件加载入口不得 panic（UI 在
+    /// Connecting / Failed 态同样渲染 Composer「+」菜单）。
+    #[test]
+    fn attachment_loaders_without_event_channel_do_not_panic() {
+        let platform = crate::platform::Platform::new();
+        let controller = DesktopController::new(platform.handle());
+        controller.load_composer_attachments(None, Vec::new(), false);
+        controller.load_browser_attachment(None, pawork_browser::ExternalBrowser::Chrome);
     }
 }
 

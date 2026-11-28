@@ -1857,6 +1857,64 @@ fn background_tool_approval_marks_needs_input_without_active_session() {
     assert_eq!(projection.session_live_status("s-2"), None);
 }
 
+/// 审批归属键是 (run_id, tool_call_id)：Host `tool_approve` 按该对解析，
+/// 省略 id 的 Provider 由 stream 回落 `call-{index}`，跨 run 必然同名。
+/// 另一 run 的同名审批不得挤掉已有待审批——rail 的 Needs input 与
+/// 重选会话后的审批卡都依赖 snapshot_pendings 保留两条。
+#[test]
+fn approval_with_same_tool_call_id_in_other_run_keeps_both_pendings() {
+    let mut projection = DesktopProjection::default();
+    projection.select_session("s-1");
+    assert!(projection.apply_event(&session_event(
+        1,
+        "s-1",
+        json!({
+            "type": "tool_approval_required",
+            "data": {
+                "run_id": "r-1",
+                "tool_call_id": "call-0",
+                "reason": "write_file · a.txt · Approve workspace file write"
+            }
+        }),
+    )));
+    assert!(projection.apply_event(&session_event(
+        2,
+        "s-2",
+        json!({
+            "type": "tool_approval_required",
+            "data": {
+                "run_id": "r-2",
+                "tool_call_id": "call-0",
+                "reason": "write_file · b.txt · Approve workspace file write"
+            }
+        }),
+    )));
+    assert_eq!(
+        projection.session_live_status("s-1"),
+        Some(SessionLiveStatus::NeedsInput)
+    );
+    assert_eq!(
+        projection.session_live_status("s-2"),
+        Some(SessionLiveStatus::NeedsInput)
+    );
+    projection.select_session("s-2");
+    assert_eq!(
+        projection
+            .pending_approval
+            .as_ref()
+            .map(|pending| pending.run_id.as_str()),
+        Some("r-2")
+    );
+    projection.select_session("s-1");
+    assert_eq!(
+        projection
+            .pending_approval
+            .as_ref()
+            .map(|pending| pending.run_id.as_str()),
+        Some("r-1")
+    );
+}
+
 /// R3 Wave B：Blocked live 派生——最近一条 RunChanged 为终态且
 /// failed / interrupted 记 Blocked；非终态与 completed / cancelled
 /// 清除；优先级 NeedsInput > Running > Blocked；快照重建清空、
