@@ -499,46 +499,113 @@ mod bwrap {
         SandboxPolicy, SandboxProcess, SandboxProcessSpec,
     };
     use async_trait::async_trait;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::sync::OnceLock;
 
-    fn run_probe() -> (bool, String) {
-        match std::process::Command::new("bwrap")
-            .args(["--die-with-parent", "--ro-bind", "/", "/", "--", "true"])
+    /// 与未改环境时按父进程 PATH 查找 bwrap 相同。相对 PATH 项按探测当时的
+    /// 当前目录转成绝对路径，之后两条 spawn 都钉住这次 smoke 过的可执行文件。
+    fn parent_path_bwrap() -> Option<String> {
+        let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("bwrap");
+            let absolute = if candidate.is_absolute() {
+                candidate
+            } else {
+                match std::env::current_dir() {
+                    Ok(cwd) => cwd.join(candidate),
+                    Err(_) => continue,
+                }
+            };
+            let Ok(meta) = std::fs::metadata(&absolute) else {
+                continue;
+            };
+            let Ok(path) = CString::new(absolute.as_os_str().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: `path` 是有效的 NUL 结尾路径，仅在本次访问检查期间借用。
+            if !meta.is_file() || unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+                continue;
+            }
+            // CommandSpec.program 只能保存 String。第一条命中无法用 UTF-8 表示时不再改选后面的条目。
+            return absolute.to_str().map(str::to_string);
+        }
+        None
+    }
+
+    fn run_probe(executable: String) -> Result<String, String> {
+        // 选择器会宣告 Hard，探测必须覆盖真实启动使用的挂载与 namespace。
+        // /usr 和 /bin 都在系统只读挂载中，按绝对路径启动探针。
+        let probe_program = if std::path::Path::new("/usr/bin/true").is_file() {
+            "/usr/bin/true"
+        } else {
+            "/bin/true"
+        };
+        match std::process::Command::new(&executable)
+            .args(generate_bwrap_argv(&SandboxPolicy::default(), &[]))
+            .args(["--", probe_program])
             .output()
         {
-            Ok(out) if out.status.success() => (true, String::new()),
-            Ok(out) => (
-                false,
-                format!(
-                    "bwrap namespace smoke probe exited non-zero: {:?}",
-                    out.status
-                ),
-            ),
-            Err(e) => (false, format!("bwrap not found or not executable: {e}")),
+            Ok(out) if out.status.success() => Ok(executable),
+            Ok(out) => Err(format!(
+                "bwrap namespace smoke probe exited non-zero: {:?}",
+                out.status
+            )),
+            Err(error) => Err(format!("bwrap not found or not executable: {error}")),
         }
     }
 
-    pub(super) fn probe() -> &'static (bool, String) {
-        static PROBE: OnceLock<(bool, String)> = OnceLock::new();
-        PROBE.get_or_init(run_probe)
+    pub(super) fn probe() -> &'static Result<String, String> {
+        static PROBE: OnceLock<Result<String, String>> = OnceLock::new();
+        PROBE.get_or_init(|| {
+            parent_path_bwrap()
+                .ok_or_else(|| {
+                    "bwrap not found or not executable: parent PATH has no usable bwrap".to_string()
+                })
+                .and_then(run_probe)
+        })
     }
 
     pub fn bwrap_probe_reason() -> String {
-        probe().1.clone()
+        match probe() {
+            Ok(_) => String::new(),
+            Err(reason) => reason.clone(),
+        }
     }
 
     /// Linux Bubblewrap（bwrap）硬隔离后端。
     #[derive(Clone, Debug)]
     pub struct BwrapBackend {
         runtime: ProcessRuntime,
-        available: bool,
+        launcher: Option<&'static str>,
     }
 
     impl BwrapBackend {
         pub fn with_runtime(runtime: ProcessRuntime) -> Self {
-            let available = probe().0;
-            Self { runtime, available }
+            Self {
+                runtime,
+                launcher: probe().as_deref().ok(),
+            }
         }
+    }
+
+    /// 软限制先作用于内部命令。启动器换成已探测的绝对路径，不改调用方 PATH。
+    fn pin_probed_launcher(
+        spec: &mut SandboxProcessSpec,
+        policy: &SandboxPolicy,
+        launcher: &str,
+    ) -> Result<(), SandboxError> {
+        apply_soft_restrictions(spec, policy)?;
+        let bwrap_args = generate_bwrap_argv(policy, &spec.workspace_roots);
+        let inner_program = std::mem::take(&mut spec.command.program);
+        let inner_args = std::mem::take(&mut spec.command.args);
+        let mut argv = bwrap_args;
+        argv.push("--".into());
+        argv.push(inner_program);
+        argv.extend(inner_args);
+        spec.command.program = launcher.to_string();
+        spec.command.args = argv;
+        Ok(())
     }
 
     #[async_trait]
@@ -548,7 +615,7 @@ mod bwrap {
         }
 
         fn available(&self) -> bool {
-            self.available
+            self.launcher.is_some()
         }
 
         async fn spawn(
@@ -557,19 +624,10 @@ mod bwrap {
             policy: SandboxPolicy,
             cancel: CancellationToken,
         ) -> Result<SandboxProcess, SandboxError> {
-            if !self.available {
+            let Some(launcher) = self.launcher else {
                 return Err(SandboxError::BackendUnavailable("bwrap"));
-            }
-            apply_soft_restrictions(&mut spec, &policy)?;
-            let bwrap_args = generate_bwrap_argv(&policy, &spec.workspace_roots);
-            let inner_program = spec.command.program.clone();
-            let inner_args = std::mem::take(&mut spec.command.args);
-            let mut argv = bwrap_args;
-            argv.push("--".into());
-            argv.push(inner_program);
-            argv.extend(inner_args);
-            spec.command.program = "bwrap".into();
-            spec.command.args = argv;
+            };
+            pin_probed_launcher(&mut spec, &policy, launcher)?;
             let (events, handle) = self
                 .runtime
                 .spawn_stream(spec.command, cancel)
@@ -584,19 +642,10 @@ mod bwrap {
             policy: SandboxPolicy,
             cancel: CancellationToken,
         ) -> Result<SandboxInteractiveProcess, SandboxError> {
-            if !self.available {
+            let Some(launcher) = self.launcher else {
                 return Err(SandboxError::BackendUnavailable("bwrap"));
-            }
-            apply_soft_restrictions(&mut spec, &policy)?;
-            let bwrap_args = generate_bwrap_argv(&policy, &spec.workspace_roots);
-            let inner_program = spec.command.program.clone();
-            let inner_args = std::mem::take(&mut spec.command.args);
-            let mut argv = bwrap_args;
-            argv.push("--".into());
-            argv.push(inner_program);
-            argv.extend(inner_args);
-            spec.command.program = "bwrap".into();
-            spec.command.args = argv;
+            };
+            pin_probed_launcher(&mut spec, &policy, launcher)?;
             let (events, input, handle) = self
                 .runtime
                 .spawn_interactive(spec.command, cancel)
@@ -604,6 +653,62 @@ mod bwrap {
                 .map_err(SandboxError::Process)?;
             Ok(SandboxInteractiveProcess::new(events, input, handle))
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn probe_rejects_launcher_that_cannot_mount_proc() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let launcher = temp.path().join("bwrap");
+        std::fs::write(
+            &launcher,
+            b"#!/bin/sh\nfor arg do\n  [ \"$arg\" = --proc ] && exit 7\ndone\nexit 0\n",
+        )
+        .expect("write probe fixture");
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))
+            .expect("make probe fixture executable");
+
+        let error = run_probe(launcher.to_str().expect("launcher path").to_owned())
+            .expect_err("probe must require a proc mount");
+        assert!(error.contains("smoke probe exited non-zero"), "{error}");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn selector_picks_bwrap_with_restricted_host_path() {
+        use crate::sandbox::{IsolationLevel, SandboxSelector};
+
+        const CHILD: &str = "PAWORK_TEST_BWRAP_RESTRICTED_PATH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let (_, selection) = SandboxSelector::new().pick();
+            assert_eq!(selection.id, "bwrap", "{selection:?}");
+            assert_eq!(selection.isolation, IsolationLevel::Hard);
+            assert!(!selection.fallback);
+            return;
+        }
+
+        let path = tempfile::tempdir().expect("isolated host PATH");
+        let launcher = parent_path_bwrap().expect("bwrap on host PATH");
+        std::os::unix::fs::symlink(launcher, path.path().join("bwrap")).expect("link bwrap");
+
+        // 独立进程的首次探测不受其他测试写入的缓存影响。
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "os::linux::bwrap::selector_picks_bwrap_with_restricted_host_path",
+            ])
+            .env(CHILD, "1")
+            .env("PATH", path.path())
+            .output()
+            .expect("run selector with restricted PATH");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 }
 
@@ -1084,6 +1189,12 @@ mod tests {
         let outside = temp.path().join("outside.txt");
         std::fs::write(&allowed, b"bwrap-allowed-canary").expect("allowed file");
         std::fs::write(&outside, b"bwrap-outside-secret").expect("outside file");
+        let path_dir = workspace.join("restricted-path");
+        std::fs::create_dir(&path_dir).expect("restricted path");
+        let restricted_path = path_dir
+            .to_str()
+            .expect("restricted path is utf-8")
+            .to_string();
 
         let policy = SandboxPolicy {
             filesystem: FilesystemPolicy {
@@ -1100,16 +1211,17 @@ mod tests {
         } else {
             "/usr/bin/cat"
         };
-
         async fn run_cat(
             backend: &BwrapBackend,
             policy: SandboxPolicy,
             workspace: &std::path::Path,
             cat: &str,
             path: &std::path::Path,
+            path_env: &str,
         ) -> (Option<i32>, Vec<u8>) {
             let mut command = CommandSpec::new(cat).arg(path.to_string_lossy().into_owned());
             command.cwd = Some(workspace.to_path_buf());
+            command.env.push(("PATH".into(), path_env.to_string()));
             let mut process = backend
                 .spawn(
                     SandboxProcessSpec {
@@ -1137,8 +1249,15 @@ mod tests {
             (exit, output)
         }
 
-        let (allowed_exit, allowed_output) =
-            run_cat(&backend, policy.clone(), &workspace, cat, &allowed).await;
+        let (allowed_exit, allowed_output) = run_cat(
+            &backend,
+            policy.clone(),
+            &workspace,
+            cat,
+            &allowed,
+            &restricted_path,
+        )
+        .await;
         assert_eq!(
             allowed_exit,
             Some(0),
@@ -1149,8 +1268,15 @@ mod tests {
             .windows(b"bwrap-allowed-canary".len())
             .any(|window| window == b"bwrap-allowed-canary"));
 
-        let (outside_exit, outside_output) =
-            run_cat(&backend, policy, &workspace, cat, &outside).await;
+        let (outside_exit, outside_output) = run_cat(
+            &backend,
+            policy,
+            &workspace,
+            cat,
+            &outside,
+            &restricted_path,
+        )
+        .await;
         assert_ne!(outside_exit, Some(0));
         assert!(!outside_output
             .windows(b"bwrap-outside-secret".len())

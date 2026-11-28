@@ -103,15 +103,8 @@ pub(crate) fn load_oauth_at(
     provider: &ProviderId,
     account: &str,
 ) -> Result<Option<StoredCredential>, AuthError> {
-    let service = oauth_secret_service(provider);
-    let meta_json = match backend.get(&service, &meta_account(account)) {
-        Ok(value) => value,
-        Err(AuthError::NotFound) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let meta: DefaultOAuthMeta = serde_json::from_str(&meta_json)
-        .map_err(|error| AuthError::MalformedMetadata(format!("default oauth meta: {error}")))?;
-    Ok(Some(stored_from_meta(provider.clone(), account, meta)))
+    Ok(load_oauth_meta_at(backend, provider, account)?
+        .map(|meta| stored_from_meta(provider.clone(), account, meta)))
 }
 
 /// 读取 meta（auth list 展示用）；条目不存在返回 None。
@@ -121,9 +114,13 @@ pub(crate) fn load_oauth_meta_at(
     account: &str,
 ) -> Result<Option<DefaultOAuthMeta>, AuthError> {
     match backend.get(&oauth_secret_service(provider), &meta_account(account)) {
-        Ok(meta_json) => serde_json::from_str(&meta_json)
-            .map(Some)
-            .map_err(|error| AuthError::MalformedMetadata(format!("default oauth meta: {error}"))),
+        Ok(meta_json) => serde_json::from_str(&meta_json).map(Some).map_err(|error| {
+            AuthError::MalformedMetadata(format!(
+                "invalid OAuth metadata at line {}, column {}",
+                error.line(),
+                error.column(),
+            ))
+        }),
         Err(AuthError::NotFound) => Ok(None),
         Err(error) => Err(error),
     }
@@ -475,6 +472,23 @@ mod tests {
         assert!(load_default_oauth_credential(&backend, &provider)
             .expect("load")
             .is_none());
+    }
+
+    #[test]
+    fn malformed_oauth_meta_diagnostic_does_not_echo_input() {
+        let backend = MemoryBackend::new();
+        let provider = ProviderId::new("xai");
+        backend
+            .store(
+                &oauth_secret_service(&provider),
+                &meta_account(OAUTH_DEFAULT_ACCOUNT),
+                r#"{"created_at_ms":"private-fixture"}"#,
+            )
+            .expect("store malformed fixture");
+        let error = load_default_oauth_credential(&backend, &provider)
+            .expect_err("malformed OAuth metadata");
+        assert!(matches!(error, AuthError::MalformedMetadata(_)));
+        assert!(!error.to_string().contains("private-fixture"));
     }
 
     #[test]

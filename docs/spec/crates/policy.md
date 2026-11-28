@@ -57,7 +57,7 @@
   - `Empty`：空字符串输入。
   - `AbsolutePath`：拒绝一切绝对路径（含 Windows 盘符/UNC）。
   - `Traversal(String)`：`..` 越出 root 或出现 RootDir/Prefix 组件。
-  - `SymlinkEscape`：canonicalize 后落在所有 root 之外。
+  - `SymlinkEscape`：canonicalize 后落在所有 root 之外，或路径包含悬空 symlink。
   - `GitInternals`：任一组件为 `.git`（大小写不敏感）。
   - `NonRegular`：目标是 device / fifo / socket 等非常规文件。
   - `NoRoot`：roots 为空或全部 canonicalize 失败。
@@ -87,12 +87,12 @@
 ### 4.2 `resolve_workspace_path` 解析流程
 
 1. 空串 → `Empty`；绝对路径 → `AbsolutePath`。
-2. 任一组件为 `.git`（Windows 大小写不敏感）→ `GitInternals`，先于一切文件系统访问；`.gitignore` 等 dotfile 不受影响。
+2. 输入的任一组件为 `.git`（ASCII 大小写不敏感）→ `GitInternals`，先于文件系统访问。
 3. 词法规范化：弹栈消解 `..`，越出栈底 → `Traversal`；出现 `RootDir` / Windows `Prefix` → `Traversal`。
 4. `roots` 为空或全部 canonicalize 失败 → `NoRoot`。
-5. 逐 root 尝试：对父目录链执行 `canonicalize_deepest_existing`（向上找最深已存在祖先 canonicalize 再拼回缺失组件——缺失组件尚不存在、不可能是 symlink，故支持写工具新建 `a/b/c.txt`）；拼回目标文件名后必须仍落在任一 canonical root 内，否则 `SymlinkEscape`。
-6. 目标已存在时再次 canonicalize（缓解解析与使用之间被替换为 symlink 的 TOCTOU）并复核仍在 root 内；`symlink_metadata` 判定文件类型，device/fifo/socket → `NonRegular`（非 Unix 平台上非常规文件/目录一律保守拒绝）。
-7. 命中 root → 返回 `ResolvedPath`；多 root 逐个尝试，全部失败返回最后一个错误。root 内部 symlink（目标仍在 root 内）允许，`absolute` 指向解析后的真实路径。
+5. 逐 root 对父目录链执行 `canonicalize_deepest_existing`，在最深的已存在祖先后拼回确实缺失的组件。悬空 symlink 和落在所有 canonical root 之外的路径返回 `SymlinkEscape`。
+6. 对目标再次 canonicalize 并复核 root 边界，用 `symlink_metadata` 拒绝非常规文件。再对解析后的完整路径检查 `.git` 组件，结果命中时返回 `GitInternals`。
+7. 返回 `ResolvedPath`，其中 `absolute` 指向解析后的真实路径。多 root 逐个尝试，全部失败时返回最后一个错误。
 
 ### 4.3 shell 分类管线（升档与地板共用 tokenizer）
 
@@ -100,7 +100,7 @@
    - POSIX 族：`sh|bash|zsh|dash|ksh|ash|fish|csh|tcsh -c`，含单 dash 组合短选项簇（`-lc`/`-cl` 等含 `c` 即按 `-c` 对待，取簇后首个非选项参数为脚本，宁可升档）。`--rcfile`/`-rcfile`/`--init-file`/`-init-file`（含 `=` 粘连）一律升档 Dangerous，文件名不当 `-c` 脚本，并从扫描中跳过以免遮蔽后续 `-c`。程序名大小写折叠并剥 `.exe` 后匹配。
    - Windows：`cmd /c`（`/c`/`-c` 大小写不敏感）、`powershell|pwsh -Command|/Command|-c|/c`。
 2. 非 shell 调用时把 `program + args` 拼为脚本视图整体解析（覆盖「程序名含空白/分隔符」与 argv 形态）。
-3. Lexer 认知：单引号（内无转义）、双引号（`\"` `\\` `\$` `` \` `` 与行续接）、反斜杠转义、`$VAR`/`${VAR}`/位置与特殊参数（标记 dynamic）、`$(...)` 与反引号命令替换（内层原文收集进 substitutions）、`&&`/`||`/`|`/`;`/换行分段、`#` 注释、重定向目标提取（`>` `>>` `2>` 等 fd 数字前缀、`&>`、`>&N`）。未闭合引号按已读内容收尾，不 panic。
+3. Lexer 识别单引号、双引号、反斜杠转义（含未加引号或双引号内的续行）、`$VAR`/`${VAR}`/位置与特殊参数（标记 dynamic）、`$(...)` 与反引号命令替换、`&&`/`||`/`|`/`;`/换行分段、`#` 注释以及重定向目标。未闭合引号按已读内容收尾。
 4. `parse_commands` 把 token 流组装为「语句 → 管道 → 命令（program + args + redirect_targets）」。
 5. 升档判定（每命令）：
    - 危险重定向目标：`/`、`/etc` 精确，及 `/dev/` `/etc/` `/usr/` `/proc/` `/sys/` `/boot/` `/var/` 前缀。
@@ -120,7 +120,7 @@
 
 - **冻结契约**：`PolicyDecision`（`kind` tag + 四变体载荷形状）与 `ApprovalMode`（五值 snake_case + `on_failure` 只进不出）是跨包 wire 形状，由 `decision.rs` / `mode.rs` 内联 serde 回归钉死；变更须走 ADR。
 - **灾难地板集合不变**：`mkfs*`、`dd of=/dev/*`、`rm -rf /`（含 `sh -c` 嵌套与静态可判定的命令替换内层）。即使 `trusted + NeverAsk` 也 `Deny`。
-- **`.git` 永拒**：路径含 `.git` 组件一律 `GitInternals`，先于文件系统访问；dotfile（`.gitignore` 等）不受影响。
+- **`.git` 永拒**：输入路径和解析完成的路径均检查 `.git` 组件，ASCII 大小写不敏感。
 - **ReadOnly 双语义不可混淆**：`ReadOnly` **能力**过信任门后恒 `Allow`；`ReadOnly` **档位**拒绝一切非只读能力。
 - **`Deny.reason` 不得含 Secret**：engine 产出的 reason 均为固定英文短语，不回显输入。
 - **升档只紧不松**：tokenizer 归一化（引号拼接程序名、转义、命令替换递归、fd 重定向）只会让原本漏判的形态升档；参数位变量维持字面匹配不升级（见 §8）。
@@ -142,7 +142,7 @@
 | `decision.rs` | `PolicyDecision` 四变体 serde 形状（`kind` tag、`allow` 无载荷、`deny_roundtrips_with_kind_tag`）、`RiskLevel`/`CommandRisk` 默认 Safe。 |
 | `mode.rs` | 五档 snake_case 序列化 golden（`serializes_snake_case`）、全变体反序列化含 `on_failure → NeverAsk`、默认 `ReadOnly`。 |
 | `engine.rs` | 信任门（untrusted 写拒绝 / descriptor 放行续走）、`ReadOnly` 档拒写允读、`trusted+NeverAsk` 放行写与带约束进程、AskForWrites / AskForDangerous / AlwaysAsk 行为、灾难地板三形态 Deny（含 argv 形态）、`git push --force` 升档、`extract_command` argv 优先、`input_mode_controls_each_decision` 同一无状态引擎按输入档位询问 / 拒绝 / 放行。 |
-| `path.rs` | 空/绝对/穿越拒绝、规范化后合法 `..`、`.git` 拒绝（含 `sub/.git`）、dotfile 放行、已存在/新建/深层不存在路径解析、`NoRoot`、root 边界（`root-other` 前缀不误判）、symlink 逃逸拒绝与 root 内 symlink 放行（Unix）、FIFO 拒绝（Unix）、junction 逃逸 / 大小写 / verbatim 前缀 / `.GIT`（Windows）。 |
+| `path.rs` | 空/绝对/穿越拒绝、规范化后合法 `..`、`.git` 与大小写变体拒绝、dotfile 放行、已存在/新建/深层不存在路径解析、`NoRoot`、root 边界、symlink 逃逸与悬空拒绝、root 内 symlink 放行、指向 `.git` 的 symlink 拒绝、FIFO 拒绝（Unix）、junction 逃逸 / 大小写 / verbatim 前缀（Windows）。 |
 | `shell.rs` | 固定词表全家（rm/sudo/dd/mkfs/shutdown 族/chmod -R/git/python -c/perl -e/PowerShell 与 cmd 命名命令/远程管道）、`-lc` 组合簇提取、嵌套 `sh -c`、引号拼接程序名归一化、命令替换递归（升档与地板双管线）、`danger_floor_only_matches_catastrophic_forms`、动态程序位升档不入地板、管道分段独立判定、重定向形态（`2>` `>>` `&>` 引号目标）、转义归一化、地板忽略变量形态、参数位变量保持字面语义、注释/未闭合引号健壮性。 |
 
 三类不推迟的关键测试中，本包承载「安全红线定向回归」主体；tools 侧的路径红线消费另见 [tools.md](tools.md) §7。

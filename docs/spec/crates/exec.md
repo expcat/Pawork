@@ -6,7 +6,7 @@
 
 - **Process Runtime**：`run`（缓冲）/ `spawn_stream`（流式）/ `spawn_interactive`（带 stdin），统一超时、stdout+stderr 合计输出预算、cancel/kill 整树回收（5s 有界）。
 - **Sandbox Runtime**：把声明式 `SandboxPolicy` 翻译为平台隔离原语；`SandboxSelector::pick` 按平台选最强可用后端，探测失败**可观测回退**（fail-closed = ADR-031 可观测回退语义：不静默降级，也不因后端缺失拒跑）。
-- **PTY 服务**：多会话终端（create/write/resize/订阅/快照重连/kill/清理），输出走有界 ring buffer + broadcast，**不写入 Agent Event Store**。
+- **PTY 服务**管理多会话终端（create/write/resize/订阅/快照重连/kill/清理）。实时输出经有界 ring buffer 和 broadcast 供调用方读取。
 - **不做**：不做审批与风险分类（[policy.md](policy.md)）；不解析 workspace 相对路径（调用方传入已解析的绝对 roots）。本包 `CancellationToken` 与 `pawork_domain::CancellationToken` 是两个类型，桥接在消费方（见 [tools.md](tools.md) §4.2）。
 
 ## 2. 模块与文件地图
@@ -38,13 +38,14 @@
 - `CommandSpec::new(program)` + builder `arg`/`args`；字段：
   - `args: Vec<String>`、`cwd: Option<PathBuf>`。
   - `env_clear: bool`（先清空再注入）、`env: Vec<(String, String)>`。
-  - `timeout: Option<Duration>`、`max_output_bytes: u64`（默认 8 MiB，stdout+stderr 合计预算）。
+  - `timeout: Option<Duration>`、`max_output_bytes: u64`（默认 8 MiB，stdout+stderr 共用预算，超额输出继续排空）。
   - `limits: ProcessLimits`；Linux 专属 `landlock: Option<LinuxLandlockPolicy>`（类型 pub(crate)，包外不可构造，由 LandlockBackend 注入）。
 - `ProcessLimits { cpu_time: Option<Duration>, memory_bytes: Option<u64>, open_files: Option<u64>, max_processes: Option<u32> }`：Unix 映射 `setrlimit`（`RLIMIT_CPU`/`AS`/`NOFILE`/`NPROC`；macOS 对 AS 的 EINVAL 容忍、NPROC 主动跳过——按 uid 计数会误伤宿主）；Windows 经 Job Object。
 - `ProcessRuntime::new()`（Copy 零尺寸），三种执行形态：
-  - `run(spec, cancel) -> Result<ProcessOutput, ProcessError>`：缓冲收集。`ProcessOutput { stdout: Vec<u8>, stderr: Vec<u8>, exit_code: Option<i32>, truncated: bool, timed_out: bool, killed: bool }`。
+  - `run(spec, cancel) -> Result<ProcessOutput, ProcessError>`：缓冲收集。`ProcessOutput { stdout: Vec<u8>, stderr: Vec<u8>, exit_code: Option<i32>, truncated: bool, timed_out: bool, killed: bool }`。启动前已取消时返回空输出与 `killed=true`，超时会置 `timed_out=true` 与 `killed=true`。
   - `spawn_stream(spec, cancel) -> (mpsc::Receiver<ProcessEvent>, ProcessHandle)`（通道容量 64）。
   - `spawn_interactive(spec, cancel) -> (Receiver, ProcessInput, ProcessHandle)`：LSP/MCP 等长驻 stdio 协议进程的唯一入口，Sandbox Runtime 在其上包装。
+  - 两个流式入口在启动前已取消时返回 `ProcessError::Io(Interrupted)`。
 - `ProcessEvent`：`Stdout(Vec<u8>)` / `Stderr(Vec<u8>)` / `Exit { code: Option<i32>, truncated: bool }`（8 KiB 块推送；超预算后停止转发，最终 `Exit.truncated=true`）。
 - `ProcessInput::write_all(bytes)`（写全 + flush）/ `close()`（幂等 shutdown stdin）。
 - `ProcessHandle::kill()`（幂等，请求整树终止并等待退出）/ `id()`；**Drop 时自动 cancel 内部 kill token**——句柄丢弃即回收进程树。
@@ -95,15 +96,15 @@
 
 ### 4.1 一次 spawn（process.rs `spawn_child`）
 
-1. 构造 `tokio::process::Command`：按 `env_clear` 清环境、注入 `env`、设 cwd、stdout/stderr 管道（stdin 按需）、`kill_on_drop(true)`。
+1. 先检查取消状态，再构造 `tokio::process::Command`。按 `env_clear` 清环境、注入 `env`、设 cwd、stdout/stderr 管道（stdin 按需）及 `kill_on_drop(true)`。
 2. Unix：`pre_exec` 内 `setpgid(0,0)` 自立进程组 → `setrlimit`（CPU/AS/NOFILE/NPROC，macOS 特例见 §3.2）→ Linux 再 `PR_SET_PDEATHSIG(SIGKILL)` + `getppid()==1` 检查（关父死竞态窗口）→ 若带 Landlock ruleset FD 则 `restrict_linux_landlock`（no_new_privs + restrict_self；失败即 spawn 失败，fail-closed）。Landlock ruleset 由父进程在 spawn 前编译（`prepare_linux_landlock`），子进程 `pre_exec` 内不 open 任何文件（async-signal-safety）。
 3. Windows：`CREATE_SUSPENDED` 创建 → `ProcessTreeGuard::attach`（建 Job + 限额 + 收养）→ `resume`（`NtResumeProcess`）；attach 或 resume 失败立即 kill 子进程再报 `ProcessTree`/`Isolation` 错——杜绝无守卫窗口。
-4. 监督任务（tokio）：并发读 stdout/stderr 至合计预算，`select!`（biased）等待 cancel / handle.kill / timeout / 退出；非正常路径走 `kill_child_tree`（guard.terminate + start_kill + 5s 有界等待，超时报 `KillTimeout`）；先置 done 再收尾输出任务、最后发 `Exit` 事件（句柄等待不被输出背压阻塞）。
+4. 监督任务并发读 stdout/stderr，共用一份预算并排空超额输出。`select!`（biased）等待 cancel / handle.kill / timeout / 退出，终止时走 `kill_child_tree`（guard.terminate + start_kill + 5s 有界等待）。流式入口先置 done，再收尾输出并发 `Exit` 事件。`ProcessHandle::kill` 等待 done 超时会报 `KillTimeout`。
 
 ### 4.2 `SandboxSelector::pick` 探测与回退
 
 1. 平台候选序：macOS `sandbox_exec → native_restricted`；Linux `bwrap → landlock → native_restricted`；Windows `appcontainer（冻结不可用）→ windows_job`（无条件选中，`Degraded` + `fallback=true`）；其它平台直接 `native_restricted`（`Soft`）。
-2. 每个候选的探测结果（含 reason 文案）推进 `attempted`；第一个可用者即选中。探测都是真实验证而非存在性检查：macOS 跑一次 `sandbox-exec /usr/bin/true` smoke（OnceLock 缓存）；Linux bwrap 探测可执行 + userns，Landlock 真实创建 ruleset；Windows AppContainer 恒 `available:false`。
+2. 每个候选的探测结果（含 reason 文案）推进 `attempted`，选择第一个可用后端。macOS 跑 `sandbox-exec /usr/bin/true` smoke。Linux bwrap 用生产参数探测挂载与 namespace，在沙箱内以绝对路径执行 `/usr/bin/true`（只有 `/bin/true` 时则执行后者），Landlock 真实创建 ruleset。Windows AppContainer 固定为 `available:false`。
 3. 非首选即 `fallback=true`；全部硬后端失败（非 Windows）落 `NativeRestricted`（永真可用）。消费方必须把 `BackendSelection` 写入结果 metadata（[tools.md](tools.md) §4.2），CLI/GUI 必须展示 fallback——这是「可观测回退」的完整闭环。
 
 ### 4.3 沙箱 spawn（硬后端共构）
@@ -111,7 +112,7 @@
 1. `apply_soft_restrictions`（全后端共用第一层）：`allow_spawn` 硬门 → cwd 三重校验（在 workspace_roots 内 + 不在 deny 洞 + 在 read/write roots 内；违规 `PathEscape` / `Denied`）→ env 清洗（启用过滤即强制 `env_clear`，denylist 优先于 allowlist）→ `ResourceLimits` 映射（wall_time→timeout、max_output_bytes 覆写、cpu/memory/fds→`ProcessLimits`、max_procs→`max_processes`）。
 2. 平台翻译：
    - Seatbelt：生成 profile 文本（§5 golden），argv 改写为 `sandbox-exec -p <profile> <prog> <args>`。
-   - bwrap：生成 `generate_bwrap_argv` 前缀包装（`--ro-bind /` 起底、写 roots `--bind`、deny 洞 tmpfs 覆盖、`--unshare-net/pid/ipc/uts`、`--die-with-parent --new-session`）。
+   - bwrap 使用 `generate_bwrap_argv` 包装内部命令。系统路径和可读 roots 以 `--ro-bind` 绑定，可写 roots 以 `--bind` 绑定，deny 洞用 tmpfs 覆盖。两个启动入口都使用通过 smoke 探测的绝对路径，调用方 `PATH` 传给内部命令。
    - Landlock：`compile_policy` 产出 `LinuxLandlockPolicy`（read = read_roots + workspace + cwd + 已解析 executable + 存在的系统只读路径；write = write_roots + `/dev/null` + `/dev/zero`；**deny 与 allow 根重叠时直接拒绝**——Landlock 纯 allow 模型无法减洞）注入 `CommandSpec`，§4.1 步骤 2 内核态强制。
    - Windows Job：进程/资源限额真实生效，文件/网络保持软限制（`Degraded`）。
 3. `NativeRestricted` 在 `Enforce` 下显式 `tracing::warn`（target `pawork.sandbox`）降级为 Hint——绝不静默声称已强制。
@@ -126,11 +127,11 @@
 
 ### 4.5 PTY 会话生命周期
 
-1. `create`：拒绝 shutdown 中的服务 → `spawn_blocking` 内持全局 `PTY_SPAWN_LOCK` 短临界区 openpty + spawn + `attach_external`（portable-pty 的 Unix spawn 在 `pre_exec` 配置 session/TTY，并发进入是未定义行为；子进程经 `setsid` 成组长满足 attach 前置）→ 注册 `SessionInner`。
+1. `create`：拒绝 shutdown 中的服务 → `spawn_blocking` 内持全局 `PTY_SPAWN_LOCK` 短临界区 openpty + spawn + `attach_external`（portable-pty 的 Unix spawn 在 `pre_exec` 配置 session/TTY，子进程经 `setsid` 成组长）→ 注册 `SessionInner`。构建 shell 命令时忽略 ASCII 大小写地过滤 `PAWORK_API_KEY_*`，覆盖继承、显式传入和 Windows 注册表补入的凭证。Windows 构造命令时局部屏蔽 portable-pty 的环境 trace。
 2. Reader 专用 OS 线程：8 KiB 块阻塞读 master → `RingBuffer.push`（容量满丢最老）→ broadcast `Output{data, cursor_end}`。Waiter 专用 OS 线程：`child.wait()` → 置 `Exited`（或保持 `Killed`）+ exit_code/signal → 发 `Exit{code, signal, state}`（终态随事件携带，不依赖仍在 service map 的快照）→ 幂等释放句柄并通知 `closed`。
 3. `write` / `resize` 经 `spawn_blocking` 转阻塞句柄；`kill` → guard.terminate 整树 + 状态置 `Killed`。
 4. 会话退出后条目**保留**（供重连读缓冲与退出态），由显式 `cleanup` / `cleanup_owner` / `shutdown` 移除；清理等待 waiter 回收子进程至多 `CLEANUP_GRACE = 5s`。
-5. 输出只存在于有界 ring buffer；PTY 原始输出不属于 Agent 事件，不持久化、不重放。
+5. Exec 在内存中保留 PTY 原始输出。宿主的 Agent 终端工具把读取的快照输出放入工具结果，随 Agent 事件持久化和重放。
 
 ## 5. 契约与不变量
 
@@ -146,8 +147,8 @@
 - **`default_env_allowlist` 12 项冻结**（§3.3 清单）。
 - **fail-closed = 可观测回退**：探测失败不阻断执行，但 `BackendSelection{fallback, attempted}` 必须如实上报；Landlock 编译失败则 spawn 失败（不静默裸奔）；Windows attach/resume 失败即杀子进程；NativeRestricted 的 Enforce 降级必须 warn。
 - **spawn 默认拒绝**：`SandboxPolicy::default()` 与 `untrusted_default` 均 `allow_spawn=false`；`SandboxBackend::spawn_interactive` 默认实现拒绝。
-- **kill 幂等且有界**：任何路径（超时/取消/显式 kill/句柄 Drop）5s 内整树回收，否则显式 `KillTimeout`。
-- **PTY 归属强制**：非 owner 的会话操作一律 `PtyError::Ownership`；PTY 输出不写事件存储。
+- **进程终止**。超时、取消、显式 kill 和句柄 Drop 都请求整树终止。`kill_child_tree` 最多等待直接子进程 5s。`ProcessHandle::kill` 幂等，等待完成通知超时会返回 `KillTimeout`。
+- **PTY 归属强制**。非 owner 的会话操作返回 `PtyError::Ownership`。
 - 破坏以上形状须走 ADR（R7 沙箱窗口）；无独立 golden 文件，契约测试全部内联。
 
 ## 6. 依赖关系
@@ -165,13 +166,13 @@
 | 文件 | 覆盖点 |
 | --- | --- |
 | `cancel.rs` | 取消传播、克隆共享、waiter 唤醒与 drop 移除。 |
-| `process.rs` | stdout/stderr 捕获与 exit_code、超时（`timed_out+killed`）、取消 kill、输出截断（`Exit.truncated`）、进程树整树回收（孙进程）、rlimit 应用（Unix）、句柄 Drop 回收；`interactive_stdin_close_delivers_eof_and_rejects_later_writes` 经真实交互进程验证 stdin 写入、共享幂等关闭、EOF 正常退出与关闭后 BrokenPipe；`kill_reaps_descendant_that_escaped_with_setsid` 在 Linux/macOS 走真实 setsid 逃逸，缺 `setsid` 或 `perl POSIX::setsid` 时按平台前提失败，不 skip。 |
+| `process.rs` | stdout/stderr 捕获、合计预算与截断后正常退出、超时（`timed_out+killed`）、启动前取消及运行中整树回收、rlimit 应用（Unix）、句柄 Drop 回收。真实交互进程验证 stdin 写入、幂等关闭、EOF 与关闭后 BrokenPipe。`kill_reaps_descendant_that_escaped_with_setsid` 在 Linux/macOS 验证离组后代回收，依赖 `setsid` 或 `perl POSIX::setsid`。 |
 | `sandbox.rs` | `untrusted_default` 形状（只读 + no spawn + Enforce + env_clear）、`isolation_level_vocabulary_golden`、`secret_paths_for_exact_vector_golden` / `default_secret_paths_controlled_env_golden`、env 清洗（denylist 优先、通配大小写）、cwd 越界与 deny 洞拒绝、资源映射、selector 回退与 `attempted` 记录、NativeRestricted spawn 冒烟（真实子进程验证 env 清洗热路径）；`macos_sandbox_exec_reports_hard_writes_and_network` 仅 `cfg(target_os = "macos")`，非 macOS 不编译、不 `return` 假绿。 |
 | `tree.rs` | `attach_external_rejects_non_group_leader`（Unix）经真实普通子进程验证 `InvalidInput` 拒绝；组长 attach/terminate 继续由 process.rs 与 pty/mod.rs 的真实进程路径覆盖。 |
-| `os/linux.rs` | bwrap argv 生成（bind 顺序 / unshare / die-with-parent / deny tmpfs 覆盖）、Landlock 策略编译（读写集合、deny 重叠拒绝、executable 单文件授权）、探测降级 reason、进程树冻结-快照-倒序杀、setsid 逃逸捕获、start_time 防复用；Linux 上 `bwrap_allows_workspace_and_hides_unmounted_sibling` / `landlock_allows_workspace_and_denies_sibling_file` 走真实 spawn，缺 bwrap/userns 或 Landlock ABI 时按平台前提失败，不 skip。 |
+| `os/linux.rs` | bwrap argv 生成（bind 顺序 / unshare / die-with-parent / deny tmpfs 覆盖）、探测拒绝不支持 proc 挂载的启动器、Landlock 策略编译（读写集合、deny 重叠拒绝、executable 单文件授权）、探测降级 reason、进程树冻结-快照-倒序杀、setsid 逃逸捕获、start_time 防复用。Linux 上 `bwrap_allows_workspace_and_hides_unmounted_sibling` / `landlock_allows_workspace_and_denies_sibling_file` 走真实 spawn，缺 bwrap/userns 或 Landlock ABI 时按平台前提失败。 |
 | `os/macos.rs` | **`profile_full_output_golden`** 及结构断言（`profile_denies_network_when_enforce` / `profile_allows_network_when_hint` / `profile_emits_deny_for_secret_paths` / `profile_emits_deny_for_default_secret_paths` / `profile_emits_canonical_deny_for_existing_path` / `profile_emits_write_roots_as_file_write` / `profile_notes_max_procs_unenforced` / `profile_includes_version_header`）、字符串转义、进程树冻结与逃逸回收。 |
 | `os/windows.rs` | `probe_appcontainer_job` 冻结输出（available:false）；Windows 专属 `job_limits_are_installed_in_kernel` 通过真实 Job + `QueryInformationJobObject` 验证进程数、内存、CPU 100ns 单位与 KILL_ON_JOB_CLOSE 标志，交叉类型检查通过、原生执行待验；后代收养仍无专属定向测试。 |
-| `pty/mod.rs` | 输出捕获、owner 强制、`reconnect_snapshot_retains_output_and_exit_state` 保留退出后缓冲与状态、broadcast 覆写丢弃计数、kill 整树（后代收割）、多会话 cleanup_owner / shutdown、resize、退出状态与 signal 传播。 |
+| `pty/mod.rs` | Provider API key 环境过滤、输出捕获、owner 强制、`reconnect_snapshot_retains_output_and_exit_state` 保留退出后缓冲与状态、broadcast 覆写丢弃计数、kill 整树、多会话 cleanup_owner / shutdown、resize、退出状态与 signal 传播。 |
 | `pty/buffer.rs` | 环形丢最老、输出区间与内容一致；被删除的 `read_since` 回归不再有接受外部游标的入口，容量与快照回归仍保留。 |
 
 B1（2026-10-08）逐项处置：spawn 禁止硬门新增 `native_restricted_rejects_both_spawn_paths_before_execution`（普通与交互入口均先拒绝）；NativeRestricted 交互启动与 stdin 写入复用 [mcp](mcp.md) 的 `sandboxed_spawner_round_trips_stdio_through_sandbox` 真实消费回归，本轮已通过，不再重复新增冒烟；stdin close 与非组长拒绝补上述最小回归，macOS 包级门禁通过。Windows Job 映射回归已新增，`cargo check -p pawork-exec --offline --tests --target x86_64-pc-windows-msvc` 通过；原生运行待验，不把交叉类型检查记为 Windows 内核行为验证。Windows 原生执行见 [ENV-02](../../plan/env-02-platform-matrix.md)。

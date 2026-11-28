@@ -32,7 +32,7 @@ pub enum AuthError {
     #[error("oauth error: {0}")]
     OAuth(String),
 
-    /// OAuth token endpoint 返回的标准错误（`error` + 可选 `error_description`）。
+    /// OAuth token endpoint 返回的标准错误码。上游自由文本不会保留。
     #[error("oauth token endpoint error: {error}")]
     TokenEndpoint {
         error: String,
@@ -47,9 +47,9 @@ pub enum AuthError {
     #[error("oauth callback error: {0}")]
     Callback(String),
 
-    /// HTTP（reqwest）请求失败。Display 只保留错误类别与 host 级来源。
-    #[error("http error: {}", redact_http_error(.0))]
-    Http(#[from] reqwest::Error),
+    /// HTTP（reqwest）请求失败。只保存错误类别与 host 级来源。
+    #[error("http error: {0}")]
+    Http(String),
 
     /// 回调服务器的底层 IO 错误。
     #[error("io error: {0}")]
@@ -60,10 +60,14 @@ pub enum AuthError {
     Url(#[from] url::ParseError),
 }
 
-fn redact_http_error(error: &reqwest::Error) -> String {
-    match error.url() {
-        Some(url) => format!("{} from {}", http_error_kind(error), redact_url_origin(url)),
-        None => http_error_kind(error).to_string(),
+impl From<reqwest::Error> for AuthError {
+    fn from(error: reqwest::Error) -> Self {
+        let kind = http_error_kind(&error);
+        let description = match error.url() {
+            Some(url) => format!("{kind} from {}", redact_url_origin(url)),
+            None => kind.to_string(),
+        };
+        Self::Http(description)
     }
 }
 
@@ -99,7 +103,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_display_redacts_token_endpoint_url() {
+    fn http_diagnostics_redact_token_endpoint_url() {
         const SECRET: &str = "s3cret-oauth-pass";
         let raw = format!("https://alice:{SECRET}@auth.example/oauth/token?code=leak");
         let inner = reqwest::Client::builder()
@@ -107,16 +111,14 @@ mod tests {
             .build()
             .expect_err("invalid user-agent")
             .with_url(raw.parse().expect("url"));
-        assert!(
-            inner.to_string().contains(SECRET) || inner.url().is_some(),
-            "precondition: reqwest Display/url carries the endpoint"
-        );
         let err = AuthError::from(inner);
-        let display = err.to_string();
-        assert!(!display.contains(SECRET), "{display}");
-        assert!(!display.contains("alice"), "{display}");
-        assert!(!display.contains("/oauth/token"), "{display}");
-        assert!(!display.contains("code=leak"), "{display}");
-        assert!(display.contains("auth.example"), "{display}");
+        for diagnostic in [err.to_string(), format!("{err:?}")] {
+            assert!(!diagnostic.contains(SECRET), "{diagnostic}");
+            assert!(!diagnostic.contains("alice"), "{diagnostic}");
+            assert!(!diagnostic.contains("/oauth/token"), "{diagnostic}");
+            assert!(!diagnostic.contains("code=leak"), "{diagnostic}");
+            assert!(diagnostic.contains("auth.example"), "{diagnostic}");
+        }
+        assert!(std::error::Error::source(&err).is_none());
     }
 }

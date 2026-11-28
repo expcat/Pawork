@@ -357,25 +357,23 @@ pub(crate) mod macos_process_tree {
         if needed <= 0 {
             return Err(io::Error::last_os_error());
         }
-        let slack = 128 * std::mem::size_of::<libc::pid_t>();
-        let mut bytes = vec![0u8; needed as usize + slack];
-        // SAFETY: `bytes` 是本函数拥有的缓冲区；长度以字节传给 `proc_listpids`。
+        let pid_size = std::mem::size_of::<libc::pid_t>();
+        let mut pids: Vec<libc::pid_t> = vec![0; (needed as usize).div_ceil(pid_size) + 128];
+        // SAFETY: `pids` 已按 pid_t 对齐并初始化；长度以字节传给 `proc_listpids`。
         let filled = unsafe {
             libc::proc_listpids(
                 PROC_ALL_PIDS,
                 0,
-                bytes.as_mut_ptr().cast(),
-                bytes.len() as libc::c_int,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * pid_size) as libc::c_int,
             )
         };
         if filled <= 0 {
             return Err(io::Error::last_os_error());
         }
-        let pid_size = std::mem::size_of::<libc::pid_t>();
-        let n = ((filled as usize) / pid_size).min(bytes.len() / pid_size);
-        let pids = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<libc::pid_t>(), n) };
+        let n = ((filled as usize) / pid_size).min(pids.len());
         let mut processes = HashMap::new();
-        for &raw in pids {
+        for &raw in &pids[..n] {
             if raw <= 0 {
                 continue;
             }

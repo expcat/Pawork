@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use pawork_domain::{CredentialKind, ResolvedCredential};
 use pawork_domain::{ProviderId, Timestamp};
 use serde_json::Value;
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::backend::SecretBackend;
 use crate::credential::StoredCredential;
@@ -33,6 +33,7 @@ use crate::masked::MaskedCredential;
 const CODE_VERIFIER_RANDOM_BYTES: usize = 48;
 /// Device Flow 默认轮询间隔（秒）。
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 /// OAuth callback 请求头上限，防止本地回调端口被无界输入占满内存。
 const MAX_CALLBACK_HEADER_BYTES: usize = 64 * 1024;
 
@@ -287,8 +288,9 @@ pub async fn request_device_authorization(
     let value: Value = resp.json().await?;
     if !status.is_success() {
         return Err(AuthError::OAuth(format!(
-            "device authorization failed: {}",
-            extract_error(&value)
+            "device authorization failed: HTTP {} ({})",
+            status.as_u16(),
+            oauth_error_code(&value)
         )));
     }
     Ok(DeviceUserPrompt {
@@ -396,16 +398,19 @@ async fn exchange_token(
     params: &[(&str, &str)],
 ) -> Result<TokenSet, AuthError> {
     let resp = http.post(token_url).form(params).send().await?;
+    let status = resp.status();
     let value: Value = resp.json().await?;
-    if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-        let description = value
-            .get("error_description")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+    if value.get("error").is_some() {
         return Err(AuthError::TokenEndpoint {
-            error: error.to_string(),
-            description,
+            error: oauth_error_code(&value).to_string(),
+            description: None,
         });
+    }
+    if !status.is_success() {
+        return Err(AuthError::OAuth(format!(
+            "token exchange failed: HTTP {}",
+            status.as_u16()
+        )));
     }
     let access_token = value
         .get("access_token")
@@ -643,34 +648,46 @@ pub(crate) async fn refresh_oauth_credential_with(
     // FileBackend 在此提供跨进程 refresh 锁。先记录锁外快照，再在锁内重读；
     // 若别的 Pawork 进程已完成轮换，直接采用其结果，绝不再次消费旧 refresh token。
     let refresh_lock_path = backend.refresh_lock_path();
-    let observed_tokens = if refresh_lock_path.is_some() {
-        Some(backend_token_snapshot(stored, backend)?)
-    } else {
-        None
-    };
+    let mut observed_tokens = None;
+    if refresh_lock_path.is_some() {
+        backend.transaction(&mut |snapshot| {
+            observed_tokens = Some(backend_token_snapshot(stored, snapshot)?);
+            Ok(())
+        })?;
+    }
     let _process_guard = match refresh_lock_path.as_deref() {
         Some(path) => Some(acquire_backend_refresh_lock(path).await?),
         None => None,
     };
 
-    if let Some(observed_tokens) = observed_tokens {
-        let latest = reload(backend, stored)?.ok_or(AuthError::NotFound)?;
-        let metadata_changed = !refresh_metadata_matches(&latest, stored);
-        let display_name = stored.display_name.clone();
-        *stored = latest;
-        stored.display_name = display_name;
-        let current_tokens = backend_token_snapshot(stored, backend)?;
-        let access_metadata_changed =
-            MaskedCredential::mask(&current_tokens.access_token) != stored.masked;
-        if current_tokens != observed_tokens || metadata_changed || access_metadata_changed {
-            return Ok(false);
+    let mut before = None;
+    backend.transaction(&mut |snapshot| {
+        if let Some(observed_tokens) = &observed_tokens {
+            let latest = reload(snapshot, stored)?.ok_or(AuthError::NotFound)?;
+            let current_tokens = backend_token_snapshot(&latest, snapshot)?;
+            let metadata_changed = !refresh_metadata_matches(&latest, stored);
+            let display_name = stored.display_name.clone();
+            *stored = latest;
+            stored.display_name = display_name;
+            let access_metadata_changed =
+                MaskedCredential::mask(&current_tokens.access_token) != stored.masked;
+            if &current_tokens != observed_tokens
+                || metadata_changed
+                || access_metadata_changed
+                || !should_refresh(stored, config.refresh_skew)
+            {
+                return Ok(());
+            }
+            before = Some(current_tokens);
+        } else {
+            before = Some(backend_token_snapshot(stored, snapshot)?);
         }
-        if !should_refresh(stored, config.refresh_skew) {
-            return Ok(false);
-        }
-    }
+        Ok(())
+    })?;
+    let Some(before) = before else {
+        return Ok(false);
+    };
 
-    let before = backend_token_snapshot(stored, backend)?;
     let tokens = refresh_access_token(
         &config.token_url,
         &config.client_id,
@@ -692,11 +709,16 @@ pub(crate) async fn refresh_oauth_credential_with(
     Ok(true)
 }
 
-/// 最小化一次性回调服务器：监听 `port`，接收 `GET /?code=&state=`，通过 channel
-/// 返回 `(code, state)`，然后返回固定纯文本提示并关闭。
+/// 一次性回调服务器：接收 `GET /?code=&state=`，应答固定纯文本并关闭监听。
 pub struct CallbackServer {
     addr: SocketAddr,
-    rx: Option<oneshot::Receiver<Result<(String, String), AuthError>>>,
+    task: tokio::task::JoinHandle<Result<(String, String), AuthError>>,
+}
+
+impl Drop for CallbackServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl CallbackServer {
@@ -705,25 +727,20 @@ impl CallbackServer {
         let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
-        let (tx, rx) = oneshot::channel();
-
-        // 在后台 tokio 任务中 accept 单个连接
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| AuthError::Callback(e.to_string()))?;
-        let _task = runtime.spawn(async move {
-            let listener = tokio::net::TcpListener::from_std(listener)
-                .expect("convert std TcpListener to tokio");
-            // 最多等待 5 分钟一个连接
-            let accept = tokio::time::timeout(Duration::from_secs(300), listener.accept()).await;
-            let result = match accept {
-                Ok(Ok((mut stream, _))) => handle_callback_connection(&mut stream).await,
-                Ok(Err(e)) => Err(AuthError::Callback(e.to_string())),
-                Err(_) => Err(AuthError::Callback("callback timed out".into())),
+        let task = runtime.spawn(async move {
+            let callback = async move {
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                let (mut stream, _) = listener.accept().await?;
+                handle_callback_connection(&mut stream).await
             };
-            let _ = tx.send(result);
+            tokio::time::timeout(CALLBACK_TIMEOUT, callback)
+                .await
+                .unwrap_or_else(|_| Err(AuthError::Callback("callback timed out".into())))
         });
 
-        Ok(Self { addr, rx: Some(rx) })
+        Ok(Self { addr, task })
     }
 
     /// 返回监听地址（用于构造 redirect_uri）。
@@ -763,11 +780,9 @@ impl CallbackServer {
 
     /// 等待授权码（消费 self）。超时返回错误。
     pub async fn wait_for_code(mut self, timeout: Duration) -> Result<(String, String), AuthError> {
-        let rx = self.rx.take().expect("channel consumed once");
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(pair))) => Ok(pair),
-            Ok(Ok(Err(e))) => Err(e),
-            Ok(Err(_)) => Err(AuthError::Callback("callback sender dropped".into())),
+        match tokio::time::timeout(timeout, &mut self.task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(AuthError::Callback("callback task stopped".into())),
             Err(_) => Err(AuthError::Callback("wait_for_code timed out".into())),
         }
     }
@@ -981,20 +996,22 @@ fn build_auth_url(
     Ok(url.to_string())
 }
 
-/// 从 JSON 错误响应中提取 `error` / `error_description`。
-fn extract_error(value: &Value) -> String {
-    let error = value
-        .get("error")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let desc = value
-        .get("error_description")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if desc.is_empty() {
-        error.to_string()
-    } else {
-        format!("{error}: {desc}")
+/// 只允许固定错误码进入面向调用方的诊断。
+fn oauth_error_code(value: &Value) -> &str {
+    match value.get("error").and_then(Value::as_str) {
+        Some(
+            code @ ("invalid_request"
+            | "invalid_client"
+            | "invalid_grant"
+            | "unauthorized_client"
+            | "unsupported_grant_type"
+            | "invalid_scope"
+            | "access_denied"
+            | "authorization_pending"
+            | "slow_down"
+            | "expired_token"),
+        ) => code,
+        _ => "unknown_error",
     }
 }
 
@@ -1373,10 +1390,55 @@ mod tests {
         match err {
             AuthError::TokenEndpoint { error, description } => {
                 assert_eq!(error, "invalid_grant");
-                assert_eq!(description.as_deref(), Some("bad code"));
+                assert_eq!(description, None);
             }
             other => panic!("expected TokenEndpoint, got {other:?}"),
         }
+
+        Mock::given(method("POST"))
+            .and(path("/device"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                crate::testsupport::token_error_json("unrecognized", Some("upstream detail")),
+            ))
+            .mount(&server)
+            .await;
+        let config = DeviceFlowConfig {
+            client_id: "cid".into(),
+            device_auth_url: format!("{}/device", server.uri()),
+            token_url: session.config.token_url,
+            scopes: Vec::new(),
+            provider: ProviderId::new("p"),
+        };
+        let err = request_device_authorization(&config, &http)
+            .await
+            .expect_err("device error");
+        assert_eq!(
+            err.to_string(),
+            "oauth error: device authorization failed: HTTP 400 (unknown_error)"
+        );
+
+        crate::testsupport::token_mock(
+            "/failed-token",
+            ResponseTemplate::new(503).set_body_json(crate::testsupport::token_success_json(
+                "unused-access",
+                None,
+                None,
+            )),
+        )
+        .mount(&server)
+        .await;
+        let err = refresh_access_token(
+            &format!("{}/failed-token", server.uri()),
+            "cid",
+            "refresh",
+            &http,
+        )
+        .await
+        .expect_err("HTTP failure must not return a token");
+        assert_eq!(
+            err.to_string(),
+            "oauth error: token exchange failed: HTTP 503"
+        );
     }
 
     #[tokio::test]
@@ -1512,6 +1574,30 @@ mod tests {
 
     #[tokio::test]
     async fn request_resolution_auto_refreshes_and_persists_rotation() {
+        // The refresh request must read both token slots from the transaction view.
+        struct TransactionOnly(MemoryBackend);
+
+        impl SecretBackend for TransactionOnly {
+            fn store(&self, _: &str, _: &str, _: &str) -> Result<(), AuthError> {
+                panic!("refresh writes must use a transaction")
+            }
+
+            fn get(&self, _: &str, _: &str) -> Result<String, AuthError> {
+                panic!("refresh token reads must use a transaction")
+            }
+
+            fn delete(&self, _: &str, _: &str) -> Result<(), AuthError> {
+                panic!("refresh deletes must use a transaction")
+            }
+
+            fn transaction(
+                &self,
+                operation: &mut dyn FnMut(&dyn SecretBackend) -> Result<(), AuthError>,
+            ) -> Result<(), AuthError> {
+                self.0.transaction(operation)
+            }
+        }
+
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/token"))
@@ -1527,10 +1613,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let backend = MemoryBackend::new();
+        let backend = TransactionOnly(MemoryBackend::new());
         let mut stored = crate::store_default_oauth_token(
             &backend,
-            ProviderId::new("xai"),
+            ProviderId::new("refresh-transaction-snapshot"),
             &TokenSet {
                 access_token: "old-access".into(),
                 refresh_token: Some("old-refresh".into()),
@@ -1555,12 +1641,12 @@ mod tests {
         )
         .await
         .expect("refresh"));
-        let resolved = resolve_oauth_credential(&stored, &backend).expect("resolve with refresh");
+        let resolved = resolve_oauth_credential(&stored, &backend.0).expect("resolve with refresh");
 
         assert_eq!(resolved.kind(), CredentialKind::OAuthBearer);
         assert_eq!(resolved.expose_secret(), "new-access");
         assert_eq!(
-            read_refresh_token(&stored, &backend).expect("rotated refresh"),
+            read_refresh_token(&stored, &backend.0).expect("rotated refresh"),
             "rotated-refresh"
         );
         assert!(stored.expires_at.expect("expiry").as_unix_millis() > now_unix_millis());
@@ -1657,6 +1743,29 @@ mod tests {
         let (code, state) = handle.await.expect("join").expect("code");
         assert_eq!(code, "AUTH_CODE_123");
         assert_eq!(state, "STATE_456");
+    }
+
+    #[tokio::test]
+    async fn callback_timeout_releases_listener() {
+        let server = CallbackServer::start(0).expect("start");
+        let addr = server.local_addr();
+        assert!(matches!(
+            server.wait_for_code(Duration::ZERO).await,
+            Err(AuthError::Callback(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match std::net::TcpListener::bind(addr) {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("rebind callback listener: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("timed-out callback should release its listener");
     }
 
     #[tokio::test]

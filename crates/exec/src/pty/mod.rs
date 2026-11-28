@@ -921,13 +921,7 @@ fn open_and_spawn(spec: PtyCreateSpec) -> Result<OpenedPty, PtyError> {
         .openpty(spec.size.into())
         .map_err(|e| PtyError::Create(e.to_string()))?;
 
-    let mut cmd = build_command(&spec);
-    if let Some(cwd) = &spec.cwd {
-        cmd.cwd(cwd);
-    }
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
+    let cmd = build_command(&spec);
 
     let reader = pair
         .master
@@ -977,38 +971,53 @@ fn open_and_spawn(spec: PtyCreateSpec) -> Result<OpenedPty, PtyError> {
 }
 
 fn build_command(spec: &PtyCreateSpec) -> CommandBuilder {
-    if let Some(shell) = &spec.shell {
-        let mut cmd = CommandBuilder::new(shell);
-        for arg in &spec.args {
-            cmd.arg(arg);
-        }
-        return cmd;
-    }
-
-    // 平台默认 shell。
     #[cfg(windows)]
-    {
-        let mut cmd = CommandBuilder::new("cmd.exe");
-        if spec.args.is_empty() {
-            // 保持交互；测试场景会显式传 /C。
-        } else {
-            for arg in &spec.args {
-                cmd.arg(arg);
-            }
-        }
-        cmd
-    }
+    let default_shell = || "cmd.exe".to_string();
     #[cfg(not(windows))]
-    {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        let mut cmd = CommandBuilder::new(shell);
-        if !spec.args.is_empty() {
-            for arg in &spec.args {
-                cmd.arg(arg);
-            }
-        }
-        cmd
+    let default_shell = || std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let shell = spec.shell.clone().unwrap_or_else(default_shell);
+    #[cfg(windows)]
+    // portable-pty 会把 Windows 注册表环境变量的值写入 trace。
+    let mut cmd = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+        CommandBuilder::new(shell)
+    });
+    #[cfg(not(windows))]
+    let mut cmd = CommandBuilder::new(shell);
+    cmd.args(&spec.args);
+    if let Some(cwd) = &spec.cwd {
+        cmd.cwd(cwd);
     }
+    // PTY 输出可经 Agent 工具进入事件存储；先剥离 Pawork 用作凭证的环境变量。
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    strip_provider_api_keys(&mut cmd);
+    cmd
+}
+
+fn strip_provider_api_keys(cmd: &mut CommandBuilder) {
+    // 查 builder 已有的环境，包括 Windows 注册表补入的值和调用方显式传入的值。
+    let names: Vec<_> = cmd
+        .iter_full_env_as_str()
+        .filter(|(name, _)| is_provider_api_key_env(name.as_ref()))
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    for name in names {
+        cmd.env_remove(name);
+    }
+    // 字符串迭代器跳过非 UTF-8 项，另查父进程环境中的原始变量名。
+    for (name, _) in std::env::vars_os() {
+        if is_provider_api_key_env(&name) {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+fn is_provider_api_key_env(name: &std::ffi::OsStr) -> bool {
+    const PREFIX: &[u8] = b"PAWORK_API_KEY_";
+    name.as_encoded_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
 }
 
 fn status_signal(status: &portable_pty::ExitStatus) -> Option<String> {
@@ -1022,6 +1031,31 @@ mod tests {
 
     fn owner(name: &str) -> OwnerSessionId {
         OwnerSessionId::new(name)
+    }
+
+    #[test]
+    fn pty_command_does_not_inherit_or_accept_provider_api_key_env() {
+        const INHERITED_KEY: &str = "PAWORK_API_KEY_PTY_INHERITED_FIXTURE";
+        const EXPLICIT_KEY: &str = "pawork_api_key_pty_explicit_fixture";
+        const BUILDER_KEY: &str = "PAWORK_API_KEY_PTY_BUILDER_FIXTURE";
+        let _guard = crate::sandbox::TEST_ENV_LOCK.lock().expect("env lock");
+        let _restore = crate::sandbox::TestEnvRestore::save(&[INHERITED_KEY, BUILDER_KEY]);
+        std::env::set_var(INHERITED_KEY, "fixture");
+        std::env::remove_var(BUILDER_KEY);
+        let mut cmd = build_command(&PtyCreateSpec {
+            env: vec![
+                (EXPLICIT_KEY.into(), "fixture".into()),
+                ("TERM".into(), "xterm".into()),
+            ],
+            ..PtyCreateSpec::default()
+        });
+        assert!(cmd.get_env(INHERITED_KEY).is_none());
+        assert!(cmd.get_env(EXPLICIT_KEY).is_none());
+        // 模拟 portable-pty 从 Windows 注册表补入、父进程没有的变量。
+        cmd.env(BUILDER_KEY, "fixture");
+        strip_provider_api_keys(&mut cmd);
+        assert!(cmd.get_env(BUILDER_KEY).is_none());
+        assert_eq!(cmd.get_env("TERM"), Some(std::ffi::OsStr::new("xterm")));
     }
 
     fn echo_spec(owner_session: OwnerSessionId) -> PtyCreateSpec {

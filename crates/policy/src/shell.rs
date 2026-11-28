@@ -134,8 +134,12 @@ impl Lexer<'_> {
     }
 
     fn skip_inline_ws(&mut self) {
-        while matches!(self.peek(0), Some(' ') | Some('\t') | Some('\r')) {
-            self.pos += 1;
+        loop {
+            match (self.peek(0), self.peek(1)) {
+                (Some(' ' | '\t' | '\r'), _) => self.pos += 1,
+                (Some('\\'), Some('\n')) => self.pos += 2,
+                _ => break,
+            }
         }
     }
 
@@ -219,6 +223,7 @@ impl Lexer<'_> {
                 Some('\\') => {
                     self.pos += 1;
                     match self.peek(0) {
+                        Some('\n') => self.pos += 1,
                         Some(n) => {
                             self.pos += 1;
                             w.text.push(n);
@@ -879,7 +884,7 @@ fn is_dangerous_redirect_target(target: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_command, hits_danger_floor};
+    use super::{classify_command, hits_danger_floor, tokenize};
     use crate::decision::CommandRisk;
 
     fn danger(program: &str, args: &[&str]) -> CommandRisk {
@@ -1260,6 +1265,15 @@ mod tests {
         assert!(floor("sh", &["-c", "rm \\-rf \\/"]));
         assert_eq!(danger("sh", &["-c", "rm -rf '/'"]), CommandRisk::Dangerous);
         assert!(floor("sh", &["-c", "rm -rf '/'"]));
+    }
+
+    #[test]
+    fn unquoted_line_continuations_preserve_words() {
+        let expected = tokenize("printf message >output.txt");
+        assert_eq!(
+            tokenize("\\\npri\\\nntf \\\n message >\\\noutput.txt"),
+            expected
+        );
     }
 
     #[test]

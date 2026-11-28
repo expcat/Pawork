@@ -57,10 +57,7 @@ pub fn resolve_workspace_path(
         return Err(PathSafetyError::AbsolutePath);
     }
     // 任何命中 `.git` 段的路径一律拒绝。
-    if rel
-        .components()
-        .any(|c| matches!(c, Component::Normal(name) if is_git_component(name)))
-    {
+    if contains_git_component(rel) {
         return Err(PathSafetyError::GitInternals);
     }
     // 词法规范化以检测 `..` 穿越（与具体 root 无关）。
@@ -118,7 +115,7 @@ fn resolve_against_root(
 
     // 对已存在目标再次 canonicalize，缓解 TOCTOU（解析与使用之间被替换为 symlink），
     // 并校验其为普通文件/目录（拒绝 device/fifo/socket）。
-    let resolved_abs = if let Ok(canon_file) = canonicalize_platform(&resolved_abs) {
+    let resolved_abs = if let Some(canon_file) = canonicalize_if_present(&resolved_abs)? {
         if !within_any_root(&canon_file, canon_roots) {
             return Err(PathSafetyError::SymlinkEscape);
         }
@@ -130,6 +127,9 @@ fn resolve_against_root(
     } else {
         resolved_abs
     };
+    if contains_git_component(&resolved_abs) {
+        return Err(PathSafetyError::GitInternals);
+    }
 
     let matched = canon_roots
         .iter()
@@ -185,14 +185,25 @@ pub fn relative_to_root(path: &Path, root: &Path) -> Option<PathBuf> {
     Some(path_components.collect())
 }
 
-#[cfg(not(windows))]
-fn is_git_component(name: &OsStr) -> bool {
-    name == OsStr::new(".git")
+fn contains_git_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, Component::Normal(name) if name.eq_ignore_ascii_case(OsStr::new(".git")))
+    })
 }
 
-#[cfg(windows)]
-fn is_git_component(name: &OsStr) -> bool {
-    name.to_string_lossy().eq_ignore_ascii_case(".git")
+fn canonicalize_if_present(path: &Path) -> Result<Option<PathBuf>, PathSafetyError> {
+    match canonicalize_platform(path) {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+                Ok(meta) if meta.is_symlink() => Err(PathSafetyError::SymlinkEscape),
+                Ok(_) => Err(source.into()),
+            }
+        }
+        Err(source) => Err(source.into()),
+    }
 }
 
 /// 向上找到最深的「已存在」祖先并 canonicalize。
@@ -201,21 +212,13 @@ fn is_git_component(name: &OsStr) -> bool {
 /// 上溯，首个能 canonicalize 的祖先即为锚点；缺失的不存在组件随后由调用方拼回，
 /// 它们尚不存在、不可能是 symlink，故不影响安全判定。
 fn canonicalize_deepest_existing(dir: &Path) -> Result<PathBuf, PathSafetyError> {
-    match canonicalize_platform(dir) {
-        Ok(canon) => Ok(canon),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent() {
-                // 递归 canonicalize 最深已存在祖先，再把本层缺失组件拼回。
-                let canon_ancestor = canonicalize_deepest_existing(parent)?;
-                // parent 是 dir 的直接父级，strip_prefix 必然成功。
-                let suffix = dir.strip_prefix(parent).expect("parent is a prefix of dir");
-                Ok(canon_ancestor.join(suffix))
-            } else {
-                Err(PathSafetyError::Io(source))
-            }
-        }
-        Err(source) => Err(PathSafetyError::Io(source)),
+    if let Some(canonical) = canonicalize_if_present(dir)? {
+        return Ok(canonical);
     }
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    };
+    Ok(canonicalize_deepest_existing(parent)?.join(name))
 }
 
 fn normalize_components(path: &Path) -> Result<Vec<OsString>, PathSafetyError> {
@@ -341,7 +344,7 @@ mod tests {
     #[test]
     fn rejects_git_internals() {
         let tmp = TempDir::new();
-        for p in [".git/config", "sub/.git/refs", ".git"] {
+        for p in [".git/config", "sub/.git/refs", ".git", "sub/.GIT/config"] {
             let err = resolve_workspace_path(&roots(&tmp), p).unwrap_err();
             assert!(matches!(err, PathSafetyError::GitInternals), "{p}: {err:?}");
         }
@@ -483,6 +486,24 @@ mod tests {
         std::os::unix::fs::symlink(&outside.path, tmp.path.join("escape")).expect("symlink");
         let err = resolve_workspace_path(&roots(&tmp), "escape").unwrap_err();
         assert!(matches!(err, PathSafetyError::SymlinkEscape), "{err:?}");
+
+        std::os::unix::fs::symlink("missing", tmp.path.join("dangling")).expect("symlink");
+        for path in ["dangling", "dangling/new/file.txt"] {
+            let err = resolve_workspace_path(&roots(&tmp), path).unwrap_err();
+            assert!(matches!(err, PathSafetyError::SymlinkEscape), "{err:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_canonical_git_internals() {
+        let tmp = TempDir::new();
+        std::fs::create_dir(tmp.path.join(".git")).expect("mkdir");
+        std::os::unix::fs::symlink(".git", tmp.path.join("git-dir")).expect("symlink");
+        for path in ["git-dir", "git-dir/new/file.txt"] {
+            let err = resolve_workspace_path(&roots(&tmp), path).unwrap_err();
+            assert!(matches!(err, PathSafetyError::GitInternals), "{err:?}");
+        }
     }
 
     #[cfg(unix)]

@@ -13,7 +13,7 @@
 | 路径 | 行数量级 | 承载内容 |
 | --- | --- | --- |
 | `src/lib.rs` | ~50 | crate 门面：红线说明；`locator` / `oauth` 为 pub 模块，其余私有模块 + 选择性 re-export |
-| `src/error.rs` | ~120 | `AuthError`：`Storage` / `NotFound` / `InvalidSecret` / `MalformedMetadata` / `OAuth` / `TokenEndpoint{error,description}` / `ExpiredToken` / `Callback` / `Http` / `Io` / `Url`；任何变体 Display 不含明文。`Http` 只保留错误类别与 scheme/host/port，剥掉 userinfo/path/query |
+| `src/error.rs` | ~120 | `AuthError`：`Storage` / `NotFound` / `InvalidSecret` / `MalformedMetadata` / `OAuth` / `TokenEndpoint{error,description}` / `ExpiredToken` / `Callback` / `Http` / `Io` / `Url`。`Http(String)` 在转换时只保存错误类别与 scheme/host/port，Display 与 Debug 共用该摘要 |
 | `src/backend.rs` | ~270 | `SecretBackend` trait（`store` / `store_batch` / `replace_batch` / `get` / `delete` / `transaction`（原子读改写，未实现后端默认拒绝）/ 隐藏扩展点 `refresh_lock_path`）；`MemoryBackend`（测试用，故意不派生 Debug） |
 | `src/file_backend.rs` | ~620 | `FileBackend`：单 JSON 文件（`version` + `service→account→secret`）、0600、独立临时文件 + rename 原子写、跨进程 write/refresh 锁、损坏 fail-closed；`acquire_file_lock` / `try_acquire_file_lock` / `FileLockGuard` 跨平台独占文件锁原语（Unix flock / Windows share_mode(0) / 其余 create_new 兜底）对外导出，pawork-app 实例所有权（R-04/R-24）复用 |
 | `src/locator.rs` | ~70 | 命名单一事实源：`PROVIDER_SERVICE_PREFIX`（`pawork`）、`MCP_SERVICE_PREFIX`（`pawork.mcp.`）、`MCP_AUTH_FILE_NAME`（`mcp-auth.json`）、`secret_service_for` / `oauth_secret_service` / `is_mcp_secret_service` / `api_key_env_name` / `read_api_key_from_env` |
@@ -90,9 +90,9 @@ UI-6b 起先解析账号索引：显式 API key 选择返回该账号；显式 O
 ### 4.2 OAuth 登录（PKCE 与 Device）
 
 1. PKCE：`start_pkce_flow_with_callback` 校验 redirect_uri 为 http + loopback（host 原样保留——`localhost` 与 `127.0.0.1` 对授权服务器 allow-list 不可互换，只回填实际端口）→ 起 `CallbackServer` → 生成 `Pkce`（S256）与高熵 `state` → 构造授权 URL（`response_type=code` + challenge + state + extra params）。
-2. 用户浏览器授权后回调 `GET /?code=&state=`；`CallbackServer` 后台任务 accept 单连接（上限 5 分钟），增量读请求头（64 KiB 上限、容忍分片），解析 query 后回固定纯文本 200（带 `nosniff` / `no-store`，不回显输入）。
-3. `wait_for_code` 取回 `(code, state)`；带 `error` 参数的回调判授权失败。
-4. `exchange_pkce_code` 校验 state（不符即 CSRF 拒绝）后 POST token endpoint（`grant_type=authorization_code` + verifier）换 `TokenSet`；OAuth2 标准错误归一 `TokenEndpoint`。
+2. 用户浏览器授权后回调 `GET /?code=&state=`。`CallbackServer` 对接收连接、读取和应答合计限时 5 分钟，增量读请求头（64 KiB 上限、容忍分片），解析 query 后回固定纯文本 200（带 `nosniff` / `no-store`）。
+3. `wait_for_code` 取回 `(code, state)`，带 `error` 参数的回调判授权失败。等待超时或服务器被丢弃会取消监听任务。
+4. `exchange_pkce_code` 校验 state（不符即 CSRF 拒绝）后 POST token endpoint（`grant_type=authorization_code` + verifier）换 `TokenSet`。错误码归一为 `TokenEndpoint`，仅成功的 HTTP 响应能产生 token。
 5. Device：`request_device_authorization`（form POST；`verification_uri`/`verification_url` 两种拼写都接受，缺省 interval 5s）拿 `DeviceUserPrompt` → `poll_device_token` 按 interval 轮询直到成功、`expired_token` 或超出 max_duration。
 6. `TokenSet` 立即经 `store_default_oauth_token`（首发 default 条目）或 `add_oauth_account`（命名账号）写入 `SecretBackend`；返回值只有元数据。ChatGPT 流从 `id_token` JWT claim（`https://api.openai.com/auth` 命名空间下的 `chatgpt_account_id`）提取 `account_id` 存入 meta（路由头用，非 secret）。
 
@@ -100,8 +100,8 @@ UI-6b 起先解析账号索引：显式 API key 选择返回该账号；显式 O
 
 1. 请求前 `refresh_default_oauth_credential_if_needed`：无 `expires_at`，或 `expires_at ≤ now + refresh_skew` 时才刷新；否则直接返回。
 2. 进程内 gate：同 `(service, account)` 的并发请求共用一个 `RefreshGate`（async 锁 + 最新元数据发布）；等待者醒来后若后端 access 指纹（SHA-256）仍是已发布版本，直接复用元数据，**不再次消费一次性 refresh token**。
-3. 跨进程锁：后端提供 `refresh_lock_path`（FileBackend 为 `auth.refresh.lock`）时，锁外先快照 access/refresh，取锁（10ms 重试、120s 超时）后重读 meta 与 token；若别的 Pawork 进程已完成轮换（token 或除 `display_name` 外的 meta 已变）则直接采用其结果并返回。账号索引里的 `display_name` 是展示别名，不在 OAuth meta 中，reload 后不得当作「凭证已变」而跳过刷新。
-4. 仍需刷新才 `refresh_access_token`；成功后 `update_default_oauth_token` 把轮换后 token 与过期元数据整批写回（先 refresh 后 access，并同步 meta），最后向 gate 发布新 access 的 SHA-256 指纹与脱敏元数据。刷新响应缺 `expires_in` 时保留旧到期时间（下次仍尝试刷新，而不是误判永不过期），缺 refresh_token 时保留后端旧值；响应携带 `scope` 时按空白拆分覆盖 scopes。
+3. 后端提供 `refresh_lock_path`（FileBackend 为 `auth.refresh.lock`）时，锁外用只读事务快照 access/refresh，取锁（10ms 重试、120s 超时）后用同一份事务快照重读 meta 与 token。若别的进程已轮换凭证，直接采用其结果。`display_name` 是索引展示别名，比较凭证版本时排除。
+4. 仍需刷新时使用事务快照中的 refresh token 发请求，网络等待期间释放 write 锁。成功后在写事务内复核 access/refresh 版本，随后 `update_default_oauth_token` 把轮换后 token 与元数据整批写回，最后向 gate 发布新 access 的 SHA-256 指纹与脱敏元数据。响应缺 `expires_in` 或 `refresh_token` 时保留旧值，携带 `scope` 时按空白拆分覆盖 scopes。
 5. singleflight 核心是 crate 内 `refresh_oauth_credential_with`。default 与命名账号注入同一套到期判断、`update_default_oauth_token` 与锁内 meta reload；gate 与发布顺序只有这一处实现。
 
 ### 4.4 FileBackend 写路径
@@ -116,7 +116,7 @@ UI-6b 起先解析账号索引：显式 API key 选择返回该账号；显式 O
 - **`keychain_*` 读 alias**：`StoredCredential` 没有独立 format version。auth.json `FORMAT_VERSION = 1` 只存 service 到 account 再到 secret，账号索引 version 1 只存账号条目，两者都不嵌入本结构。2026-08-22（`33dfc36a`）把字段改名为 `secret_*` 后，新 JSON 只写新键；仓库内没有批量改写历史 `StoredCredential` JSON 的迁移。注释里的「一个版本期」因此不是删除条件。继续保留 alias，直到同时满足：确认没有仍需读入的外部 JSON 使用旧键；若该 JSON 进入版本化磁盘或线上契约，先升 format version，并由 golden 拒绝旧键。在此之前不另造迁移框架。
 - **刷新状态无明文**：singleflight gate 只保存脱敏元数据 + access 的 SHA-256 指纹（对应结构不实现 Debug），不持有 token 明文。
 - **`ResolvedCredential`（domain 定义）Debug 脱敏、无 `Serialize`**：仅供 adapter 构造认证请求时短暂使用。
-- **错误不携带 Secret**：`AuthError` 全部变体的 Display 只含归因描述；token endpoint 错误只保留标准 `error/error_description`。
+- **错误不携带 Secret**：OAuth 端点错误只保留固定错误码，未知值归一为 `unknown_error`。`TokenEndpoint.description` 保留字段形状，端点解析固定设为 `None`。损坏的凭证 JSON 诊断只给出位置，`Http` 不保留原始 reqwest 错误链。
 - **运行时命名权威（B8，2026-10-08）**：service 前缀（`pawork` / `pawork.<p>.oauth` / `pawork.mcp.`）、env 名推导和 `mcp-auth.json` 只在 `locator` 定义。`is_mcp_secret_service` 是 MCP 命名空间的唯一运行时判定；`pawork-mcp` 的 `SecretRef::resolve` 与 `pawork-app` 删除 MCP 凭证都消费它。`pawork-workspace` 不解析 Secret，只在 `import/mcp.rs` 用私有 `MCP_SECRET_SERVICE_PREFIX`（值 `pawork.mcp.`）构造导入计划的 `pawork.mcp.<server>`。B8 保留该副本，没有物理去重：workspace 依赖 auth 会把 reqwest / OAuth 带进 `pawork-tools` 的生产闭包。同步范围只是这个前缀字面量（含末尾点）及由此拼出的导入 service；导入用 `SecretRef` 类型、`mcp-auth.json` 与 Provider / OAuth 前缀不在 workspace 复制。改前缀必须与 locator 同批，且不改变导入字节。
 - **auth 文件**：0600 权限、原子写、损坏与版本不符 fail-closed；格式版本当前固定 1。
 - **refresh 安全**：一次性 refresh token 绝不被并发重复消费（进程内 singleflight gate + 跨进程文件锁 + 指纹校验三层防线）；轮换 refresh token 已落盘后才返回 bearer。
@@ -150,10 +150,10 @@ UI-6b 起先解析账号索引：显式 API key 选择返回该账号；显式 O
 - PKCE verifier 长度/字符集/无偏 base64url、S256 challenge 对 RFC 7636 附录 B 向量确定性一致、state 高熵 URL-safe；
 - `TokenSet` / `PkceSession` / `DeviceUserPrompt` Debug 全脱敏；`store_default_oauth_token` 元数据与序列化无明文；空 refresh 拒绝且零写入（`store_rejects_empty_refresh_without_writes`）；
 - `update_default_oauth_token` 轮换落盘、刷新缺 `expires_in` 保留旧到期时间、`needs_refresh` skew 边界；refresh 读取区分条目缺失与真实 FileBackend 损坏错误；
-- wiremock 驱动：PKCE 交换成功 / state 不符拒绝 / token endpoint 标准错误归一、Device pending→成功轮询、`device_poll_waits_and_obeys_deadline` 覆盖 pending / slow_down 等待与慢 HTTP 总超时、refresh 换新 token、请求前置解析自动刷新并持久化轮换；
+- wiremock 驱动：PKCE 交换成功 / state 不符拒绝 / token endpoint 错误归一与脱敏、Device pending→成功轮询、`device_poll_waits_and_obeys_deadline` 覆盖 pending / slow_down 等待与慢 HTTP 总超时、refresh 换新 token、请求前置刷新从事务快照读 token 并持久化轮换；
 - `concurrent_refreshes_share_one_singleflight_exchange`：并发刷新只发生一次 token exchange（`.expect(1)`）；
 - FileBackend 锁内 reload 比较排除账号 `display_name`（`file_backend_refresh_ignores_account_display_name`）；
-- 回调服务器：code/state 解析、错误回调不反射 query 输入、分片请求头（8 KiB cookie）读取、PKCE 回调流使用实际监听端口。
+- 回调服务器：code/state 解析、错误回调不反射 query 输入、分片请求头（8 KiB cookie）读取、PKCE 回调流使用实际监听端口、等待超时后释放监听端口。
 
 UI-6b 定向回归覆盖 legacy 无写读取、同 kind 多账号、选择/重开、选中删除保护、并发 writer 保留全部账号、事务失败不落部分写入，以及 refresh 期间删除/重新登录不被迟到结果覆盖。ADR-061 覆盖默认名脱敏分档、短邮箱原文、空名新增后重命名与空重命名拒绝。
 

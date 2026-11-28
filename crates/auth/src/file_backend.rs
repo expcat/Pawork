@@ -79,8 +79,10 @@ impl FileBackend {
         }
         let file: AuthFile = serde_json::from_slice(&bytes).map_err(|error| {
             AuthError::Storage(format!(
-                "parse {}: {error} (corrupt auth file; fail-closed)",
-                self.path.display()
+                "corrupt auth file {} at line {}, column {}",
+                self.path.display(),
+                error.line(),
+                error.column(),
             ))
         })?;
         if file.version != FORMAT_VERSION {
@@ -483,12 +485,13 @@ mod tests {
     #[test]
     fn corrupt_file_fails_closed() {
         let path = temp_path("corrupt");
-        std::fs::write(&path, b"{ not json").unwrap();
         let backend = FileBackend::with_path(&path);
-        assert!(matches!(
-            backend.get("any", "any"),
-            Err(AuthError::Storage(_))
-        ));
+        for corrupt in ["{ not json", r#"{"version":1,"entries":"private-fixture"}"#] {
+            std::fs::write(&path, corrupt).expect("write corrupt fixture");
+            let error = backend.get("any", "any").expect_err("corrupt auth file");
+            assert!(matches!(error, AuthError::Storage(_)));
+            assert!(!error.to_string().contains("private-fixture"));
+        }
     }
 
     #[cfg(unix)]

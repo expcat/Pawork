@@ -227,43 +227,22 @@ impl ProcessRuntime {
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> Result<ProcessOutput, ProcessError> {
+        if cancel.is_cancelled() {
+            return Ok(ProcessOutput {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exit_code: None,
+                truncated: false,
+                timed_out: false,
+                killed: true,
+            });
+        }
         let (mut child, tree) = spawn_child(&spec, false)?;
-        let max = spec.max_output_bytes;
+        let remaining = Arc::new(AtomicU64::new(spec.max_output_bytes));
 
         // 并发读 stdout/stderr，避免管道死锁。
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let stdout_task = tokio::spawn(async move {
-            stdout
-                .map(|s| {
-                    let fut = async {
-                        let mut b = BufReader::new(s);
-                        collect_to_vec(&mut b, max).await
-                    };
-                    Box::pin(fut)
-                        as std::pin::Pin<
-                            Box<dyn std::future::Future<Output = (Vec<u8>, bool)> + Send>,
-                        >
-                })
-                .unwrap_or_else(|| Box::pin(async { (Vec::new(), false) }))
-                .await
-        });
-        let stderr_task = tokio::spawn(async move {
-            stderr
-                .map(|s| {
-                    let fut = async {
-                        let mut b = BufReader::new(s);
-                        collect_to_vec(&mut b, max).await
-                    };
-                    Box::pin(fut)
-                        as std::pin::Pin<
-                            Box<dyn std::future::Future<Output = (Vec<u8>, bool)> + Send>,
-                        >
-                })
-                .unwrap_or_else(|| Box::pin(async { (Vec::new(), false) }))
-                .await
-        });
+        let stdout_task = tokio::spawn(collect_to_vec(child.stdout.take(), remaining.clone()));
+        let stderr_task = tokio::spawn(collect_to_vec(child.stderr.take(), remaining));
 
         // 等待退出 / timeout / cancel。
         let mut timed_out = false;
@@ -279,6 +258,7 @@ impl ProcessRuntime {
                 _ = tokio::time::sleep(dur) => {
                     kill_child_tree(&mut child, &tree).await;
                     timed_out = true;
+                    killed = true;
                     None
                 }
                 status = child.wait() => {
@@ -360,6 +340,13 @@ impl ProcessRuntime {
         ),
         ProcessError,
     > {
+        if cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "process cancelled before spawn",
+            )
+            .into());
+        }
         let (mut child, tree) = spawn_child(&spec, pipe_stdin)?;
         let input = child.stdin.take().map(ProcessInput::new);
         let stdout = child.stdout.take();
@@ -612,28 +599,24 @@ unsafe fn configure_unix_child(command: &mut Command, spec: &CommandSpec) -> std
     Ok(())
 }
 
-/// 收集流直到达到字节上限，返回 (内容, 是否截断)。
-async fn collect_to_vec<R>(buf: &mut BufReader<R>, max: u64) -> (Vec<u8>, bool)
+/// 收集预算内的输出，继续排空超额数据，避免提前关管道改变子进程退出结果。
+async fn collect_to_vec<R>(reader: Option<R>, remaining: Arc<AtomicU64>) -> (Vec<u8>, bool)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
+    let Some(mut reader) = reader else {
+        return (Vec::new(), false);
+    };
     let mut out = Vec::new();
     let mut truncated = false;
     let mut chunk = [0u8; 8192];
-    loop {
-        match buf.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() as u64 + n as u64 > max {
-                    let remaining = (max as usize).saturating_sub(out.len());
-                    out.extend_from_slice(&chunk[..remaining.min(n)]);
-                    truncated = true;
-                    break;
-                }
-                out.extend_from_slice(&chunk[..n]);
-            }
-            Err(_) => break,
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
         }
+        let allowed = reserve_output_bytes(&remaining, n);
+        out.extend_from_slice(&chunk[..allowed]);
+        truncated |= allowed < n;
     }
     (out, truncated)
 }
@@ -806,20 +789,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_output_is_truncated() {
+    async fn large_output_is_truncated_without_affecting_exit() {
         let runtime = ProcessRuntime::new();
         #[cfg(not(windows))]
-        let mut spec = shell("seq 1000000");
-        // Windows 无 seq：用 PowerShell 产生足量输出。
+        let mut spec = shell("seq 20000 && seq 20000 >&2");
         #[cfg(windows)]
-        let mut spec = shell("powershell -NoProfile -Command 1..200000");
+        let mut spec = CommandSpec::new("powershell").args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::Out.Write('x'.PadLeft(65536, 'x')); [Console]::Error.Write('y'.PadLeft(65536, 'y'))",
+        ]);
         spec.max_output_bytes = 1024;
         let out = runtime
             .run(spec, CancellationToken::new())
             .await
             .expect("run");
         assert!(out.truncated, "应截断");
-        assert!(out.stdout.len() <= 1024);
+        assert_eq!(out.stdout.len() + out.stderr.len(), 1024);
+        assert_eq!(out.exit_code, Some(0));
     }
 
     #[tokio::test]
@@ -835,7 +822,31 @@ mod tests {
             .run(spec, CancellationToken::new())
             .await
             .expect("run");
-        assert!(out.timed_out);
+        assert!(out.timed_out && out.killed);
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_process_is_not_spawned() {
+        let runtime = ProcessRuntime::new();
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let spec = CommandSpec::new(tmp.path().join("missing-program").to_str().unwrap());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let out = runtime
+            .run(spec.clone(), cancel.clone())
+            .await
+            .expect("cancel");
+        assert!(out.killed && !out.timed_out);
+        assert_eq!(out.exit_code, None);
+        assert!(matches!(
+            runtime.spawn_stream(spec.clone(), cancel.clone()).await,
+            Err(ProcessError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert!(matches!(
+            runtime.spawn_interactive(spec, cancel).await,
+            Err(ProcessError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
+        ));
     }
 
     #[tokio::test]
