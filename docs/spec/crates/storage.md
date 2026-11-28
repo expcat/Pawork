@@ -51,7 +51,7 @@
 | `src/blob/atomic.rs` | ~50 | crate 私有 `atomic_write_bytes`：同目录 `.tmp-{pid}-{counter}`、`create_new`、`write_all`+`sync_all`+`rename`，失败删临时文件；artifact / protected / checkpoint 共用 |
 | `src/blob/artifact.rs` | ~1220 | `ArtifactStore`：`<root>/blobs/ab/cd/<hash>` 分片目录 + `artifacts.sqlite3` 元数据；put 去重/预算、get 重验哈希、`read_range`、refcount、gc、`integrity_check` |
 | `src/blob/protected.rs` | ~1400 | `ProtectedBlobStore`：PWB1 AEAD 信封（XChaCha20-Poly1305）、`BlobScope` 隔离、pending/ready/deleting 三态、延迟回收 gc、崩溃 reconcile；`parse_pwb1_envelope`/`open_pwb1_envelope`/`pwb1_aad` 纯函数 |
-| `src/blob/checkpoint.rs` | ~870 | `CheckpointService`：写前快照 `snapshot_before_write`、`rollback_tool_call`/`rollback_run`、`checkpoint-state-v1.json` 原子持久化（`spawn_blocking` 调 `atomic_write_bytes`）、roots 内路径解析防穿越 |
+| `src/blob/checkpoint.rs` | ~870 | `CheckpointService`：写前快照 `snapshot_before_write`、`rollback_checked` 与 `rollback_tool_call`/`rollback_run`、`checkpoint-state-v1.json` 原子持久化（`spawn_blocking` 调 `atomic_write_bytes`）、roots 内路径解析防穿越 |
 | `tests/pwb1_golden.rs` | ~160 | PWB1 已知向量 golden（required-features `protected`） |
 | `tests/read_range.rs` | ~230 | `read_range` 边界/完整性集成测试（required-features `blob`） |
 | `src/session/fixtures/*.jsonl` | 7 个 | v12 升级 golden 的 lineage 期望：`v12_fork_tree.{main,fork-a,fork-b}`、`v12_interleaved.{main,side}`、`v12_compaction.{main,side}`（见 §5/§7） |
@@ -135,7 +135,7 @@
 
 - **artifact（feature `blob`）**：`ArtifactStore::open(root)`，公开打开入口不限制磁盘预算。`put(&[u8]) -> PutOutcome { id: BlobId, created, ref_count }`（BLAKE3 寻址，重复 put 命中去重仅引用 +1；经 `atomic_write_bytes` tmp+fsync+rename 原子落盘；私有选项下的预算拒绝路径与 `DiskBudgetExceeded` 保留，由定向回归验证）；`get`/`read_range(id, offset, limit)` 读时重验哈希，不符报 `BlobCorrupted`。`read_range` 切片前还校验字节数与元数据的 size 一致，不符报 `InvalidStoredValue`；`release`（下溢报 `RefCountUnderflow`；归零不立即删文件）；`gc()` 删除零引用 blob，并回收 `blobs/` 下与根目录直属的过期临时文件及 `blobs/` 下无元数据孤儿文件。临时文件保留 24 小时；符合 `.tmp-{pid}-{counter}` 命名的文件还需确认写入进程已退出，macOS、Linux 和 Windows 按 PID 判定，存活或状态不明时保留。根目录只回收该规范命名的直属普通文件，`blobs/` 下历史非规范 `.tmp-` 名称仍按原约定回收。`integrity_check()`、`disk_usage()`、`metadata`、`byte_length`、`blob_path`、`database`、`shutdown`。
 - **protected（feature `protected`）**：`ProtectedBlobStore::open(root, resolver: Arc<dyn ProtectedKeyResolver>)`，公开打开入口不限制磁盘预算，保留期固定为 7 天。scope = `BlobScope::new(provider_id, session_id)`。宿主自备 `ProtectedKeyResolver`；`InMemoryKeyResolver` 是 `#[cfg(test)] pub(crate)` 测试替身，不是宿主 API。`put(scope, plaintext) -> PutOutcome { blob_ref, key_version, .. }`：取 scope 当前 `KeyVersion` → PWB1 AEAD 密封 → 三态写入（§4.7）。`get(scope, ref)` 解密返回 `ProtectedBlob`（`expose()` 取明文，Drop 时 `zeroize`）；跨 scope 访问、密钥缺失、文件缺失统一 fail-closed 为 `ProtectedBlobUnavailable`，格式/摘要/AEAD 失败为 `ProtectedBlobCorrupted`（`is_unavailable()`/`is_corrupted()` 判别）。`release`（归零后进入延迟回收窗）、`gc()`、`metadata`、`shutdown`。纯函数 `parse_pwb1_envelope`/`open_pwb1_envelope`/`pwb1_aad` 保持 `pub`，供离线校验与 `tests/pwb1_golden.rs`；预算/保留期选项与 `open_with_options` 为私有实现。
-- **checkpoint（feature `checkpoint`）**：`CheckpointService::open(ArtifactStore)`（恢复 `checkpoint-state-v1.json`，版本不符 fail-closed）。`CheckpointService::new` 为 `#[cfg(test)] pub(crate)`，只给同 crate 测试隔离空状态，生产构建不含该构造器，不得绕过 `open`。`snapshot_before_write(run_id, tool_call_id, roots, relative_path) -> FileSnapshot` 在 roots 内解析路径，读旧内容存 Blob，自动建立 run 条目，状态落盘后才返回成功。同一 key 复用已落盘的快照。`rollback_tool_call`/`rollback_run` 逆序恢复（同一 `atomic_write_bytes`、删新增文件、还原 unix mode）；缺 recorded path 报 `NotFound`，不跳过；`list_changes(run_id)` 同步快照。
+- **checkpoint（feature `checkpoint`）**：`CheckpointService::open(ArtifactStore)`（恢复 `checkpoint-state-v1.json`，版本不符 fail-closed）。`CheckpointService::new` 为 `#[cfg(test)] pub(crate)`，只给同 crate 测试隔离空状态，生产构建不含该构造器，不得绕过 `open`。`snapshot_before_write(run_id, tool_call_id, roots, relative_path) -> FileSnapshot` 在 roots 内解析路径，读旧内容存 Blob，自动建立 run 条目，状态落盘后才返回成功。同一 key 复用已落盘的快照。`rollback_checked(run_id, tool_call_id, validate_target)` 在读取记录路径的状态锁内逐项把相对路径和记录目标交给调用方校验，缺记录时目标为 `None`。校验全部通过后才恢复。缺记录由校验函数报告或由 storage 报 `NotFound`。`rollback_tool_call`/`rollback_run` 供已信任记录目标的调用方使用，同样先检查记录路径是否齐全。`list_changes(run_id)` 返回同步快照。
 
 ### 3.11 client_adapter
 
@@ -206,7 +206,7 @@ R4 公开的 `redact_tool_result_for_persistence(&ToolResult)` 对单个工具�
 1. `snapshot_before_write`：`relative_path` 逐个 root `join` + `canonicalize`，校验落在某 root 内（拒绝绝对路径与 `..` 穿越，`PathEscape`/`UnresolvedPath`）。
 2. 异步锁串行化写入。同一 `run_id + tool_call_id + relative_path` 优先复用已落盘快照。新快照读取当前内容（不存在则记 `existed = false`），通过 `ArtifactStore::put` 保存 pre 内容，再将 `FileSnapshot` 和解析路径写入候选状态。
 3. `atomic_write_bytes` 原子写入 `checkpoint-state-v1.json`（`schema_version = 1`）成功后才发布到内存。写入失败时释放这次取得的 Blob 引用。同键并发调用和失败后的重试均以已持久化状态为准。
-4. `rollback_tool_call`/`rollback_run` 逆序恢复：从 Blob 取回 pre 内容原子写回（恢复 unix mode），`existed = false` 的文件直接删除。现有回滚直接恢复快照，没有冲突检测 gate；`pre_hash` 与 `RunCheckpoint.head` 仍按既有格式持久化。
+4. `rollback_checked` 在同一把状态锁内读取并校验整批路径，保存通过校验的原记录路径。锁外按 tool call 和文件逆序恢复，从 Blob 取回 pre 内容原子写回并恢复 unix mode，或删除 `existed = false` 的文件。`pre_hash` 与 `RunCheckpoint.head` 沿用既有持久化格式。
 
 ## 5. 契约与不变量
 

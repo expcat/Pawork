@@ -8,8 +8,8 @@
 //!
 //! - `snapshot_before_write`：写前把将被改/删文件的当前内容存为 Blob（去重），
 //!   记录 pre 内容 `BlobId` + unix 模式 + 是否存在，挂到该 tool_call 的 change 记录。
-//! - `rollback_tool_call` / `rollback_run`：从 Blob 取回内容，同目录 tmp+sync+rename
-//!   原子写恢复；删除新增文件；按逆序恢复。
+//! - `rollback_checked`：在读取记录路径的锁内校验本次回滚的全部目标，再逆序从 Blob
+//!   恢复记录路径或删除新增文件。恢复写入使用同目录 tmp+sync+rename。
 //! - 路径解析：`roots` 切片逐个 `join(relative_path)` + `canonicalize`，校验在某
 //!   root 内，拒绝 `..` 穿越与绝对路径。
 //!
@@ -294,96 +294,90 @@ impl CheckpointService {
     }
 
     /// 从 Blob 恢复该 call 改过的所有文件，删除新增文件。返回被恢复的快照。
+    /// 需要复核工作区边界的调用方使用 `rollback_checked`。
     pub async fn rollback_tool_call(
         &self,
         run_id: &str,
         tool_call_id: &str,
     ) -> Result<Vec<FileSnapshot>, CheckpointError> {
-        let (mut files, abs_map) = self.load_tool_call(run_id, tool_call_id)?;
-        // 逆序恢复：后改的先还原，避免中间状态污染。
-        files.reverse();
-        let mut restored = Vec::with_capacity(files.len());
-        for snapshot in &files {
-            let absolute = abs_map.get(&snapshot.relative_path).map(PathBuf::as_path);
-            restore_snapshot(&self.store, snapshot, absolute).await?;
-            restored.push(snapshot.clone());
-        }
-        tracing::debug!(
-            tool_call_id = tool_call_id,
-            run_id = run_id,
-            restored = restored.len(),
-            "tool call rolled back"
-        );
-        restored.reverse();
-        Ok(restored)
+        self.rollback_checked(run_id, Some(tool_call_id), |_, _| Ok(()))
+            .await
     }
 
     /// 恢复整个 run（按 tool_call 逆序）。
+    /// 需要复核工作区边界的调用方使用 `rollback_checked`。
     pub async fn rollback_run(&self, run_id: &str) -> Result<Vec<FileSnapshot>, CheckpointError> {
-        let mut tool_call_ids = {
-            let state = guard(&self.state);
-            let run = state.runs.get(run_id).cloned();
-            match run {
-                Some(run) => run
-                    .changes
-                    .iter()
-                    .map(|change| change.tool_call_id.clone())
-                    .collect::<Vec<_>>(),
-                None => return Err(CheckpointError::NotFound(format!("run {run_id}"))),
-            }
-        };
-        tool_call_ids.reverse();
+        self.rollback_checked(run_id, None, |_, _| Ok(())).await
+    }
 
-        let mut all = Vec::new();
-        for tool_call_id in &tool_call_ids {
-            let mut restored = self.rollback_tool_call(run_id, tool_call_id).await?;
-            all.append(&mut restored);
+    /// 恢复指定 call 或整个 run。持有 checkpoint 状态锁时逐项调用校验函数，
+    /// 传入相对路径和记录的写回目标（缺记录时为 None）。任一校验失败即停止恢复。
+    pub async fn rollback_checked(
+        &self,
+        run_id: &str,
+        tool_call_id: Option<&str>,
+        validate_target: impl Fn(&str, Option<&Path>) -> Result<(), CheckpointError>,
+    ) -> Result<Vec<FileSnapshot>, CheckpointError> {
+        let plan = {
+            let state = guard(&self.state);
+            let run = state
+                .runs
+                .get(run_id)
+                .ok_or_else(|| CheckpointError::NotFound(format!("run {run_id}")))?;
+            let changes = match tool_call_id {
+                Some(id) => std::slice::from_ref(
+                    run.changes
+                        .iter()
+                        .find(|change| change.tool_call_id == id)
+                        .ok_or_else(|| {
+                            CheckpointError::NotFound(format!("run {run_id} / tool_call {id}"))
+                        })?,
+                ),
+                None => run.changes.as_slice(),
+            };
+            let paths = state.paths.get(run_id);
+            let mut plan = Vec::with_capacity(changes.len());
+            for change in changes.iter().rev() {
+                let abs_map = paths.and_then(|calls| calls.get(&change.tool_call_id));
+                let mut files = Vec::with_capacity(change.files.len());
+                for snapshot in &change.files {
+                    let target = abs_map
+                        .and_then(|paths| paths.get(&snapshot.relative_path))
+                        .map(PathBuf::as_path);
+                    validate_target(&snapshot.relative_path, target)?;
+                    let target = target.ok_or_else(|| {
+                        CheckpointError::NotFound(format!(
+                            "resolved path for {}",
+                            snapshot.relative_path
+                        ))
+                    })?;
+                    files.push((snapshot.clone(), target.to_path_buf()));
+                }
+                plan.push((change.tool_call_id.clone(), files));
+            }
+            plan
+        };
+
+        let mut restored = Vec::new();
+        for (tool_call_id, files) in plan {
+            for (snapshot, target) in files.iter().rev() {
+                restore_snapshot(&self.store, snapshot, target).await?;
+            }
+            tracing::debug!(
+                tool_call_id = tool_call_id,
+                run_id = run_id,
+                restored = files.len(),
+                "tool call rolled back"
+            );
+            restored.extend(files.into_iter().map(|(snapshot, _)| snapshot));
         }
-        Ok(all)
+        Ok(restored)
     }
 
     /// 同步快照：返回某 run 的 checkpoint 克隆。
     pub fn list_changes(&self, run_id: &str) -> Option<RunCheckpoint> {
         let state = guard(&self.state);
         state.runs.get(run_id).cloned()
-    }
-
-    fn load_tool_call(
-        &self,
-        run_id: &str,
-        tool_call_id: &str,
-    ) -> Result<(Vec<FileSnapshot>, BTreeMap<String, PathBuf>), CheckpointError> {
-        let files = {
-            let state = guard(&self.state);
-            state.runs.get(run_id).and_then(|run| {
-                run.changes
-                    .iter()
-                    .find(|change| change.tool_call_id == tool_call_id)
-                    .map(|change| change.files.clone())
-            })
-        };
-        let files = match files {
-            Some(files) => files,
-            None => {
-                return Err(CheckpointError::NotFound(format!(
-                    "run {run_id} / tool_call {tool_call_id}"
-                )));
-            }
-        };
-        let abs_map = {
-            let state = guard(&self.state);
-            state
-                .paths
-                .get(run_id)
-                .and_then(|calls| calls.get(tool_call_id))
-                .cloned()
-                .ok_or_else(|| {
-                    CheckpointError::NotFound(format!(
-                        "run {run_id} / tool_call {tool_call_id} paths"
-                    ))
-                })?
-        };
-        Ok((files, abs_map))
     }
 
     fn existing_snapshot(
@@ -468,15 +462,8 @@ async fn resolve_within_roots(
 async fn restore_snapshot(
     store: &ArtifactStore,
     snapshot: &FileSnapshot,
-    absolute: Option<&Path>,
+    target: &Path,
 ) -> Result<(), CheckpointError> {
-    let Some(target) = absolute else {
-        return Err(CheckpointError::NotFound(format!(
-            "resolved path for {}",
-            snapshot.relative_path
-        )));
-    };
-
     if snapshot.existed {
         if let Some(blob) = &snapshot.pre_blob {
             let content = store.get(blob).await?;

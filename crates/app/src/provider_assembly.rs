@@ -16,7 +16,7 @@ use pawork_domain::{
     AgentEvent, CancellationToken, CanonicalModelRequest, ContentPart, Message, MessageId,
     MessageRole, ModelDefinition, ModelId, ModelProvider, ProviderError, ProviderErrorKind,
     ProviderEventSink, ProviderId, ProviderStreamEvent, RequestId, ResolvedCredential, RunId,
-    SessionId, TextContent, Timestamp,
+    SessionId, TextContent,
 };
 use pawork_models::{CatalogEntry, ModelRegistry};
 use pawork_providers::ReasoningProtector;
@@ -50,10 +50,7 @@ fn naming_request(
         .take(NAMING_INPUT_MAX_CHARS)
         .collect();
     let mut request = pawork_engine::assemble_request(
-        RequestId::from(format!(
-            "req-naming-{}",
-            Timestamp::now().as_unix_millis()
-        )),
+        RequestId::from(crate::ids::process_unique("req-naming")),
         model,
         vec![
             Message {

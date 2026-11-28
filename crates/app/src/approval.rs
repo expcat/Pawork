@@ -66,7 +66,8 @@ struct PendingAsk {
 #[derive(Default)]
 struct ApprovalState {
     pending: HashMap<String, PendingAsk>,
-    queued: HashMap<String, ApprovalDecision>,
+    /// 相同工具调用 ID 的提前决议按 run 独立保存。
+    queued: HashMap<(RunId, ToolCallId), ApprovalDecision>,
 }
 
 /// `ToolApprove` 对 GUI 宿主的解析结果。
@@ -136,7 +137,9 @@ impl GuiApprovalHost {
             }
             return Ok(ApprovalResolve::Live);
         }
-        state.queued.insert(key, decision);
+        state
+            .queued
+            .insert((run_id.clone(), tool_call_id.clone()), decision);
         Ok(ApprovalResolve::Queued)
     }
 
@@ -190,7 +193,10 @@ impl ApprovalPromptHost for GuiApprovalHost {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // 查 queued 与插 pending 在同一临界区：resolve 若在我们之前
             // 入队，这里立即消费；若之后到达，必走 Live oneshot 唤醒。
-            if let Some(decision) = state.queued.remove(&key) {
+            if let Some(decision) = state
+                .queued
+                .remove(&(ask.run_id.clone(), ask.tool_call_id.clone()))
+            {
                 return decision;
             }
             state.pending.insert(
@@ -534,6 +540,85 @@ mod tests {
         let decision = host.decide(&ask, CancellationToken::new()).await;
         assert_eq!(decision, ApprovalDecision::ApprovedOnce);
         assert!(host.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_decision_is_not_consumed_by_another_run_with_same_call_id() {
+        // 回归：队列项只按 tool_call_id 存放时，非 live run 的 ToolApprove 落盘
+        // 封口后留在内存的旧决策，会被后续同 id 的另一个 run 直接取用而不弹卡片。
+        use std::future::Future;
+        use std::task::Poll;
+
+        let host = GuiApprovalHost::new();
+        let tool_call_id = ToolCallId::from("call-1");
+        let ask = |run_id: &str| ApprovalAsk {
+            run_id: RunId::from(run_id),
+            session_id: Some(pawork_domain::SessionId::from("ses-1")),
+            tool_name: "write_file".into(),
+            tool_call_id: tool_call_id.clone(),
+            relative_path: Some("notes.txt".into()),
+            message: "Approve workspace file write".into(),
+            risk: RiskLevel::Moderate,
+            preview: None,
+        };
+        assert_eq!(
+            host.resolve(
+                &RunId::from("run-a"),
+                &tool_call_id,
+                ApprovalDecision::ApprovedOnce
+            ),
+            Ok(ApprovalResolve::Queued)
+        );
+        let other_ask = ask("run-b");
+        let mut other_run = Box::pin(host.decide(&other_ask, CancellationToken::new()));
+        let first =
+            futures::future::poll_fn(|context| Poll::Ready(other_run.as_mut().poll(context))).await;
+        assert!(first.is_pending(), "另一个 run 不得取用旧决策");
+        assert_eq!(host.pending().len(), 1);
+        drop(other_run);
+        assert_eq!(
+            host.decide(&ask("run-a"), CancellationToken::new()).await,
+            ApprovalDecision::ApprovedOnce
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_decisions_with_same_call_id_are_kept_for_each_run() {
+        use futures::FutureExt;
+
+        let host = GuiApprovalHost::new();
+        let first = ApprovalAsk {
+            run_id: RunId::from("run-a"),
+            session_id: None,
+            tool_name: "write_file".into(),
+            tool_call_id: ToolCallId::from("call-1"),
+            relative_path: None,
+            message: "Approve workspace file write".into(),
+            risk: RiskLevel::Moderate,
+            preview: None,
+        };
+        let second = ApprovalAsk {
+            run_id: RunId::from("run-b"),
+            ..first.clone()
+        };
+        let decisions = [
+            (&first, ApprovalDecision::ApprovedOnce),
+            (&second, ApprovalDecision::Denied),
+        ];
+        for (ask, decision) in &decisions {
+            assert_eq!(
+                host.resolve(&ask.run_id, &ask.tool_call_id, decision.clone()),
+                Ok(ApprovalResolve::Queued)
+            );
+        }
+        for (ask, decision) in decisions {
+            assert_eq!(
+                host.decide(ask, CancellationToken::new()).now_or_never(),
+                Some(decision),
+                "run {} 应立即取到已入队的决议",
+                ask.run_id
+            );
+        }
     }
 
     #[tokio::test]

@@ -475,13 +475,6 @@ impl RunService {
             wait_target_approval,
             native: core.native.clone(),
         };
-        let task_id = match core.tasks_start_agent(&cancel) {
-            Ok(task_id) => Some(task_id),
-            Err(error) => {
-                tracing::warn!(error=%error, "tasks_start_agent failed; run proceeds without task ledger entry");
-                None
-            }
-        };
         let mut usage_log = TaskUsageRecord {
             id: format!("native-{}", run_id.as_str()),
             // 斜线命名空间不能签发为 Gateway client，防止外部 token 读取原生 Run。
@@ -521,6 +514,15 @@ impl RunService {
             .start_task_usage(usage_log.clone())
             .await
             .map_err(|e| AppError::ControlPlane(e.to_string()))?;
+        // 任务登记放在用量日志启动之后：账本写失败会让本轮直接返回错误，
+        // 此前登记的 Running 任务将没有执行体收口，只能等 Host 重启清扫。
+        let task_id = match core.tasks_start_agent(&cancel) {
+            Ok(task_id) => Some(task_id),
+            Err(error) => {
+                tracing::warn!(error=%error, "tasks_start_agent failed; run proceeds without task ledger entry");
+                None
+            }
+        };
         let native_scope = pawork_computer_use::target::Scope::new(
             loop_ctx.workspace_id.as_str(),
             run_id.as_str(),

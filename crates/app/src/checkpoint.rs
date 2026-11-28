@@ -1,11 +1,12 @@
 //! 写前快照、checkpoint 列表与回滚（Blob，绝不 `git reset --hard`）。
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pawork_domain::{AgentEvent, ArtifactId, CancellationToken, CheckpointId, RunId, SessionId};
 use pawork_engine::{LoopEventEmitter, PendingToolInvocation, WriteCheckpoint};
-use pawork_storage::blob::{CheckpointService, FileSnapshot, RunCheckpoint};
+use pawork_storage::blob::{CheckpointError, CheckpointService, FileSnapshot, RunCheckpoint};
+use pawork_workspace::WorkspaceService;
 
 /// 快照失败诊断的用户可见文案；与 protocol 投影的空 message 兜底一致。
 const SNAPSHOT_FAILED_MESSAGE: &str =
@@ -308,15 +309,65 @@ fn resolved_from(summary: &CheckpointSummary) -> ResolvedCheckpoint {
 pub(crate) async fn perform_rollback(
     service: &CheckpointService,
     resolved: &ResolvedCheckpoint,
+    roots: &[PathBuf],
 ) -> Result<Vec<FileSnapshot>, AppError> {
-    let restored = if let Some(tool_call_id) = &resolved.tool_call_id {
-        service
-            .rollback_tool_call(&resolved.run_id, tool_call_id)
-            .await?
-    } else {
-        service.rollback_run(&resolved.run_id).await?
-    };
+    // 登记时已规范化的 root 不能因当前文件系统解析出新位置而扩大授权范围。
+    for root in roots {
+        let canonical = WorkspaceService::canonicalize_root(root)
+            .map_err(|error| CheckpointError::PathEscape(error.to_string()))?;
+        if canonical != *root {
+            return Err(CheckpointError::PathEscape(format!(
+                "registered workspace root changed: {}",
+                root.display()
+            ))
+            .into());
+        }
+    }
+
+    let restored = service
+        .rollback_checked(
+            &resolved.run_id,
+            resolved.tool_call_id.as_deref(),
+            |relative, recorded| validate_rollback_target(roots, relative, recorded),
+        )
+        .await?;
     Ok(restored)
+}
+
+fn validate_rollback_target(
+    roots: &[PathBuf],
+    relative: &str,
+    recorded: Option<&Path>,
+) -> Result<(), CheckpointError> {
+    let recorded = recorded.filter(|path| path.is_absolute()).ok_or_else(|| {
+        CheckpointError::PathEscape(format!("{relative}: missing absolute rollback target"))
+    })?;
+    let expected = pawork_policy::resolve_workspace_path(roots, relative)
+        .map_err(|error| CheckpointError::PathEscape(format!("{relative}: {error}")))?;
+    let actual = pawork_policy::canonicalize_platform(recorded).map_err(|error| {
+        CheckpointError::PathEscape(format!("{relative}: cannot resolve recorded target: {error}"))
+    })?;
+    if actual != expected.absolute {
+        return Err(CheckpointError::PathEscape(format!(
+            "{relative}: recorded rollback target differs from workspace path"
+        )));
+    }
+
+    // 原子写与删除直接操作目录项，末段符号链接的 canonical 目标不能代替它。
+    let (parent, name) = recorded.parent().zip(recorded.file_name()).ok_or_else(|| {
+        CheckpointError::PathEscape(format!("{relative}: recorded target is not a file path"))
+    })?;
+    let parent = pawork_policy::canonicalize_platform(parent).map_err(|error| {
+        CheckpointError::PathEscape(format!(
+            "{relative}: cannot resolve recorded target parent: {error}"
+        ))
+    })?;
+    if parent.join(name) != expected.absolute {
+        return Err(CheckpointError::PathEscape(format!(
+            "{relative}: recorded directory entry differs from workspace path"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) async fn persist_rolled_back(
@@ -336,4 +387,223 @@ pub(crate) async fn persist_rolled_back(
     )
     .await
     .map(|_| ())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use pawork_domain::{AgentEvent, ApprovalDecision, CancellationToken};
+    use pawork_storage::blob::{ArtifactStore, CheckpointError, CheckpointService};
+    use pawork_storage::session::SessionStore;
+    use pawork_testkit::{MockProvider, MockScript};
+
+    use super::{perform_rollback, ResolvedCheckpoint};
+    use crate::testsupport::{user_hello, RecordingEvents};
+    use crate::{AppCore, AppError, ApprovalAsk, ApprovalMode, ApprovalPromptHost};
+
+    struct ApproveWrites;
+
+    #[async_trait]
+    impl ApprovalPromptHost for ApproveWrites {
+        async fn decide(&self, _ask: &ApprovalAsk, _cancel: CancellationToken) -> ApprovalDecision {
+            ApprovalDecision::ApprovedOnce
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_when_registered_root_resolves_elsewhere() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("workspace");
+        let outside = sandbox.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let roots = [pawork_workspace::WorkspaceService::canonicalize_root(&root).unwrap()];
+        let outside_file = outside.join("notes.txt");
+        fs::write(root.join("notes.txt"), "snapshot").unwrap();
+        fs::write(&outside_file, "outside").unwrap();
+
+        let artifacts = ArtifactStore::open(sandbox.path().join("artifacts"))
+            .await
+            .unwrap();
+        let service = CheckpointService::open(artifacts.clone()).await.unwrap();
+        service
+            .snapshot_before_write("run", "call", &roots, "notes.txt")
+            .await
+            .unwrap();
+        fs::rename(&root, sandbox.path().join("moved")).unwrap();
+        symlink(&outside, &root).unwrap();
+
+        let checkpoint = ResolvedCheckpoint {
+            checkpoint_id: pawork_domain::CheckpointId::from("run"),
+            run_id: "run".into(),
+            tool_call_id: Some("call".into()),
+        };
+        let result = perform_rollback(&service, &checkpoint, &roots).await;
+        assert_eq!(fs::read_to_string(outside_file).unwrap(), "outside");
+        assert!(matches!(
+            result,
+            Err(AppError::Checkpoint(CheckpointError::PathEscape(_)))
+        ));
+        artifacts.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_when_policy_and_recorded_target_diverge() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let primary = sandbox.path().join("primary");
+        let fallback = sandbox.path().join("fallback");
+        let outside = sandbox.path().join("outside");
+        let recorded_parent = primary.join("original");
+        let alias = primary.join("alias");
+        let relative = "alias/notes.txt";
+        let fallback_file = fallback.join(relative);
+        let outside_file = outside.join("notes.txt");
+        let safe_file = primary.join("safe.txt");
+        for dir in [&recorded_parent, &fallback.join("alias"), &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&recorded_parent, &alias).unwrap();
+        fs::write(recorded_parent.join("notes.txt"), "snapshot").unwrap();
+        fs::write(&fallback_file, "fallback").unwrap();
+        fs::write(&outside_file, "outside").unwrap();
+        fs::write(&safe_file, "before").unwrap();
+
+        let roots = [primary, fallback];
+        let artifacts = ArtifactStore::open(sandbox.path().join("artifacts")).await.unwrap();
+        let service = CheckpointService::open(artifacts.clone()).await.unwrap();
+        service.snapshot_before_write("run", "first", &roots, relative).await.unwrap();
+        service.snapshot_before_write("run", "last", &roots, "safe.txt").await.unwrap();
+        fs::write(&safe_file, "after").unwrap();
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&outside, &alias).unwrap();
+        fs::rename(&recorded_parent, sandbox.path().join("moved")).unwrap();
+        symlink(&outside, &recorded_parent).unwrap();
+        let current = pawork_policy::resolve_workspace_path(&roots, relative).unwrap();
+        assert_eq!(current.absolute, fallback_file.canonicalize().unwrap());
+
+        let checkpoint = ResolvedCheckpoint {
+            checkpoint_id: pawork_domain::CheckpointId::from("run"),
+            run_id: "run".into(),
+            tool_call_id: None,
+        };
+        let result = perform_rollback(&service, &checkpoint, &roots).await;
+        assert_eq!(fs::read_to_string(outside_file).unwrap(), "outside");
+        assert_eq!(fs::read_to_string(fallback_file).unwrap(), "fallback");
+        assert_eq!(fs::read_to_string(safe_file).unwrap(), "after");
+        assert!(matches!(
+            result,
+            Err(AppError::Checkpoint(CheckpointError::PathEscape(_)))
+        ));
+        artifacts.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_when_parent_dir_now_symlinks_outside_root() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside");
+        let dir = workspace.path().join("dir");
+        std::fs::create_dir(&dir).expect("mkdir");
+        std::fs::write(dir.join("notes.txt"), "original").expect("original");
+        std::fs::write(outside.path().join("notes.txt"), "outside").expect("outside");
+
+        let store_dir = tempfile::tempdir().expect("store");
+        let (store, _) = SessionStore::open(store_dir.path().join("session.db"))
+            .await
+            .expect("store");
+        let provider = MockProvider::sequence(vec![
+            MockScript::new()
+                .tool_call(
+                    "write_file",
+                    serde_json::json!({"path": "dir/notes.txt", "content": "hello-write"}),
+                )
+                .complete_with(pawork_domain::StopReason::ToolUse),
+            MockScript::new().text("wrote notes").complete(),
+        ]);
+        let mut core = AppCore::from_parts(
+            Arc::new(provider),
+            None,
+            pawork_domain::ModelId::from("model-1"),
+            pawork_domain::ProviderId::from("mock"),
+            Some(store),
+        );
+        core.open_checkpoints(store_dir.path().join("artifacts"))
+            .await
+            .expect("artifacts");
+        core.configure_approval(ApprovalMode::AskForWrites, true, Arc::new(ApproveWrites));
+        core.attach_workspace(workspace.path()).expect("attach");
+        let session = core.create_session("rollback").await.expect("create");
+        core.chat_turn(
+            &session,
+            vec![user_hello()],
+            &RecordingEvents::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).expect("written"),
+            "hello-write"
+        );
+        let listed = core.list_checkpoints(&session).await.expect("list");
+        let spec = listed
+            .iter()
+            .find(|item| item.files.iter().any(|file| file == "dir/notes.txt"))
+            .expect("checkpoint")
+            .checkpoint_id
+            .clone();
+
+        // 快照之后父目录被换成指向工作区外的 symlink。
+        let moved = workspace.path().join("dir.moved");
+        std::fs::rename(&dir, &moved).expect("move dir");
+        std::os::unix::fs::symlink(outside.path(), &dir).expect("symlink dir");
+
+        let error = core
+            .rollback(&session, &spec)
+            .await
+            .expect_err("rollback must refuse");
+        assert!(
+            matches!(
+                &error,
+                AppError::Checkpoint(CheckpointError::PathEscape(path))
+                    if path.starts_with("dir/notes.txt")
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("notes.txt")).expect("outside intact"),
+            "outside"
+        );
+        let events = core
+            .store()
+            .expect("store")
+            .replay_events(&session, 1, usize::MAX)
+            .await
+            .expect("replay");
+        assert!(!events.iter().any(|envelope| {
+            matches!(
+                envelope.payload,
+                AgentEvent::CheckpointRolledBack { .. }
+            )
+        }));
+
+        // 目录恢复后同一 checkpoint 仍可回滚，拒绝只针对越界。
+        std::fs::remove_file(&dir).expect("drop symlink");
+        std::fs::rename(&moved, &dir).expect("restore dir");
+        core.rollback(&session, &spec).await.expect("rollback");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).expect("restored"),
+            "original"
+        );
+
+        core.shutdown().await.expect("shutdown");
+    }
 }

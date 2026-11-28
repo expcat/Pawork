@@ -1757,7 +1757,10 @@ impl AppCore {
             .ok_or(AppError::CheckpointStoreNotOpen)?;
         let listed = self.list_checkpoints(session_id).await?;
         let resolved = crate::checkpoint::resolve_spec(&listed, spec)?;
-        let restored = crate::checkpoint::perform_rollback(service, &resolved).await?;
+        // 回滚入口复核路径：快照时的相对路径按会话当前归属 workspace 的 roots
+        // 重新解析（与写前快照取 roots 的来源一致），不安全即拒绝。
+        let roots = self.workspace_for_session_or_unbound(session_id)?.roots;
+        let restored = crate::checkpoint::perform_rollback(service, &resolved, &roots).await?;
         crate::checkpoint::persist_rolled_back(self, session_id, &resolved).await?;
         Ok(RollbackOutcome {
             checkpoint_id: resolved.checkpoint_id.as_str().to_string(),
