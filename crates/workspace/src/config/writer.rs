@@ -482,6 +482,9 @@ pub fn write_model_reasoning(
                 rewritten.push(item);
                 continue;
             }
+            if found {
+                continue;
+            }
             found = true;
             if let Some(entry) = reasoning_entry(
                 item.as_table().cloned().unwrap_or_default(),
@@ -927,7 +930,8 @@ mod tests {
             Some(&["low".to_string(), "medium".to_string(), "high".to_string()]),
         )
         .expect("write reasoning");
-        let table: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut table: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let entry = &table["reasoning"]["models"][0];
         assert_eq!(entry["provider_id"].as_str(), Some("glm-coding"));
         assert_eq!(entry["default_effort"].as_str(), Some("high"));
@@ -942,7 +946,14 @@ mod tests {
             .contains("trust_workspaces = true"));
 
         // 跨 Provider 合并：同 model_id 经另一 Provider 写入时合并为一条，
-        // provider_id 记录最近写入来源。
+        // provider_id 记录最近写入来源。旧配置中的重复条目也一并收敛。
+        let duplicate = table["reasoning"]["models"][0].clone();
+        table["reasoning"]["models"]
+            .as_array_mut()
+            .expect("models")
+            .push(duplicate);
+        std::fs::write(&path, toml::to_string(&table).expect("serialize duplicates"))
+            .expect("seed duplicates");
         write_model_reasoning(&path, "opencode-go", "glm-5.3-flash", Some("medium"), None)
             .expect("merge write from another provider");
         let table: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

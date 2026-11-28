@@ -51,26 +51,33 @@ pub struct DiffPage {
 
 /// 对 diff 文件清单分页。`page` 从 1 起；`page_size == 0` 返回全部。
 pub fn paginate(files: Vec<DiffFile>, page: usize, page_size: usize) -> DiffPage {
-    let total = files.len();
+    let total_files = files.len();
     if page_size == 0 {
         return DiffPage {
             files,
-            total_files: total,
+            total_files,
             page: 1,
             page_size: 0,
         };
     }
     let page = page.max(1);
-    let start = (page - 1) * page_size;
-    let slice: Vec<DiffFile> = if start >= total {
+    let Some(start) = (page - 1).checked_mul(page_size) else {
+        return DiffPage {
+            files: Vec::new(),
+            total_files,
+            page,
+            page_size,
+        };
+    };
+    let slice: Vec<DiffFile> = if start >= total_files {
         Vec::new()
     } else {
-        let end = (start + page_size).min(total);
+        let end = start.saturating_add(page_size).min(total_files);
         files[start..end].to_vec()
     };
     DiffPage {
         files: slice,
-        total_files: total,
+        total_files,
         page,
         page_size,
     }
@@ -125,6 +132,11 @@ impl DiffService {
             let patch = self
                 .run_file_patch(opts, &file.path, cancel.clone())
                 .await?;
+            // A conflicted file can produce a combined diff. Its two-column
+            // prefixes and @@@ headers require a different representation.
+            if patch.starts_with("diff --cc ") || patch.lines().any(|line| line.starts_with("@@@")) {
+                continue;
+            }
             let (hunks, nid) = parse_unified_with_start(&patch, next_id);
             file.hunks = hunks;
             next_id = nid;
@@ -156,7 +168,7 @@ impl DiffService {
         self.git.run(&self.work_dir, &full, cancel).await
     }
 
-    /// `git diff [<opts>] -U<n> -- <path>`：单文件的 unified patch。
+    /// `git diff [<opts>] -U<n> -- ':(literal)<path>'`：单文件 unified patch。
     async fn run_file_patch(
         &self,
         opts: &DiffOptions,
@@ -166,7 +178,8 @@ impl DiffService {
         let args = self.base_args(opts)?;
         let mut full: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         let context = format!("-U{}", opts.context);
-        full.extend_from_slice(&["--no-color", &context, "--", path]);
+        let literal_path = format!(":(literal){path}");
+        full.extend_from_slice(&["--no-color", &context, "--", &literal_path]);
         self.git.run(&self.work_dir, &full, cancel).await
     }
 
@@ -310,10 +323,9 @@ fn is_gitlink(header: &str) -> bool {
 
 /// 用 numstat 输出填充每个文件的 additions/deletions 与 binary 标记。
 fn merge_numstat(files: &mut [DiffFile], numstat: &str) {
-    use std::collections::HashMap;
     // `--numstat -z` 的普通记录是 `add\tdel\tpath\0`；rename/copy
     // 记录把 path 留空，随后依次给出 old/new 两个 NUL 字段。
-    let mut stats: HashMap<String, (u32, u32, bool)> = HashMap::new();
+    let mut stats = Vec::new();
     let mut records = numstat.split('\0');
     while let Some(raw) = records.next() {
         if raw.is_empty() {
@@ -335,15 +347,18 @@ fn merge_numstat(files: &mut [DiffFile], numstat: &str) {
         let binary = added == "-" && del == "-";
         let a: u32 = added.parse().unwrap_or(0);
         let d: u32 = del.parse().unwrap_or(0);
-        stats.insert(path.to_string(), (a, d, binary));
+        stats.push((path.to_string(), (a, d, binary)));
     }
-    for f in files.iter_mut() {
-        if let Some((a, d, bin)) = stats.get(&f.path) {
-            f.additions = *a;
-            f.deletions = *d;
-            f.binary = f.binary || *bin;
-        }
+    let mut stats = stats.into_iter().peekable();
+    for file in files {
+        let Some((_path, (a, d, binary))) = stats.next_if(|(path, _)| path == &file.path) else {
+            continue;
+        };
+        file.additions = a;
+        file.deletions = d;
+        file.binary |= binary;
     }
+    debug_assert!(stats.next().is_none());
 }
 
 #[cfg(test)]
@@ -394,6 +409,79 @@ mod tests {
             commit_range: Some("HEAD".into()),
             ..DiffOptions::default()
         }
+    }
+
+    #[tokio::test]
+    async fn pathspec_metacharacters_select_only_the_literal_file() {
+        let (_dir, repo) = make_repo();
+        std::fs::write(repo.join("q[1].txt"), "literal before\n").expect("literal seed");
+        std::fs::write(repo.join("q1.txt"), "other before\n").expect("other seed");
+        run_git(&repo, &["add", "--", "q[1].txt", "q1.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "literal pathspec"]);
+        std::fs::write(repo.join("q[1].txt"), "literal after\n").expect("literal edit");
+        std::fs::write(repo.join("q1.txt"), "other after\n").expect("other edit");
+
+        let files = DiffService::new(GitRunner::new(), &repo)
+            .diff(&DiffOptions::default(), CancellationToken::new())
+            .await
+            .expect("diff");
+        let file = files
+            .iter()
+            .find(|file| file.path == "q[1].txt")
+            .expect("literal file");
+        let lines: Vec<_> = file
+            .hunks
+            .iter()
+            .flat_map(|hunk| hunk.lines.iter().map(|line| line.text.as_str()))
+            .collect();
+        assert!(lines.contains(&"literal after"), "{lines:?}");
+        assert!(!lines.contains(&"other after"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn conflicted_diff_keeps_ordered_counts_and_skips_combined_hunks() {
+        let (_dir, repo) = make_repo();
+        run_git(&repo, &["checkout", "-q", "-b", "other"]);
+        std::fs::write(repo.join("f.txt"), "other\n").expect("other edit");
+        run_git(&repo, &["add", "f.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "other"]);
+        run_git(&repo, &["checkout", "-q", "-"]);
+        std::fs::write(repo.join("f.txt"), "main\n").expect("main edit");
+        run_git(&repo, &["add", "f.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "main edit"]);
+        let merge = Command::new("git")
+            .args(["merge", "other"])
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("merge");
+        assert!(!merge.status.success(), "fixture must contain a conflict");
+
+        let files = DiffService::new(GitRunner::new(), &repo)
+            .diff(&DiffOptions::default(), CancellationToken::new())
+            .await
+            .expect("conflicted diff");
+        let counts: Vec<_> = files
+            .iter()
+            .map(|file| (file.additions, file.deletions))
+            .collect();
+        assert_eq!(counts, [(0, 0), (4, 0)], "{files:?}");
+        assert!(files.iter().all(|file| file.hunks.is_empty()), "{files:?}");
+    }
+
+    #[test]
+    fn numstat_rename_still_matches_new_path() {
+        let mut files = parse_raw(
+            ":100644 100644 1111111 2222222 R100\0old.txt\0new.txt\0",
+            false,
+        );
+        merge_numstat(&mut files, "1\t1\t\0old.txt\0new.txt\0");
+        assert_eq!(files[0].previous_path.as_deref(), Some("old.txt"));
+        assert_eq!((files[0].additions, files[0].deletions), (1, 1));
     }
 
     #[tokio::test]
@@ -525,6 +613,13 @@ mod tests {
         assert_eq!(page.page, 1);
         let page0 = paginate(vec![mk("a"), mk("b"), mk("c")], 1, 0);
         assert_eq!(page0.files.len(), 3);
+    }
+
+    #[test]
+    fn paginate_overflowing_start_returns_empty_page() {
+        let page = paginate(Vec::new(), usize::MAX, 2);
+        assert!(page.files.is_empty());
+        assert_eq!(page.page, usize::MAX);
     }
 
     #[tokio::test]

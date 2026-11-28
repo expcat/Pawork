@@ -250,7 +250,7 @@ pub(crate) fn detect_files(
     limits: CompatLimits,
     issues: &mut Vec<CompatIssue>,
     summaries: &mut Vec<DetectedSourceSummary>,
-) -> Vec<DetectedFile> {
+) -> (Vec<DetectedFile>, bool) {
     let mut by_path: BTreeMap<String, DetectedFile> = BTreeMap::new();
     let mut total = 0usize;
     let mut capped = false;
@@ -349,16 +349,6 @@ pub(crate) fn detect_files(
         }
     }
 
-    if capped {
-        issues.push(CompatIssue::warning(
-            "scan_total_limit",
-            format!(
-                "total candidate files hard-capped at limit {}",
-                limits.max_total_files
-            ),
-        ));
-    }
-
     summaries.sort();
     summaries.dedup();
 
@@ -369,7 +359,7 @@ pub(crate) fn detect_files(
             .then_with(|| left.primary().cmp(&right.primary()))
             .then_with(|| left.relative_path.cmp(&right.relative_path))
     });
-    files
+    (files, capped)
 }
 
 /// 注册一个候选文件：命中硬上限（total）即记录截断并返回 false，不再写入

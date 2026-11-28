@@ -15,21 +15,21 @@
 | --- | --- | --- |
 | `src/lib.rs` | ~40 | crate 门面：6 个模块声明与公开 re-export（`GitRunner` / `GitService` / `Head` / status 与 diff / worktree 类型）；`validate_position_arg` 不在门面。`FileStatus` 唯一定义在 `status`，`diff::FileStatus` 为同一类型 re-export |
 | `src/error.rs` | ~50 | `GitError` 统一错误枚举（8 个 variant。2026-10 R-05 删除 V2 归档服务的 8 个零构造点遗留；B12 再删除仅由 Stage 构造的 `PatchDoesNotApply`）；`From<pawork_exec::ProcessError>` 归一：Spawn 且 `NotFound`→`GitNotFound`、`KillTimeout`→`Timeout`、其余 Spawn/ProcessTree/Isolation→`Other`、IO 透传 |
-| `src/process.rs` | ~170 | `GitRunner`（默认 `git` 路径、30s 超时、16MB 输出上限）；`pub(crate) validate_position_arg` 注入防护；domain→exec 取消令牌桥接（已取消立即 cancel，否则后台任务等待）；Windows `\\?\` verbatim cwd 经 `dunce` 简化 |
+| `src/process.rs` | ~190 | `GitRunner`（默认 `git` 路径、30s 超时、16MB 输出上限，成功退出但输出截断返回 `GitError::Other`）；`pub(crate) validate_position_arg` 注入防护；domain→exec 取消令牌桥接（已取消立即 cancel，否则后台任务等待）；Windows `\\?\` verbatim cwd 经 `dunce` 简化 |
 | `src/repo.rs` | ~220 | `GitService`：`open`（`rev-parse --show-toplevel` 定位 work tree，失败→`NotARepository`）、`current_head`；`Head::{Branch(name), Detached(sha), Unborn}` |
 | `src/status.rs` | ~320 | `StatusService`：`git status --porcelain=v1 -z --untracked-files=all` 解析为 `FileChange`（X 列 index / Y 列 worktree 双状态 + `untracked` 标记 + rename/copy 原路径）；`FileStatus` 九态状态码映射 |
 | `src/worktree.rs` | ~360 | `WorktreeService`：`list`（`worktree list --porcelain` 解析）/ `add` / `remove` / `prune`；`remove` 先经 `list()` 校验目标为 git 受管 worktree，绝不调用 `std::fs` 递归删除用户数据 |
 | `src/diff/mod.rs` | ~20 | diff 子模块声明与 re-export（`model` / `parser` / `service`）；`FileStatus` 来自 `status` |
 | `src/diff/model.rs` | ~70 | 结构化 diff 数据模型：`DiffFile`（path / previous_path / status:`FileStatus` / staged / binary / additions / deletions / hunks，`changed_lines()`）、`DiffHunk`、`DiffLine`、`HunkId`（全局自增 u64）、`LineKind`（Context / Addition / Deletion） |
 | `src/diff/parser.rs` | ~168 | unified diff 文本状态机解析：`parse_unified` / `parse_unified_with_start`（延续 HunkId 起点）；`@@` 头解析、`\ No newline at end of file` 标记按上一行类型作用到旧侧/新侧（Context 两侧一致）；容忍任意输入不 panic |
-| `src/diff/service.rs` | ~650 | `DiffService`：`diff_summary`（`--raw -z` + `--numstat -z` 按 NUL 记录合并，含多文件与 rename/copy old/new 双路径，工作区视角补 `ls-files --others --exclude-standard -z` 未跟踪文件）、`diff`（逐文件 `-U<n> --no-color -- <path>` 解析 hunks）；`DiffOptions` / `paginate` / `DiffPage`；`--raw` 头解析（状态字母 M/A/D/T/U、R/C 带相似度、mode 160000 gitlink） |
+| `src/diff/service.rs` | ~750 | `DiffService`：`diff_summary`（`--raw -z` + `--numstat -z` 按顺序及路径合并，保留冲突文件重复记录的各自行数，工作区视角补未跟踪文件）、`diff`（逐文件 `-U<n> --no-color -- ':(literal)<path>'` 解析 hunks；combined diff 不当作普通 unified hunk）；`DiffOptions` / `paginate` / `DiffPage`；`--raw` 头解析（状态字母 M/A/D/T/U、R/C 带相似度、mode 160000 gitlink） |
 | `tests/parser_contract.rs` | ~65 | parser golden 契约 + proptest（任意输入不 panic）；夹具在 `tests/golden/*.diff` |
 
 ## 3. 对外 API 面
 
 **命令执行（process）**
 - `GitRunner::new()`：`git` 路径 + 30s 默认超时 + 新建 `ProcessRuntime`；`Clone` 廉价共享。
-- `run(cwd, args, cancel) -> Result<String, GitError>` / `run_with_stderr -> (stdout, stderr)`：输出 lossy UTF-8；非零退出→`GitFailed{code, stderr}`、超时→`Timeout`、取消→`Cancelled`。**不清空环境**（保留用户 git config 与 credential helper）。
+- `run(cwd, args, cancel) -> Result<String, GitError>` / `run_with_stderr -> (stdout, stderr)`：输出 lossy UTF-8；非零退出→`GitFailed{code, stderr}`、超时→`Timeout`、取消→`Cancelled`、成功退出但输出截断→`Other`。**不清空环境**（保留用户 git config 与 credential helper）。
 - `validate_position_arg(name, value)` 为 `pub(crate)`，不经门面 re-export：值以 `-` 开头即 `InvalidPositionArgument{name, value}`。适用于 revision / range / branch 等会被 git 当位置参数解析的值；路径参数不走此校验，改用 `--` 分隔。worktree 与 diff 在包内调用。
 
 **仓库（repo）**
@@ -43,7 +43,7 @@
 
 **Worktree**
 - `WorktreeService::new(&runner, main_work_dir)`；`list(cancel) -> Vec<Worktree>`（porcelain 解析：path / branch / HEAD 等）。
-- `add(path, branch, base, cancel)`：branch/base 走 `validate_position_arg`，路径经 `--` 传递并拒绝 option 形路径（如 `--force`）；成功后重新 `list()` 返回新条目。
+- `add(path, branch, base, cancel)`：branch/base 与路径都走 `validate_position_arg`，拒绝 option 形路径（如 `--force`）；成功后重新 `list()` 返回新条目。
 - `remove(path, force, cancel)`：先 `list()` 验证受管身份（canonical 比较），`force=true` 时加 `--force`；`prune(cancel)` 只清 git 元数据。
 
 **结构化 Diff**
@@ -68,18 +68,18 @@
 
 ## 4. 核心行为与数据流
 
-1. **一次 git 调用**：domain `CancellationToken` 桥接为 exec 令牌（已取消立即 cancel，否则 spawn 后台等待任务、调用结束 abort）→ 构造 `CommandSpec`（cwd 经 `dunce::simplified` 去 Windows verbatim 前缀、timeout=30s、max_output_bytes=16MB、`env_clear=false`）→ `ProcessRuntime::run` → 归一：`timed_out`→`Timeout`；`killed` 且无退出码→`Cancelled`；退出码 0→Ok；其余→`GitFailed{code, stderr}`。
-2. **一次结构化 diff**：`base_args`（`diff` + 可选 range / `--cached` / `-M`）→ `--raw -z` 解析文件清单（`:<oldmode> <newmode> <sha> <sha> <STATUS>\0<path>\0[<origpath>\0]`；R/C 带相似度尾数、mode 160000 标 gitlink）→ `--numstat -z` 按 NUL 记录合并行数与 binary 标记（普通记录内联 path；R/C 空 path 后消费 old/new 两字段并匹配 new path）→ 非 staged 视角追加 `ls-files --others --exclude-standard -z` 未跟踪文件 → （`diff` 入口）逐文件 `git diff -U<n> --no-color -- <path>`，`parse_unified_with_start` 解析 hunks 并延续全局 `HunkId`。binary / gitlink / untracked 不跑文本 hunk（避免把 submodule 工作树当内容解析）。
-3. **status 解析**：`--porcelain=v1 -z` 按 `\0` 分段；每条 `XY PATH`，X→`index_status`、Y→`worktree_status`；`??` 置 `untracked=true`；X 为 R/C 时下一段为原路径存入 `previous_path`。
+1. **一次 git 调用**：domain `CancellationToken` 桥接为 exec 令牌（已取消立即 cancel，否则 spawn 后台等待任务、调用结束 abort）→ 构造 `CommandSpec`（cwd 经 `dunce::simplified` 去 Windows verbatim 前缀、timeout=30s、max_output_bytes=16MB、`env_clear=false`）→ `ProcessRuntime::run` → 归一：`timed_out`→`Timeout`；`killed` 且无退出码→`Cancelled`；退出码 0 且 `truncated=true`→`Other`；完整成功输出→Ok；其余→`GitFailed{code, stderr}`。
+2. **一次结构化 diff**：`base_args`（`diff` + 可选 range / `--cached` / `-M`）→ `--raw -z` 解析文件清单（`:<oldmode> <newmode> <sha> <sha> <STATUS>\0<path>\0[<origpath>\0]`；R/C 带相似度尾数、mode 160000 标 gitlink）→ `--numstat -z` 按顺序与路径合并行数及 binary 标记（普通记录内联 path；R/C 空 path 后消费 old/new 两字段并匹配 new path；同路径多条保留各自统计）→ 非 staged 视角追加 `ls-files --others --exclude-standard -z` 未跟踪文件 → （`diff` 入口）逐文件 `git diff -U<n> --no-color -- ':(literal)<path>'`，普通 unified diff 用 `parse_unified_with_start` 解析并延续全局 `HunkId`，combined diff 留空 hunks。binary / gitlink / untracked 不跑文本 hunk。
+3. **status 解析**：`--porcelain=v1 -z` 按 `\0` 分段；每条 `XY PATH`，X→`index_status`、Y→`worktree_status`；`??` 置 `untracked=true`；任一列为 R/C 时下一段为原路径存入 `previous_path`。
 4. **HEAD 判定**：`symbolic-ref --short HEAD` 与 `rev-parse --verify HEAD`。有分支名且 HEAD 可解析→`Branch`；有分支名但 HEAD 不可解析（新仓库无提交）→`Unborn`；symbolic-ref 失败且 HEAD 可解析→`Detached`。
-5. **worktree 生命周期**：`add` 校验 branch / base / 路径 → `git worktree add [--] <path> …` → 重新 `list()` 定位新条目（找不到→`Other`）；`remove` 先 `list()` 确认路径在受管清单内 → `git worktree remove [--force] <path>`；脏 worktree 无 force 删除失败且数据保留。
+5. **worktree 生命周期**：`add` 校验 branch / base / 路径 → `git worktree add <path> …` → 重新 `list()` 定位新条目（找不到→`Other`）；`remove` 先 `list()` 确认路径在受管清单内 → `git worktree remove [--force] <path>`；脏 worktree 无 force 删除失败且数据保留。
 
 ## 5. 契约与不变量
 
 - **注入防护**：一切来自上层（含模型输出）的 revision / range / branch / worktree 路径若以 `-` 开头一律拒绝（`InvalidPositionArgument`）。diff 与 status 的文件路径放在 `--` 之后。B12 删除了只覆盖已退出 StageService 的「文件名 `--force` 经 `--` stage」回归；仍在的锚点是 `validate_position_arg`、worktree 的 option 形 ref 拒绝，以及 diff 的 option 形 commit range 拒绝。
 - **worktree 删除红线**（ADR-007 延续）：`remove` 只删除经 `list()` 验证的 git 受管 worktree，本 crate 永不执行 `std::fs` 递归删除。
 - **parser 契约**（golden + proptest 锁定）：任意输入不 panic；`\ No newline at end of file` 语义按上一行类型归属旧侧/新侧；`tests/golden/*.diff` 为冻结夹具，先改 golden 再改实现。
-- **资源上限**：单次命令输出 ≤16MB、默认超时 30s，防巨型 diff / log 打爆内存。
+- **资源上限**：单次命令输出 ≤16MB、默认超时 30s，截断输出返回错误，不将不完整输出当完整状态解析。
 - **环境继承**：`GitRunner` 不清空环境变量，git 的用户配置与 credential helper 照常生效——这是行为契约而非疏漏。
 
 ## 6. 依赖关系
@@ -95,11 +95,11 @@
 `tests/parser_contract.rs` 的 golden 覆盖基础 hunk、无末尾换行与 context 两侧标记；十万行 diff 用例检查解析完整性，不设依赖机器负载的耗时断言。
 
 - 内嵌单元测试（各模块 `#[cfg(test)]`，多为真实临时仓库集成测试）：
-  - `process.rs`：option 形位置参数拒绝、相对 cwd 不变、Windows verbatim 简化。
+  - `process.rs`：option 形位置参数拒绝、相对 cwd 不变、Windows verbatim 简化、截断输出拒绝。
   - `repo.rs`：open / `current_head` 三态（Branch / Detached / Unborn）。
   - `status.rs`：porcelain 双列状态、rename 原路径、未跟踪标记。
   - `worktree.rs`：add / list / remove 生命周期、脏 worktree 无 force 删除失败且数据保留、option 形路径与 branch 拒绝。
-  - `diff/service.rs`：diff 清单与 hunks、多文件 NUL numstat 计数、分页、option 形 commit range 拒绝。
+  - `diff/service.rs`：diff 清单与 hunks、字面 pathspec、冲突统计与 combined diff、多文件 NUL numstat 计数、分页与溢出、option 形 commit range 拒绝。
 - `tests/parser_contract.rs`：golden 契约（`tests/golden/basic_hunk.diff` / `no_newline.diff` / `context_no_newline.diff`）+ proptest 任意输入不 panic。
 - 默认验证命令：`cargo test -p pawork-git --offline --lib --tests`（需要系统 git 可用）。
 
@@ -109,4 +109,5 @@
 - **不提供 index 写入**：stage / unstage / discard / hunk / 行级暂存已于 B12 归档。Desktop Changes 仍是只读投影。冻结 `AppCommand::GitStage` 自 API 1.0 存在，但 registry 中 GUI `available=false`、headless 与 ACP 均未开放；gui-server 在进 Host 前拒绝。App 没有处理分支，也不曾调用已删除的 `StageService`。把它改成可用属于 BK-GIT-02，需要双向 wire、Policy、审批/回滚和 Accepted ADR。
 - **`WorktreeService` 不在默认二进制闭包**：仅被 orchestration 的默认关闭 feature `git` 使用。`pawork-app` 以 `default-features = false` 依赖 orchestration。
 - 输出为 lossy UTF-8：非 UTF-8 文件名 / 内容会被替换字符污染而非报错。
+- 合并冲突文件的 combined diff 不映射到普通 `DiffHunk`，其 `hunks` 为空，raw 与 numstat 的文件条目及各自行数仍保留。
 - rename 检测、porcelain 输出细节依赖系统 git 版本行为，本包未固定最低 git 版本。高频 status 复用同一个 `GitRunner` 构造 `StatusService`。

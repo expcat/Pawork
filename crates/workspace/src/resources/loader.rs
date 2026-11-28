@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     agents::load_agents_hierarchy,
-    io::{join_under_root, read_utf8_bounded_within},
+    io::read_utf8_bounded_within,
     profiles::{load_profiles, resolve_profile_references, ProfileResolution},
     AgentsHierarchy, ResourceDiagnosticEntry, ResourceDiagnosticStatus, ResourceDiagnostics,
     ResourceIssue, ResourceKind, ResourceLimits, ResourceLoadError, ResourceLoaderOptions,
@@ -206,9 +206,8 @@ fn load_plain_instructions(
                 relative_path: relative.clone(),
             },
         );
-        let path = join_under_root(root, &relative).unwrap_or_else(|_| root.join(&relative));
         load_instruction_file(
-            &path,
+            &root.join(&relative),
             root,
             &format!("workspace:{root_index}"),
             ResourceInstructionKind::WorkspaceInstructions,
@@ -561,5 +560,45 @@ mod tests {
         ] {
             assert!(!serialized.contains(forbidden));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resource_symlinks_cannot_read_git_contents() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let pawork = workspace.path().join(".pawork");
+        fs::create_dir_all(workspace.path().join(".git/profiles")).expect("git profiles");
+        fs::create_dir_all(pawork.join("profiles")).expect("profiles");
+        fs::create_dir_all(pawork.join("skills/review")).expect("skill");
+        fs::write(workspace.path().join(".git/config"), "git marker").expect("git config");
+        fs::write(
+            workspace.path().join(".git/profiles/private.toml"),
+            "name='private'\ninstructions='git profile'",
+        )
+        .expect("git profile");
+        fs::write(
+            pawork.join("skills/review/manifest.toml"),
+            "id='review'\nversion='1.0.0'",
+        )
+        .expect("manifest");
+        symlink("../../.git/config", pawork.join("instructions.md")).expect("instructions link");
+        symlink("../../.git/config", pawork.join("profiles/private.toml"))
+            .expect("profile link");
+        symlink("../../../.git/config", pawork.join("skills/review/SKILL.md"))
+            .expect("skill link");
+        symlink("../.git/config", workspace.path().join("AGENTS.md")).expect("agents link");
+        let mut request = ResourceRequest::new(
+            WorkspaceId::from("w"),
+            0,
+            WorkspaceRelativePath::new("src/lib.rs").expect("path"),
+        );
+        request.selection.active_skills.insert("review".into());
+        request.selection.profile = Some("private".into());
+        let bundle = loader_for(workspace.path()).load(&request).expect("bundle");
+        assert!(bundle.instructions.is_empty(), "{:?}", bundle.diagnostics);
+        assert!(bundle.skills.skills.is_empty(), "{:?}", bundle.diagnostics);
+        assert!(bundle.diagnostics.issues.len() >= 4, "{:?}", bundle.diagnostics);
     }
 }

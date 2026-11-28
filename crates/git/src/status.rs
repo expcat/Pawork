@@ -114,7 +114,7 @@ fn status_from_code(c: u8) -> FileStatus {
 
 /// 解析 `git status --porcelain=v1 -z` 的 NUL 分隔输出。
 ///
-/// 每条形如 `XY PATH\0`；当 X 为 R/C 时，PATH 后紧跟原始路径：`XY PATH\0ORIG\0`。
+/// 每条形如 `XY PATH\0`；当任一列为 R/C 时，PATH 后紧跟原始路径。
 fn parse_porcelain(output: &str) -> Vec<FileChange> {
     let parts: Vec<&str> = output.split('\0').collect();
     let mut changes = Vec::new();
@@ -130,8 +130,7 @@ fn parse_porcelain(output: &str) -> Vec<FileChange> {
         let x = bytes[0];
         let y = bytes[1];
         let path = entry[3..].to_string();
-        // rename / copy 由 index（X 列）触发，附带原始路径字段。
-        let needs_orig = x == b'R' || x == b'C';
+        let needs_orig = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
         let previous_path = if needs_orig {
             i += 1;
             if i < parts.len() {
@@ -294,19 +293,24 @@ mod tests {
 
     #[test]
     fn parse_porcelain_untracked_and_rename() {
-        // "??" 未跟踪 + "R  y.txt" 重命名附带原始路径。
-        let changes = parse_porcelain("?? b.txt\0R  y.txt\0x.txt\0");
-        assert_eq!(changes.len(), 2);
+        let changes = parse_porcelain("R  y.txt\0x.txt\0 R new.txt\0old.txt\0?? b.txt\0");
+        assert_eq!(changes.len(), 3);
 
-        assert_eq!(changes[0].path, "b.txt");
-        assert!(changes[0].untracked);
-        assert_eq!(changes[0].index_status, FileStatus::Untracked);
-        assert_eq!(changes[0].worktree_status, FileStatus::Untracked);
+        assert_eq!(changes[0].path, "y.txt");
+        assert_eq!(changes[0].index_status, FileStatus::Renamed);
+        assert_eq!(changes[0].worktree_status, FileStatus::Unmodified);
+        assert_eq!(changes[0].previous_path.as_deref(), Some("x.txt"));
+        assert!(!changes[0].untracked);
 
-        assert_eq!(changes[1].path, "y.txt");
-        assert_eq!(changes[1].index_status, FileStatus::Renamed);
-        assert_eq!(changes[1].worktree_status, FileStatus::Unmodified);
-        assert_eq!(changes[1].previous_path.as_deref(), Some("x.txt"));
+        assert_eq!(changes[1].path, "new.txt");
+        assert_eq!(changes[1].index_status, FileStatus::Unmodified);
+        assert_eq!(changes[1].worktree_status, FileStatus::Renamed);
+        assert_eq!(changes[1].previous_path.as_deref(), Some("old.txt"));
         assert!(!changes[1].untracked);
+
+        assert_eq!(changes[2].path, "b.txt");
+        assert!(changes[2].untracked);
+        assert_eq!(changes[2].index_status, FileStatus::Untracked);
+        assert_eq!(changes[2].worktree_status, FileStatus::Untracked);
     }
 }

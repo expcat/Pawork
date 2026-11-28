@@ -15,7 +15,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use super::error::ResourceFileError;
-use super::io::{join_under_root, read_utf8_bounded_within, sorted_children_within};
+use super::io::{read_utf8_bounded_within, sorted_children_within};
 use super::request::{ResourceLimits, ResourceSelection};
 use super::source::{
     ResourceDiagnosticEntry, ResourceDiagnosticStatus, ResourceDiagnostics, ResourceIssue,
@@ -156,10 +156,7 @@ pub(crate) fn load_skills(
     }
 
     for (index, root) in workspace_roots.iter().enumerate() {
-        let skills_dir = match join_under_root(root, &format!("{workspace_resource_dir}/skills")) {
-            Ok(dir) => dir,
-            Err(_) => continue,
-        };
+        let skills_dir = root.join(workspace_resource_dir).join("skills");
         let directories = skill_directories(&skills_dir, root, limits, &mut issues);
         for (name, dir) in directories {
             let relative_path = format!("{workspace_resource_dir}/skills/{name}/manifest.toml");

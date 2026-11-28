@@ -398,6 +398,44 @@ fn total_budget_hard_truncates_detection() {
 }
 
 #[test]
+fn total_budget_is_shared_across_roots() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let claude = tempfile::tempdir().expect("Claude global root");
+    let codex = tempfile::tempdir().expect("Codex global root");
+    std::fs::write(workspace.path().join("CLAUDE.md"), "# workspace\n").expect("write");
+    std::fs::write(claude.path().join("CLAUDE.local.md"), "# Claude\n").expect("write");
+    std::fs::write(codex.path().join("AGENTS.md"), "# Codex\n").expect("write");
+
+    let plan = CompatLoader::new(CompatLimits {
+        max_total_files: 2,
+        ..CompatLimits::default()
+    })
+    .scan(
+        Some(workspace.path()),
+        &[
+            GlobalSource::new(ExternalSource::Codex, codex.path()),
+            GlobalSource::new(ExternalSource::Claude, claude.path()),
+        ],
+        None,
+    )
+    .expect("scan");
+
+    let paths: BTreeSet<_> = plan
+        .items
+        .iter()
+        .map(|item| item.source.relative_path.as_str())
+        .collect();
+    assert_eq!(paths, BTreeSet::from(["CLAUDE.md", "CLAUDE.local.md"]));
+    let cap_messages: Vec<_> = plan
+        .issues
+        .iter()
+        .filter(|issue| issue.code == "scan_total_limit")
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(cap_messages, ["total candidate files hard-capped at limit 2"]);
+}
+
+#[test]
 fn different_selects_export_separately_and_noop_checks_identity() {
     let plan = scan_fixtures();
     let temp = tempfile::tempdir().expect("tempdir");

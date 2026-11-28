@@ -7,8 +7,6 @@
 
 use std::path::{Path, PathBuf};
 
-use pawork_policy::{canonicalize_platform, path_within_root};
-
 use crate::config::ConfigTier;
 
 use super::{
@@ -85,7 +83,6 @@ pub(crate) fn load_agents_hierarchy(
     current_path_kind: CurrentPathKind,
     limits: ResourceLimits,
 ) -> (AgentsHierarchy, Vec<ResourceIssue>) {
-    let canonical_root = canonicalize_platform(root).ok();
     let chain = target_directory_chain(current_path, current_path_kind);
 
     let mut found: Vec<(usize, AgentsDocument)> = Vec::new();
@@ -93,10 +90,8 @@ pub(crate) fn load_agents_hierarchy(
 
     for (depth, directory) in chain.iter().enumerate() {
         let relative = directory.join(AGENTS_FILE_NAME);
-        let absolute = root.join(&relative);
         match load_one(
-            &absolute,
-            canonical_root.as_deref(),
+            root,
             root_index,
             depth,
             &relative,
@@ -141,31 +136,16 @@ fn target_directory_chain(
 }
 
 fn load_one(
-    absolute: &Path,
-    canonical_root: Option<&Path>,
+    root: &Path,
     root_index: usize,
     depth: usize,
     relative: &Path,
     max_file_bytes: u64,
 ) -> Result<Option<AgentsDocument>, ResourceIssue> {
-    // 两侧都必须先 canonicalize：policy 的 `path_within_root` 要求 canonical 输入。
-    // 缺失文件静默跳过该层级；根无法规范化或目标逃出根则 fail-closed 为越界。
-    let canonical_target = match canonicalize_platform(absolute) {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(file_issue(relative, ResourceFileError::Io(error))),
-    };
-
-    let Some(canonical_root) = canonical_root else {
-        return Err(out_of_bounds_issue(relative));
-    };
-    if !path_within_root(&canonical_target, canonical_root) {
-        return Err(out_of_bounds_issue(relative));
-    }
-
-    let body = match io::read_utf8_bounded(&canonical_target, max_file_bytes) {
+    let body = match io::read_utf8_bounded_within(&root.join(relative), root, max_file_bytes) {
         Ok(body) => body,
         Err(ResourceFileError::NotFound) => return Ok(None),
+        Err(ResourceFileError::OutsideRoot) => return Err(out_of_bounds_issue(relative)),
         Err(error) => return Err(file_issue(relative, error)),
     };
 
@@ -216,7 +196,7 @@ fn out_of_bounds_issue(relative: &Path) -> ResourceIssue {
     let relative_key = io::path_key(relative);
     ResourceIssue::error(
         ISSUE_CODE_OUT_OF_BOUNDS,
-        format!("AGENTS.md at '{relative_key}' is a symlink that escapes the workspace root"),
+        format!("AGENTS.md at '{relative_key}' is outside the allowed workspace paths"),
     )
     .for_resource(ResourceKind::AgentsFile, relative_key.clone(), relative_key)
 }

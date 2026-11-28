@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ignore::{gitignore::GitignoreBuilder, WalkBuilder};
+use ignore::WalkBuilder;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use pawork_domain::WorkspaceId;
 use thiserror::Error;
@@ -540,8 +540,35 @@ fn incremental_updates(
     changes: &[PathChange],
 ) -> Result<Vec<(FileKey, Option<IndexedFile>)>, FileIndexError> {
     let mut updates = BTreeMap::new();
+    let excluded = options.excluded_directories.clone();
+    let mut builder = WalkBuilder::new(&workspace.roots[0]);
+    for root in workspace.roots.iter().skip(1) {
+        builder.add(root);
+    }
+    builder
+        .hidden(false)
+        .parents(true)
+        .git_ignore(true)
+        .git_exclude(true)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|kind| kind.is_dir())
+                || !excluded.contains(entry.file_name().to_string_lossy().as_ref())
+        });
+    for ignore_file in options
+        .global_ignore_files
+        .iter()
+        .chain(options.workspace_ignore_files.iter())
+    {
+        if let Some(error) = builder.add_ignore(ignore_file) {
+            return Err(FileIndexError::Ignore(error.to_string()));
+        }
+    }
+    let mut matchers = builder.build_matchers();
     for change in changes {
-        let Some((root_index, root, relative, absolute)) = locate_root(workspace, &change.path)
+        let Some((root_index, _root, relative, absolute)) = locate_root(workspace, &change.path)
         else {
             continue;
         };
@@ -552,7 +579,7 @@ fn incremental_updates(
         let remove = change.kind == ChangeKind::Remove
             || !absolute.is_file()
             || has_excluded_component(&relative, &options.excluded_directories)
-            || is_ignored(root, &absolute, options)?;
+            || matchers[root_index].matched(&relative, false).is_ignore();
         let value = if remove {
             None
         } else {
@@ -598,46 +625,6 @@ fn normalize_event_path(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
-}
-
-fn is_ignored(root: &Path, path: &Path, options: &IndexOptions) -> Result<bool, FileIndexError> {
-    let mut builder = GitignoreBuilder::new(root);
-    for external in options
-        .global_ignore_files
-        .iter()
-        .chain(options.workspace_ignore_files.iter())
-    {
-        if external.is_file() {
-            if let Some(error) = builder.add(external) {
-                return Err(FileIndexError::Ignore(error.to_string()));
-            }
-        }
-    }
-    let mut current = Some(root);
-    let parent = path.parent().unwrap_or(root);
-    while let Some(directory) = current {
-        let ignore_file = directory.join(".gitignore");
-        if ignore_file.is_file() {
-            if let Some(error) = builder.add(ignore_file) {
-                return Err(FileIndexError::Ignore(error.to_string()));
-            }
-        }
-        if directory == parent {
-            break;
-        }
-        current = next_child_on_path(directory, parent);
-    }
-    let matcher = builder
-        .build()
-        .map_err(|error| FileIndexError::Ignore(error.to_string()))?;
-    Ok(matcher.matched_path_or_any_parents(path, false).is_ignore())
-}
-
-fn next_child_on_path<'a>(current: &'a Path, target: &'a Path) -> Option<&'a Path> {
-    target
-        .ancestors()
-        .take_while(|ancestor| *ancestor != current)
-        .last()
 }
 
 fn inspect_file(
@@ -972,6 +959,65 @@ mod tests {
             .is_empty());
         handle.shutdown().await;
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn incremental_updates_follow_full_scan_ignore_rules() {
+        let root = tempfile::tempdir().expect("root");
+        let git = root.path().join(".git");
+        fs::create_dir_all(git.join("info")).expect("git info");
+        fs::write(git.join("info/exclude"), "local.txt\n").expect("local exclude");
+        fs::write(root.path().join(".ignore"), "ignore-tool.txt\n").expect("ignore file");
+        fs::create_dir(root.path().join("nested")).expect("nested");
+        fs::write(root.path().join("nested/.gitignore"), "ignored-dir/\n")
+            .expect("nested ignore");
+        fs::create_dir(root.path().join("nested/ignored-dir")).expect("ignored dir");
+        let workspace = workspace(root.path());
+        let index = FileIndex::new(IndexOptions::default());
+        index.scan_workspace(&workspace).await.expect("initial scan");
+
+        let paths = ["local.txt", "ignore-tool.txt", "nested/ignored-dir/new.rs"];
+        let changes: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let path = root.path().join(path);
+                fs::write(&path, "fn new() {}\n").expect("new file");
+                PathChange {
+                    path,
+                    kind: ChangeKind::Upsert,
+                }
+            })
+            .collect();
+        let snapshot = index.apply_changes(&workspace, &changes).await.expect("incremental");
+        let paths: Vec<_> = snapshot
+            .files
+            .iter()
+            .map(|file| file.key.relative_path.as_str())
+            .collect();
+        assert_eq!(paths, [".ignore", "nested/.gitignore"]);
+
+        let visible = root.path().join("nested/visible.rs");
+        fs::write(&visible, "fn visible() {}\n").expect("visible");
+        let snapshot = index
+            .apply_changes(
+                &workspace,
+                &[PathChange {
+                    path: visible,
+                    kind: ChangeKind::Upsert,
+                }],
+            )
+            .await
+            .expect("visible file");
+        assert!(snapshot
+            .files
+            .iter()
+            .any(|file| file.key.relative_path == "nested/visible.rs"));
+        assert!(!snapshot.files.iter().any(|file| {
+            matches!(
+                file.key.relative_path.as_str(),
+                "local.txt" | "ignore-tool.txt" | "nested/ignored-dir/new.rs"
+            )
+        }));
     }
 
     #[test]

@@ -1,28 +1,25 @@
 use std::{
-    fs::{self, File},
+    fs::{self, OpenOptions},
     io::Read,
     path::{Component, Path, PathBuf},
 };
 
-use pawork_policy::{canonicalize_platform, path_within_root, relative_to_root};
+use pawork_policy::{canonicalize_platform, relative_to_root};
 
-use crate::resolve_relative_path;
+use crate::{resolve_relative_path, WorkspacePathError};
 
 use super::{error::ResourceFileError, source::ResourceIssue};
 
-/// 把工作区相对路径接到 root 上（走 `resolve_relative_path` 词法规则）。
-pub(crate) fn join_under_root(root: &Path, relative: &str) -> Result<PathBuf, ResourceFileError> {
-    let roots = [root.to_path_buf()];
-    resolve_relative_path(&roots, relative)
-        .map(|resolved| resolved.absolute)
-        .map_err(|_| ResourceFileError::OutsideRoot)
-}
+fn read_utf8_bounded(path: &Path, max_file_bytes: u64) -> Result<String, ResourceFileError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
 
-pub(crate) fn read_utf8_bounded(
-    path: &Path,
-    max_file_bytes: u64,
-) -> Result<String, ResourceFileError> {
-    let file = match File::open(path) {
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(ResourceFileError::NotFound)
@@ -97,19 +94,23 @@ pub(crate) fn sorted_children_within(
     sorted_children(&canonical, maximum)
 }
 
-pub(crate) fn canonical_within(path: &Path, root: &Path) -> Result<PathBuf, ResourceFileError> {
+fn canonical_within(path: &Path, root: &Path) -> Result<PathBuf, ResourceFileError> {
     let canonical_root = canonicalize_platform(root).map_err(ResourceFileError::Io)?;
-    let canonical_path = match canonicalize_platform(path) {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ResourceFileError::NotFound)
+    // Directory enumeration returns paths under the canonical root. Other callers
+    // supply the original relative spelling, which policy must check before resolving links.
+    let relative = relative_to_root(path, root)
+        .or_else(|| relative_to_root(path, &canonical_root))
+        .ok_or(ResourceFileError::OutsideRoot)?;
+    let relative = relative.to_str().ok_or(ResourceFileError::OutsideRoot)?;
+    let resolved = resolve_relative_path(&[canonical_root], relative).map_err(|error| match error {
+        WorkspacePathError::NonRegular => ResourceFileError::NotRegularFile,
+        WorkspacePathError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ResourceFileError::NotFound
         }
-        Err(error) => return Err(ResourceFileError::Io(error)),
-    };
-    if !path_within_root(&canonical_path, &canonical_root) {
-        return Err(ResourceFileError::OutsideRoot);
-    }
-    Ok(canonical_path)
+        WorkspacePathError::Io(error) => ResourceFileError::Io(error),
+        _ => ResourceFileError::OutsideRoot,
+    })?;
+    Ok(resolved.absolute)
 }
 
 pub(crate) fn path_key(path: &Path) -> String {
@@ -207,6 +208,27 @@ mod tests {
         assert!(matches!(
             read_utf8_bounded_within(&root.path().join("linked"), root.path(), 1024),
             Err(ResourceFileError::OutsideRoot)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reader_rejects_git_target_and_non_regular_file() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let root = tempfile::tempdir().expect("root");
+        fs::create_dir(root.path().join(".git")).expect("git dir");
+        fs::write(root.path().join(".git/config"), "private").expect("git config");
+        symlink(".git/config", root.path().join("linked")).expect("symlink");
+        assert!(matches!(
+            read_utf8_bounded_within(&root.path().join("linked"), root.path(), 1024),
+            Err(ResourceFileError::OutsideRoot)
+        ));
+        let socket = root.path().join("socket");
+        let _listener = UnixListener::bind(&socket).expect("socket");
+        assert!(matches!(
+            read_utf8_bounded_within(&socket, root.path(), 1024),
+            Err(ResourceFileError::NotRegularFile)
         ));
     }
 

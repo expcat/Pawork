@@ -22,10 +22,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    io::{
-        join_under_root, path_key, read_utf8_bounded_within, sorted_children_within,
-        workspace_relative_key,
-    },
+    io::{path_key, read_utf8_bounded_within, sorted_children_within, workspace_relative_key},
     skills::SkillResolution,
     ResourceDiagnosticEntry, ResourceDiagnosticStatus, ResourceDiagnostics, ResourceIssue,
     ResourceKind, ResourceLimits, ResourceOrigin, ResourceProvenance, ResourceSelection,
@@ -326,12 +323,8 @@ pub(crate) fn load_profiles(
         );
     }
     for (root_index, root) in workspace_roots.iter().enumerate() {
-        let directory = match join_under_root(root, &format!("{workspace_resource_dir}/profiles")) {
-            Ok(directory) => directory,
-            Err(_) => root.join(workspace_resource_dir).join("profiles"),
-        };
         load_directory(
-            &directory,
+            &root.join(workspace_resource_dir).join("profiles"),
             root,
             ConfigTier::Workspace,
             Some(root_index),

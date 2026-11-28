@@ -70,6 +70,8 @@ impl CompatLoader {
         let mut summaries = Vec::new();
         let mut outcomes: Vec<ParseOutcome> = Vec::new();
         let mut chain: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut remaining_limits = self.limits;
+        let mut capped = false;
 
         let workspace_scope = match workspace_id {
             Some(id) => HookScope::Workspace {
@@ -79,7 +81,10 @@ impl CompatLoader {
         };
 
         if let Some(root) = workspace_root {
-            let files = detect_files(Some(root), &[], self.limits, &mut issues, &mut summaries);
+            let (files, root_capped) =
+                detect_files(Some(root), &[], remaining_limits, &mut issues, &mut summaries);
+            remaining_limits.max_total_files -= files.len();
+            capped |= root_capped;
             self.load_root(
                 root,
                 files,
@@ -98,7 +103,10 @@ impl CompatLoader {
         });
         for global in ordered {
             let specs = [(global.source, global.root.clone())];
-            let files = detect_files(None, &specs, self.limits, &mut issues, &mut summaries);
+            let (files, root_capped) =
+                detect_files(None, &specs, remaining_limits, &mut issues, &mut summaries);
+            remaining_limits.max_total_files -= files.len();
+            capped |= root_capped;
             self.load_root(
                 &global.root,
                 files,
@@ -107,6 +115,16 @@ impl CompatLoader {
                 &mut outcomes,
                 &mut chain,
             );
+        }
+
+        if capped {
+            issues.push(CompatIssue::warning(
+                "scan_total_limit",
+                format!(
+                    "total candidate files hard-capped at limit {}",
+                    self.limits.max_total_files
+                ),
+            ));
         }
 
         let mut items = Vec::new();

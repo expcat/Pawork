@@ -77,7 +77,7 @@ impl GitRunner {
     /// 在 `cwd` 下执行 `git <args>`，stdout 以 lossy UTF-8 返回。
     ///
     /// 非零退出 → [`GitError::GitFailed`]；超时 → [`GitError::Timeout`]；
-    /// cancel → [`GitError::Cancelled`]。
+    /// cancel → [`GitError::Cancelled`]；成功退出但输出截断 → [`GitError::Other`]。
     pub async fn run(
         &self,
         cwd: &Path,
@@ -109,17 +109,18 @@ impl GitRunner {
             handle.abort();
         }
         let output = result?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
         if output.timed_out {
             return Err(GitError::Timeout);
         }
         if output.killed && output.exit_code.is_none() {
             return Err(GitError::Cancelled);
         }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         match output.exit_code {
-            Some(0) => Ok((stdout, stderr)),
+            Some(0) if output.truncated => Err(GitError::Other(format!(
+                "git output exceeded the {MAX_OUTPUT_BYTES}-byte limit"
+            ))),
+            Some(0) => Ok((String::from_utf8_lossy(&output.stdout).into_owned(), stderr)),
             code => Err(GitError::GitFailed { code, stderr }),
         }
     }
@@ -138,6 +139,31 @@ impl Default for GitRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_truncated_output_from_successful_git_process() {
+        let dir = tempfile::tempdir().expect("repo dir");
+        let root = dir.path();
+        let runner = GitRunner::new();
+        let cancel = CancellationToken::new();
+        runner
+            .run(root, &["init", "-q"], cancel.clone())
+            .await
+            .expect("init");
+        std::fs::File::create(root.join("large"))
+            .expect("file")
+            .set_len(MAX_OUTPUT_BYTES + 1)
+            .expect("set len");
+        let oid = runner
+            .run(root, &["hash-object", "-w", "--", "large"], cancel.clone())
+            .await
+            .expect("hash object");
+        let error = runner
+            .run(root, &["cat-file", "blob", oid.trim()], cancel)
+            .await
+            .expect_err("truncated Git output must be rejected");
+        assert!(matches!(error, GitError::Other(message) if message.contains("output exceeded")));
+    }
 
     #[test]
     fn rejects_option_like_position_arguments() {

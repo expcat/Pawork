@@ -46,7 +46,7 @@
 | `src/resources/request.rs` | ~170 | `WorkspaceRelativePath`（构造与 serde 反序列化两处同样拒绝绝对路径 / `..`）；`CurrentPathKind::{Directory, File}`；`ResourceRequest{workspace_id, root_index, current_path, current_path_kind, selection}`；`ResourceSelection`（active/disabled skills、profile、session/run instructions）；`ResourceLimits`（单文件字节 / 每类发现数）；`ResourceLoaderOptions` |
 | `src/resources/error.rs` | ~50 | `ResourceLoadError`：workspace 服务失败 / workspace 不存在 / root_index 越界 / `InvalidRelativePath`；文件级错误（缺失 / 超限 / 非 UTF-8 / 越界）由 crate-private `ResourceFileError` 承载并隔离为诊断 |
 | `src/resources/source.rs` | ~200 | 溯源与诊断：`ResourceKind` 四类（Instructions / AgentsFile / Skill / AgentProfile）；`ResourceOrigin`（Global / Workspace / Session / Run，不暴露宿主绝对路径）；`ResourceProvenance{tier, source_key, origin}`；`ResourceDiagnostics`（`sort_deterministically`）、`ResourceIssue`（warning/error 构造器 + `for_resource`）、`ResourceDiagnosticStatus` / `ResourceDiagnosticEntry` |
-| `src/resources/io.rs` | ~260 | 安全 IO：`join_under_root`、crate-private `canonical_within`（两侧先 `pawork_policy::canonicalize_platform`，再 `path_within_root`）、`read_utf8_bounded` / `read_utf8_bounded_within`、`workspace_relative_key`（`relative_to_root`）、`is_safe_relative_reference`。不再自写 canonicalize / within-root。 |
+| `src/resources/io.rs` | ~300 | 安全 IO：`canonical_within` 复用 `resolve_relative_path` 校验相对路径及 canonical 目标；`read_utf8_bounded_within` 经该入口读取，Unix 以 `O_NOFOLLOW | O_NONBLOCK` 打开后核对 fd 类型；目录枚举与文件读取都拒绝越界、`.git`、symlink 逃逸及非普通文件。`workspace_relative_key`（`relative_to_root`）、`is_safe_relative_reference`。 |
 | `src/resources/agents.rs` | ~490 | `AGENTS.md` 层级发现：root → `current_path` 每层目录收集，按深度排序；`AgentsDocument`（`relative_path()`）/ `AgentsHierarchy`（`from_documents` / `documents` / `len` / `nearest`）；symlink 逃逸与损坏文件隔离为诊断 |
 | `src/resources/skills.rs` | ~1560 | Skill 装载：`manifest.toml` + 同目录 `SKILL.md` body；`SkillManifest`（id / version / description / parameters / dependencies / conflicts / scripts / assets / permissions）；`SkillParameter` / `SkillScript` / `SkillDependency`；激活集解析：BFS 依赖遍历、semver 兼容检查、循环与显式冲突检测；`LoadedSkill` / `SkillResolution`。运行时只把 `SKILL.md` 正文注入指令 |
 | `src/resources/profiles.rs` | ~1900 | Agent Profile 装载：磁盘 v1（instructions + 默认 provider/model）自动迁 v2（`pawork_domain::AgentProfileV2`）、同名冲突与明文 Secret 检测、tool 规则一致性校验；`enabled = true` 且文件未自标不可用的 memory 一律标 `Unavailable`；`resolve_profile_references` 在 bundle 内解析 profile→skill 引用（`agent_profile_ref_id_invalid` / `ref_version_invalid` / `ref_duplicate` 三类诊断）。`LoadedAgentProfileV2` / `InstructionLayer` / `ResolvedInstructions` 为 `pub(crate)`，供注入与测试断言；无对外 v1 视图 |
@@ -145,7 +145,7 @@ ADR-053（OPT-1）：schema 新增 `approval_mode: Option<pawork_policy::Approva
 - 条目 id 命名：`instructions:<path>` / `skill:<id>` / `agent:<name>` / `mcp:<server>` / `hook:<event>:<group>:<index>` / `permission:<list>:<tool>` / `permission:global`。
 - 无 feature 门控；全部 API 常驻。
 
-**技能录制写入**：`resources/recording.rs` 导出 `write_skill_recording(roots, name, description, content)`，创建 `.pawork/skills/<name>/SKILL.md` 和现行 `manifest.toml`，返回相对路径。名称校验、既有路径裁决后，Unix 使用持有目录 fd 的 mkdirat/openat + NOFOLLOW/EXCL，新文件 0600、逐文件 sync、manifest 最后写入；已有目录拒绝覆盖。非 Unix 尚无等价安全写入原语，明确返回 `io::ErrorKind::Unsupported`，不回退存在竞态的路径拼接写入。ENV-06 已明确选择维持该边界，未修改 workspace 写入实现，也不表示 Windows 或其它非 Unix 已支持或已原生验收。生产只由鉴权本机 GUI 的 Host 保存命令调用；凭据内容检查在 app。Unix 正常产物由既有 ResourceLoader 读取，app 定向回归覆盖可加载与 symlink/Secret 拒绝；非 Unix 的固定 Host 提示与零产物断言另在其平台分支，本轮 macOS 未编译或执行该分支。
+**技能录制写入**：`resources/recording.rs` 导出 `write_skill_recording(roots, name, description, content)`，创建 `.pawork/skills/<name>/SKILL.md` 和现行 `manifest.toml`，返回相对路径。名称校验、既有路径裁决后，Unix 使用持有目录 fd 的 mkdirat/openat + NOFOLLOW/EXCL，新文件 0600、逐文件 sync、manifest 最后写入；任一写入或同步失败时清理本次新建文件和技能目录，允许同名重试；已有目录拒绝覆盖。非 Unix 尚无等价安全写入原语，明确返回 `io::ErrorKind::Unsupported`，不回退存在竞态的路径拼接写入。ENV-06 已明确选择维持该边界，未修改 workspace 写入实现，也不表示 Windows 或其它非 Unix 已支持或已原生验收。生产只由鉴权本机 GUI 的 Host 保存命令调用；凭据内容检查在 app。Unix 正常产物由既有 ResourceLoader 读取，app 定向回归覆盖可加载与 symlink/Secret 拒绝；非 Unix 的固定 Host 提示与零产物断言另在其平台分支，本轮 macOS 未编译或执行该分支。
 
 ## 4. 核心行为与数据流
 
@@ -158,7 +158,7 @@ ADR-053（OPT-1）：schema 新增 `approval_mode: Option<pawork_policy::Approva
    5. 对**所有非 Builtin/Global 层**执行 `strip_untrusted_layer`：剥顶层 `approval_mode` / `workspace_trust` / `trust_workspaces`、顶层 `proxy_url`、顶层 `vision_provider`/`vision_model`/`search_provider`/`search_model`（ADR-055 D5：全局角色偏好不得被仓库层覆盖）、`providers[].base_url` 与 `use_proxy`（无条件剥字段、不删数组项；ADR-052：非 Global 层不得覆盖代理行为）、`providers[].disabled_models`（ADR-055 D1）、`mcp.servers.*.trusted` / `auto_start`（保留 transport/command/url），每项产生对应 `ConfigWarning`；
    6. 剥离后逐一校验文件层 schema（失败保留来源路径），再按 `(tier, source_key)` 排序后 `merge_json` 依次合并：对象按键递归、标量与数组整体替换；同层多来源按 source_key 升序，结果与文件加入顺序无关；
    7. 终值反序列化为 `PaworkConfig` 前再过 `sanitize_secrets`（剥根级与 `providers[].api_key`）。
-3. **resources 加载与注入顺序**：`load` 依次执行——校验 `workspace_resource_dir` 与 `current_path` → `WorkspaceService::get` 取根（`root_index` 越界报错）→ 扫描 `AGENTS.md` 层级（root 至 `current_path` 所在目录逐层收集，深度升序，`nearest()` 为最深）→ 装载 skills（全局目录 + workspace 资源目录发现 → 激活集视图）→ 装载 profiles（v1/v2 解析、迁移、校验、memory 标注）→ `resolve_profile_references` 解析 profile→skill 引用 → 汇总 `instructions` 并按 `ResourceInstructionKind::priority()` 升序注入（编号留空供演进）。所有文件读取经 `io.rs` canonical-within + 大小 + UTF-8 校验。注入优先级：
+3. **resources 加载与注入顺序**：`load` 依次执行——校验 `workspace_resource_dir` 与 `current_path` → `WorkspaceService::get` 取根（`root_index` 越界报错）→ 扫描 `AGENTS.md` 层级（root 至 `current_path` 所在目录逐层收集，深度升序，`nearest()` 为最深）→ 装载 skills（全局目录 + workspace 资源目录发现 → 激活集视图）→ 装载 profiles（v1/v2 解析、迁移、校验、memory 标注）→ `resolve_profile_references` 解析 profile→skill 引用 → 汇总 `instructions` 并按 `ResourceInstructionKind::priority()` 升序注入（编号留空供演进）。工作区文件读取统一经 `io.rs` 调 policy 路径内核，覆盖 canonical 目标中的 `.git`，大小与 UTF-8 校验不变。注入优先级：
 
    | kind | priority | 内容来源 |
    | --- | --- | --- |
@@ -174,7 +174,7 @@ ADR-053（OPT-1）：schema 新增 `approval_mode: Option<pawork_policy::Approva
 5. **profiles 装载与 v1→v2 迁移**：全局目录与 workspace 资源目录发现 profile 文件 → 按 schema 判定 v1（instructions + 默认 provider/model）或 v2（`AgentProfileV2` 全维度）→ v1 自动迁移为 v2 → 校验：同名冲突、明文 Secret 检测（含 token 形字面量）、tool 规则一致性（allowed 与 denied 交集）、`memory.enabled = true` 且文件未自标不可用时标 `Unavailable` 并 warning → 按 `selection.profile` 注入 prompt（system 与 instructions 拼接）→ `resolve_profile_references` 对 profile 声明的 skill 引用做 id / semver / 重复三类校验并挂诊断。磁盘 TOML 仍是 `deny_unknown_fields`。profile 明文扫描阈值与 storage `find_secret` 不同（本包 `sk-` 尾长 ≥ 8，另认 PEM `PRIVATE KEY` 与 `eyJ` JWT 形），两套扫描器服务不同拒绝面，不应合并。
 6. **session_scan 发现规则**：根目录 Claude=`~/.claude/projects`、Codex=`~/.codex/sessions`（`from_home` 可注入测试根）；递归受 `max_scan_depth` / `max_total_files` / `max_dir_entries` 限制；symlink 一律跳过；Claude 匹配 `*.jsonl` 但**排除 `agent-*.jsonl`**（subagent sidecar，避免把子代理会话当独立会话导入）；Codex 匹配 `rollout-*.jsonl`。只返回路径与元数据，不读内容。
 7. **import scan → dry-run → export_plan**：
-   1. `detect_files` 对 workspace 根与显式 `GlobalSource`（按 source→root 排序保证确定性）做静态候选 + glob 探测，限额截断记 `CompatIssue`；
+   1. `detect_files` 对 workspace 根及显式 `GlobalSource` 做静态候选和 glob 探测。一次 `scan` 共用 `max_total_files`，先计 workspace，再按 source→root 顺序计全局来源。超出总额时记录一条 `scan_total_limit`；
    2. 每个候选经 `read_utf8_bounded`（no-follow）读取，`tier:relative_path` 头 + 内容一起累入 FNV-64 内容链；
    3. `parse_content` 按 `SourceFileKind` 分派（映射矩阵如下）；未知键只记键名（`unknown_key` / `*_key_unmapped`）绝不复制值；
    4. Secret 处理：`${VAR}` / `$VAR` 插值→`SecretRef` + `CredentialReference`；非空字面量→丢弃值、记 `PendingCredential` + `plaintext_secret_rejected`；
@@ -196,7 +196,7 @@ ADR-053（OPT-1）：schema 新增 `approval_mode: Option<pawork_policy::Approva
    | `AgentMarkdown` | `.claude/agents/*.md` | AgentProfile | frontmatter name/description/model/tools + body 为 system；`!x`/`-x` 前缀工具进 denied 且 deny 优先 |
    | `AgentsJson` | `.codex/agents.json` | AgentProfile | `agents.*` 对象逐条构建 `AgentProfileV2`；`hooks` 键触发 requires_review 且不导入 |
    | `PiSettings` | `.pi/settings.json` | Instructions + McpServer | `instructions` 字符串 + `mcpServers`/`mcp` 两键；hooks 记 `hooks_not_imported` |
-8. **file_index 扫描与看护**：全量扫描在 `spawn_blocking` 中用 `ignore::WalkBuilder`（全局 ignore 文件 → workspace ignore 文件 → 内置排除目录）遍历各 root，前 8KB 探测二进制、记录 size / mtime / 语言标签；写回前做 generation CAS——扫描期间代次已变则丢弃本次结果，否则整体替换并 `generation+1`（失败保留旧代）。`notify` 事件经有界 mpsc 通道进入去抖循环，窗口收口后批量 `apply_changes`；watcher 错误与通道丢弃事件计入观测面（`errors` / `errors_truncated` / `dropped_events`）。
+8. **file_index 扫描与看护**：全量扫描在 `spawn_blocking` 中用 `ignore::WalkBuilder`（全局 ignore 文件 → workspace ignore 文件 → 内置排除目录）遍历各 root，前 8KB 探测二进制、记录 size / mtime / 语言标签；写回前做 generation CAS——扫描期间代次已变则丢弃本次结果，否则整体替换并 `generation+1`（失败保留旧代）。`notify` 事件经有界 mpsc 通道进入去抖循环，窗口收口后批量 `apply_changes`；增量匹配使用同一 `WalkBuilder` 构造的 `build_matchers`，覆盖父目录、`.ignore`、`.git/info/exclude` 与全局 ignore，跟全量扫描一致。watcher 错误与通道丢弃事件计入观测面（`errors` / `errors_truncated` / `dropped_events`）。
 
 强类型 `PaworkConfig::merge_with` 与配置优先级保持一致：高层非空 `naming_provider` / `naming_model` 分别覆盖低层值，缺省字段保留低层值。
 
@@ -237,7 +237,7 @@ ADR-053（OPT-1）：schema 新增 `approval_mode: Option<pawork_policy::Approva
   - Session / Run 一等 API：`with_session` / `with_run` 逐层覆盖 Profile。
   - **安全红线**：`api_key` 剥离且 `Debug` 全文无泄漏；workspace 层 `proxy_url` / `providers[].base_url` / `providers[].use_proxy` / `providers[].disabled_models` / vision/search 角色四键 / `mcp trusted+auto_start` / `trust_workspaces` 全部剥离并告警、provenance 中该层值已净化。
   - 错误与定位：解析 / schema 错误带路径、`locate_workspace_config` 就近查找、缺失文件不致命、加入顺序无关的确定性、macOS 配置目录快照（`dev/pawork/pawork`）。
-- `tests/smoke.rs`（15 用例，基于 `fixtures/` 五源夹具）：
+- `tests/smoke.rs`（16 用例，基于 `fixtures/` 五源夹具）：
   - 五来源六类别全部产出 Imported 条目；导入 hook `enabled=false` + `requires_review` 断言。
   - **明文 Secret 零泄漏**：计划序列化全文断言不含夹具中的假 token；`${VAR}`→`SecretRef`、字面量→`PendingCredential` 占位。
   - 冲突裁决：同 tier 按 source rank（Codex 胜 Claude）、跨 tier 按 priority（workspace 胜 global），败者带 `conflict_loser`；胜者仍 `requires_review`。
@@ -257,5 +257,5 @@ ADR-053（OPT-1）：schema 新增 `approval_mode: Option<pawork_policy::Approva
 - `session_scan` 只发现文件不解析内容；会话内容解析与入库在上层 import 流程。
 - 文件索引的二进制判定基于前 8KB 含 NUL 探测，可能误判无 NUL 的二进制格式为文本。
 - `import/parse.rs` 对外部格式做宽松兼容（未知键记名不复制值），外部工具 schema 演进会产生新的 `unknown_key` 告警，属预期行为而非缺陷。
-- `resources` 与 `import` 仍分两套 IO 错误类型与上限（`resources/io.rs` 委托 policy canonicalize；`import/io.rs` 自管 no-follow 读）。根无法 canonicalize 时 AGENTS.md 加载 fail-closed 为 OutsideRoot，不在无 within-root 检查时读文件。
+- `resources` 与 `import` 仍分两套 IO 错误类型与上限（`resources/io.rs` 经 policy 路径内核与 Unix no-follow 读取；`import/io.rs` 自管逐级 no-follow 读）。根无法 canonicalize 时资源加载失败，不在无路径检查时读文件。
 - import 的 `ImportCategory::UserHook` / `CompatPayload::UserHook` 是现行 compatibility 计划内容，继续保持禁用与待 review 语义，不代表 resources 加载器或 hook 运行时已经激活。
