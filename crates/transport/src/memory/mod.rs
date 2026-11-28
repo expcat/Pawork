@@ -168,8 +168,11 @@ impl GuiListener for MemoryListener {
     }
 
     async fn close(&self) -> Result<(), TransportError> {
-        self.closed.store(true, Ordering::Release);
-        lock(&self.registry).remove(&self.channel);
+        // 与 bind 串行化，只有首次 close 才移除自己的注册。
+        let mut registry = lock(&self.registry);
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            registry.remove(&self.channel);
+        }
         Ok(())
     }
 }
@@ -390,6 +393,18 @@ mod tests {
         };
         assert_eq!(error.kind, TransportErrorKind::ConnectionFailed);
         server.close().await.expect("server close");
+
+        let rebound = transport
+            .bind(memory_endpoint("close"))
+            .await
+            .expect("rebind channel");
+        listener.close().await.expect("repeated close");
+        let client = transport
+            .connect(memory_endpoint("close"), options(1024))
+            .await
+            .expect("rebound listener remains registered");
+        client.close().await.expect("client close");
+        rebound.close().await.expect("rebound listener close");
     }
 
     #[tokio::test]

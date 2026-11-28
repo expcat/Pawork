@@ -59,7 +59,7 @@
 
 **进程内通道（`memory/mod.rs`）**
 
-6. `MemoryTransport` 内部是 `channel 名 → listener 入站队列` 的注册表；`connect` 构造两条 `mpsc` 无界通道组成连接对，把服务端一半推给 listener，`accept` 弹出即完成"握手"。帧上限仍按 `max_frame_bytes` 校验，保证测试与线上行为一致。
+6. `MemoryTransport` 内部是 `channel 名 → listener 入站队列` 的注册表；`connect` 构造两条 `mpsc` 无界通道组成连接对，把服务端一半推给 listener，`accept` 弹出即完成"握手"。帧上限仍按 `max_frame_bytes` 校验，保证测试与线上行为一致。`MemoryListener::close()` 只在首次关闭时移除自身的注册。
 
 ## 5. 契约与不变量
 

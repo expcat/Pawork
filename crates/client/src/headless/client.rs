@@ -316,13 +316,13 @@ impl PaworkClient {
             return Err(SdkError::Closed("client is closed".into()));
         }
         let (tx, rx) = oneshot::channel();
+        let line = pawork_protocol::headless::translate::encode_request(&request)
+            .map_err(|error| SdkError::from_error_frame(error.kind, error.message))?;
         self.router
             .lock()
             .await
             .pending
             .insert(request_id.clone(), tx);
-        let line = pawork_protocol::headless::translate::encode_request(&request)
-            .map_err(|error| SdkError::from_error_frame(error.kind, error.message))?;
         let result = self.transport.write_line(&line).await;
         if let Err(error) = result {
             self.router.lock().await.pending.remove(&request_id);
@@ -493,12 +493,9 @@ impl PaworkClient {
 
     /// 取消订阅（等价 drop 订阅句柄）。
     pub async fn unsubscribe(&self, stream: EventStream) -> usize {
-        let label = stream_label(&stream);
         let mut router = self.router.lock().await;
         let before = router.subscriptions.len();
-        router
-            .subscriptions
-            .retain(|key, _| !key.starts_with(&label));
+        router.subscriptions.retain(|_, slot| slot.stream != stream);
         before - router.subscriptions.len()
     }
 

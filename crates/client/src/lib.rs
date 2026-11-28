@@ -247,7 +247,7 @@ pub struct GuiClient {
     info: Arc<SessionInfo>,
     initial_snapshot: Arc<Mutex<Option<Snapshot>>>,
     /// 等待后续操作消费的帧（当前请求不匹配的帧先缓存，事件帧由此投递）。
-    inbox: Arc<AsyncMutex<VecDeque<ServerFrame>>>,
+    inbox: Arc<Mutex<VecDeque<ServerFrame>>>,
     /// 单连接只允许一个任务读传输层。事件泵与 command/snapshot 并发
     /// `receive` 会把对端响应拆丢；锁内先按调用方类型查 inbox。
     io: Arc<AsyncMutex<()>>,
@@ -434,7 +434,7 @@ impl GuiClient {
             config: config.clone(),
             info,
             initial_snapshot: Arc::new(Mutex::new(snapshot)),
-            inbox: Arc::new(AsyncMutex::new(VecDeque::new())),
+            inbox: Arc::new(Mutex::new(VecDeque::new())),
             io: Arc::new(AsyncMutex::new(())),
             snapshot_inflight: Arc::new(AsyncMutex::new(())),
             request_namespace: Arc::from(new_request_namespace()),
@@ -587,7 +587,7 @@ impl GuiClient {
                 {
                     return Err(ClientError::Protocol(envelope.error));
                 }
-                other => self.stash(other).await,
+                other => self.stash(other),
             }
         }
     }
@@ -656,7 +656,7 @@ impl GuiClient {
                         None => Ok(()),
                     };
                 }
-                other => self.stash(other).await,
+                other => self.stash(other),
             }
         }
     }
@@ -677,7 +677,7 @@ impl GuiClient {
             match self.recv_matching(remaining, FrameWant::Event).await? {
                 ServerFrame::Event(event) => return Ok(event),
                 ServerFrame::Error(envelope) => return Err(ClientError::Protocol(envelope.error)),
-                other => self.stash(other).await,
+                other => self.stash(other),
             }
         }
     }
@@ -706,7 +706,7 @@ impl GuiClient {
                 Ok(ServerFrame::Error(envelope)) => {
                     return Err(ClientError::Protocol(envelope.error));
                 }
-                Ok(other) => self.stash(other).await,
+                Ok(other) => self.stash(other),
                 Err(error) => {
                     // R-12：快照帧无 request_id，超时后迟到的旧快照可能被下一
                     // 请求误收——超时即废弃连接（调用方经既有重连路径恢复），
@@ -741,6 +741,13 @@ impl GuiClient {
         let mut through: Option<u64> = None;
         let mut replayed = Vec::new();
         let mut snapshot = None;
+        // Resume 响应前到达的事件与越过 replay 窗口的实时事件留给 next_event。
+        // 不能在循环内 stash 回 inbox：FrameWant::Resume 同样匹配 Event / Snapshot
+        // 帧，下一次 pop 会原样取回，循环空转且任务永不让出。
+        let mut deferred = DeferredResumeFrames {
+            inbox: &self.inbox,
+            frames: Vec::new(),
+        };
         loop {
             let frame = match self
                 .recv_matching(self.config.timeout, FrameWant::Resume(&request_id))
@@ -796,12 +803,11 @@ impl GuiClient {
                                 break;
                             }
                         } else {
-                            // 已进入实时事件流：留给 next_event。
-                            self.stash(ServerFrame::Event(event)).await;
+                            deferred.frames.push(ServerFrame::Event(event));
                             break;
                         }
                     }
-                    None => self.stash(ServerFrame::Event(event)).await,
+                    None => deferred.frames.push(ServerFrame::Event(event)),
                 },
                 ServerFrame::Snapshot(found) => {
                     if matches!(
@@ -816,13 +822,13 @@ impl GuiClient {
                             break;
                         }
                     } else {
-                        self.stash(ServerFrame::Snapshot(found)).await;
+                        deferred.frames.push(ServerFrame::Snapshot(found));
                     }
                 }
                 ServerFrame::Error(envelope) => {
                     return Err(ClientError::Protocol(envelope.error));
                 }
-                other => self.stash(other).await,
+                other => self.stash(other),
             }
         }
         let disposition = disposition.ok_or_else(|| {
@@ -862,7 +868,7 @@ impl GuiClient {
                 .await?
             {
                 ServerFrame::Pong { nonce: pong } if pong == nonce => return Ok(pong),
-                other => self.stash(other).await,
+                other => self.stash(other),
             }
         }
     }
@@ -906,7 +912,7 @@ impl GuiClient {
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(frame) = self.pop_inbox(want).await {
+            if let Some(frame) = self.pop_inbox(want) {
                 return Ok(frame);
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -918,7 +924,7 @@ impl GuiClient {
             }
             let frame = {
                 let _guard = self.io.lock().await;
-                if let Some(frame) = self.pop_inbox(want).await {
+                if let Some(frame) = self.pop_inbox(want) {
                     return Ok(frame);
                 }
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -954,7 +960,7 @@ impl GuiClient {
                 }
                 other if want.matches(&other) => return Ok(other),
                 other => {
-                    self.stash(other).await;
+                    self.stash(other);
                     tokio::task::yield_now().await;
                 }
             }
@@ -962,16 +968,35 @@ impl GuiClient {
     }
 
     /// 把当前请求不匹配的帧放回 inbox 供后续操作消费。
-    async fn stash(&self, frame: ServerFrame) {
-        self.inbox.lock().await.push_back(frame);
+    fn stash(&self, frame: ServerFrame) {
+        self.inbox.lock().expect("inbox lock").push_back(frame);
     }
 
-    async fn pop_inbox(&self, want: FrameWant<'_>) -> Option<ServerFrame> {
-        let mut inbox = self.inbox.lock().await;
+    fn pop_inbox(&self, want: FrameWant<'_>) -> Option<ServerFrame> {
+        let mut inbox = self.inbox.lock().expect("inbox lock");
         if let Some(index) = inbox.iter().position(|frame| want.matches(frame)) {
             return Some(inbox.remove(index).expect("inbox index exists"));
         }
         None
+    }
+}
+
+struct DeferredResumeFrames<'a> {
+    inbox: &'a Mutex<VecDeque<ServerFrame>>,
+    frames: Vec<ServerFrame>,
+}
+
+impl Drop for DeferredResumeFrames<'_> {
+    fn drop(&mut self) {
+        if self.frames.is_empty() {
+            return;
+        }
+        // future 被取消时也同步归还。倒序插到队首，保留这些帧的先后顺序，
+        // 并让它们排在往返期间后来入队的事件之前。
+        let mut inbox = self.inbox.lock().expect("inbox lock");
+        for frame in self.frames.drain(..).rev() {
+            inbox.push_front(frame);
+        }
     }
 }
 
@@ -1443,7 +1468,7 @@ mod tests {
                 },
             }),
             initial_snapshot: Arc::new(Mutex::new(None)),
-            inbox: Arc::new(AsyncMutex::new(VecDeque::new())),
+            inbox: Arc::new(Mutex::new(VecDeque::new())),
             io: Arc::new(AsyncMutex::new(())),
             snapshot_inflight: Arc::new(AsyncMutex::new(())),
             request_namespace: Arc::from("test-request"),
@@ -1531,7 +1556,7 @@ mod tests {
                 },
             }),
             initial_snapshot: Arc::new(Mutex::new(None)),
-            inbox: Arc::new(AsyncMutex::new(VecDeque::new())),
+            inbox: Arc::new(Mutex::new(VecDeque::new())),
             io: Arc::new(AsyncMutex::new(())),
             snapshot_inflight: Arc::new(AsyncMutex::new(())),
             request_namespace: Arc::from("test-request"),
@@ -1638,7 +1663,7 @@ mod tests {
                 },
             }),
             initial_snapshot: Arc::new(Mutex::new(None)),
-            inbox: Arc::new(AsyncMutex::new(VecDeque::new())),
+            inbox: Arc::new(Mutex::new(VecDeque::new())),
             io: Arc::new(AsyncMutex::new(())),
             snapshot_inflight: Arc::new(AsyncMutex::new(())),
             request_namespace: Arc::from("test-request"),
@@ -1687,7 +1712,7 @@ mod tests {
                 },
             }),
             initial_snapshot: Arc::new(Mutex::new(None)),
-            inbox: Arc::new(AsyncMutex::new(VecDeque::new())),
+            inbox: Arc::new(Mutex::new(VecDeque::new())),
             io: Arc::new(AsyncMutex::new(())),
             snapshot_inflight: Arc::new(AsyncMutex::new(())),
             request_namespace: Arc::from("test-request"),
@@ -1735,6 +1760,121 @@ mod tests {
         );
     }
 
+    fn server_event(sequence: u64) -> ServerFrame {
+        ServerFrame::Event(AppEventEnvelope {
+            api_version: API_VERSION,
+            instance_id: pawork_domain::CoreInstanceId::from("instance-1"),
+            event_id: pawork_domain::EventId::from(format!("event-{sequence}")),
+            global_sequence: GlobalSequence(sequence),
+            stream: EventStream::Global,
+            stream_sequence: sequence,
+            timestamp: Timestamp::from_unix_millis(sequence),
+            source: pawork_protocol::EventSource::Core,
+            payload: AppEvent::RunChanged {
+                run_id: pawork_domain::RunId::from("run-1"),
+                state: RunState::StreamingResponse,
+            },
+        })
+    }
+
+    /// 已订阅连接上调用 `resume` 时，Resume 响应前到达的 Event（已缓存在 inbox
+    /// 或在线上先到）必须等往返结束再回到 inbox：`FrameWant::Resume` 同样匹配
+    /// Event 帧，立即放回会被下一次 pop 原样取回，循环空转且任务永不让出。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resume_defers_events_received_before_response() {
+        let (server_tx, server_rx) = tokio::sync::mpsc::unbounded_channel::<TransportFrame>();
+        let conn = Arc::new(ChannelConnection {
+            sent: Mutex::new(Vec::new()),
+            server_rx: AsyncMutex::new(server_rx),
+        });
+        let mut client = mock_gui_client(API_VERSION);
+        client.conn = conn.clone();
+        // command 往返期间 stash 下来、尚未被 next_event 消费的事件。
+        client.stash(server_event(1));
+
+        let resuming = client.clone();
+        let resume = tokio::spawn(async move { resuming.resume(GlobalSequence(1)).await });
+        wait_for(|| matches!(conn.sent_frames().last(), Some(ClientFrame::Resume(_)))).await;
+        let request_id = match &conn.sent_frames()[0] {
+            ClientFrame::Resume(request) => request.request_id.clone(),
+            other => panic!("expected Resume, got {other:?}"),
+        };
+        let send = |frame: ServerFrame| {
+            server_tx
+                .send(TransportFrame::new(
+                    encode_server_frame(&frame).expect("encode server frame"),
+                ))
+                .expect("server frame delivered");
+        };
+        // 线上顺序：实时事件先于 Resume 响应到达，随后是 Replay(2..=3) 与补发事件。
+        send(server_event(4));
+        send(ServerFrame::Resume(ResumeResponse {
+            request_id,
+            disposition: ResumeDisposition::Replay {
+                from_sequence: GlobalSequence(2),
+                through_sequence: GlobalSequence(3),
+            },
+        }));
+        send(server_event(2));
+        send(server_event(3));
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), resume)
+            .await
+            .expect("resume must return instead of spinning on the deferred event")
+            .expect("resume task")
+            .expect("resume round trip");
+        let replayed: Vec<u64> = outcome
+            .replayed
+            .iter()
+            .map(|event| event.global_sequence.0)
+            .collect();
+        assert_eq!(replayed, vec![2, 3]);
+
+        // 未进入 replayed 的事件按到达顺序回到 inbox，留给 next_event。
+        let stashed = client
+            .next_event()
+            .await
+            .expect("event stashed before resume survives");
+        assert_eq!(stashed.global_sequence, GlobalSequence(1));
+        let live = client
+            .next_event()
+            .await
+            .expect("live event ahead of the replay window survives");
+        assert_eq!(live.global_sequence, GlobalSequence(4));
+        assert!(
+            client
+                .next_event_timeout(Duration::from_millis(20))
+                .await
+                .is_err(),
+            "no event is duplicated or left behind"
+        );
+
+        client.stash(server_event(5));
+        send(server_event(6));
+        send(ServerFrame::Heartbeat { nonce: 42 });
+        let resuming = client.clone();
+        let resume = tokio::spawn(async move { resuming.resume(GlobalSequence(4)).await });
+        // 收到 Pong 后等 Resume 再次挂起读帧，再加入较晚的事件。
+        wait_for(|| {
+            matches!(
+                conn.sent_frames().last(),
+                Some(ClientFrame::Pong { nonce: 42 })
+            ) && conn.server_rx.try_lock().is_err()
+        })
+        .await;
+        client.stash(server_event(7));
+        resume.abort();
+        assert!(resume.await.expect_err("resume cancelled").is_cancelled());
+        assert!(client.is_connected());
+        for sequence in 5..=7 {
+            let event = client
+                .next_event_timeout(Duration::from_secs(2))
+                .await
+                .expect("buffered events survive cancellation");
+            assert_eq!(event.global_sequence, GlobalSequence(sequence));
+        }
+    }
+
     fn mock_gui_client(api_version: ApiVersion) -> GuiClient {
         GuiClient {
             conn: Arc::new(mock(vec![])),
@@ -1753,7 +1893,7 @@ mod tests {
                 },
             }),
             initial_snapshot: Arc::new(Mutex::new(None)),
-            inbox: Arc::new(AsyncMutex::new(VecDeque::new())),
+            inbox: Arc::new(Mutex::new(VecDeque::new())),
             io: Arc::new(AsyncMutex::new(())),
             snapshot_inflight: Arc::new(AsyncMutex::new(())),
             request_namespace: Arc::from("ns"),

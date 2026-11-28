@@ -15,7 +15,7 @@
 
 | 路径 | 行数量级 | 承载内容 |
 | --- | --- | --- |
-| `src/lib.rs` | ~1 890 | `GuiClient` 全部实现：`ClientConfig`、`SessionInfo`、`ResumeOutcome`、`ClientError` / `ClientErrorKind`、私有 `FrameWant` 帧路由、握手 / 往返 / 订阅屏障 / Snapshot / Resume / Ack / Heartbeat；每连接实例 request namespace 防 Host 重启后的幂等键碰撞；对 Desktop 的 re-export（protocol 类型含 Settings 载荷、`projection`、`TOKEN_SCHEME`、transport 四类型，`ApprovalModeWire` / `AuthStartData` / `Computer*` / `Observation*`（CU-17 观测与目标词汇，含三个响应 Data：`ComputerTargetListData` / `ObservationListData` / `ObservationImageData`，常量 `MAX_OBSERVATION_READ_BYTES` / `MAX_OBSERVATION_LIST_LIMIT` / `MAX_OBSERVATION_LIST_RESPONSE_BYTES` / `MAX_COMPUTER_TARGET_LIST_TARGETS` / `MAX_COMPUTER_TARGET_LIST_RESPONSE_BYTES`） / `DefaultModelPair` / `GeneralSettingsData` / `PermissionsSettingsData` / `ProviderAuthStatus*` / `RoleDefaultsData` / `SubagentInfo` / `SubagentListData` / `SubagentModelRule` / `SubagentSettingsData` / `TerminalSettingsData` / `TimelineItemKind` 等）；13 个内联测试 |
+| `src/lib.rs` | ~1 980 | `GuiClient` 全部实现：`ClientConfig`、`SessionInfo`、`ResumeOutcome`、`ClientError` / `ClientErrorKind`、私有 `FrameWant` 帧路由、握手 / 往返 / 订阅屏障 / Snapshot / Resume / Ack / Heartbeat；每连接实例 request namespace 防 Host 重启后的幂等键碰撞；对 Desktop 的 re-export（protocol 类型含 Settings 载荷、`projection`、`TOKEN_SCHEME`、transport 四类型，`ApprovalModeWire` / `AuthStartData` / `Computer*` / `Observation*`（CU-17 观测与目标词汇，含三个响应 Data：`ComputerTargetListData` / `ObservationListData` / `ObservationImageData`，常量 `MAX_OBSERVATION_READ_BYTES` / `MAX_OBSERVATION_LIST_LIMIT` / `MAX_OBSERVATION_LIST_RESPONSE_BYTES` / `MAX_COMPUTER_TARGET_LIST_TARGETS` / `MAX_COMPUTER_TARGET_LIST_RESPONSE_BYTES`） / `DefaultModelPair` / `GeneralSettingsData` / `PermissionsSettingsData` / `ProviderAuthStatus*` / `RoleDefaultsData` / `SubagentInfo` / `SubagentListData` / `SubagentModelRule` / `SubagentSettingsData` / `TerminalSettingsData` / `TimelineItemKind` 等）；14 个内联测试 |
 | `src/headless/mod.rs` | ~90 | headless SDK 门面：模块文档（版本策略 / 稳定面 / 背压；协议当前版本与 `API_VERSION` 同为 1.27）、re-export（`PaworkClient`、`SdkError`、`EventSubscription`、`SDK_API_VERSION` 与 `SDK_VERSION`；不含 `sdk_version_string`）、`spawn_pawork` 便捷入口、`experimental`（`CompatOutcome`）与 `reexport`（常用协议类型）子模块 |
 | `src/headless/client.rs` | ~770 | `PaworkClient`：`spawn` / `from_transport`（自动握手）、typed 高层 API（`create_session` / `run_start` / `cancel` / `run_retry` / `list_workspaces` / `subscribe` / `unsubscribe` / `resume` / `import_compat` / `compat_history` / `close`）、`RouterState`（pending 请求 + 订阅槽）、`reader_loop`（逐行解析 JSONL 并路由）。每个 client 构造时取一份请求命名空间，command / query / compat id 为 `{prefix}-{namespace}-{n}` |
 | `src/headless/transport.rs` | ~180 | `Transport` trait（行级 send / recv / close）与 `StdioTransport`（进程 spawn + stdin/stdout 管道）；`PaworkOptions`（binary 默认 `PAWORK_BIN` 或 `pawork`、args 默认 `["headless", "--json-stdio"]`、env、timeout、`working_dir` / `isolated` / `client_name` / `client_version`） |
@@ -26,7 +26,7 @@
 | `examples/probe.rs` | ~580 | live 模式测试客户端：`--connect`（外部握手 + WorkspaceList）、`--live-two-gui`、`--live-pty`、`--token`（缺省读 `{data_dir}/gui.token`） |
 | `tests/contract.rs` | ~770 | GUI Connection Protocol 契约测试（LocalTransport UDS × 进程内 `GuiServer` + `GuiHostAdapter` + `MockProvider`），9 测试 |
 | `tests/probe.rs` + `tests/probe/harness.rs` + `tests/probe/scenarios.rs` | ~1 110 | `--self-test` 13 场景（MemoryTransport 进程内装配）；harness 提供 AppCore / GuiServer / 握手 / CLI 侧命令辅助；默认不编译，`probe-self-test` feature 显式启用 |
-| `tests/client_tests.rs` | ~640 | headless SDK 契约测试（MockTransport + `tests/fixtures/` 5 个 JSON/JSONL fixture），23 测试 |
+| `tests/client_tests.rs` | ~670 | headless SDK 契约测试（MockTransport + `tests/fixtures/` 5 个 JSON/JSONL fixture），24 测试 |
 | `tests/spawn_e2e.rs` | ~350 | 真实进程 e2e：spawn 工作区 `pawork` 二进制（缺二进制/无 `headless` 子命令时失败），3 测试；默认不编译，`spawn-e2e` feature 显式启用 |
 
 ## 3. 对外 API 面
@@ -54,7 +54,8 @@
 
 - `PaworkClient::spawn(PaworkOptions)`：spawn `pawork headless --json-stdio` 并完成 hello/ack 握手（`SDK_API_VERSION` 协商，major 不兼容显式失败）；`from_transport(Box<dyn Transport>, options)` 注入自定义 transport（如 `MockTransport`）。
 - 高层 API：`create_session(workspace_id, title)`、`run_start(session_id, message, model)`（effort 为 ADR-063 GUI-only 字段，headless 高层 API 暂不暴露；GUI 1.22 的 attachment_ids / web_search 同样不暴露，构造时使用空列表 / None）、`cancel(run_id)`、`run_retry`、`list_workspaces()`、`resume`、`import_compat` / `compat_history`（compat 导入与历史）、`close()`（取消 in-flight 与后续请求）；握手元信息 `api_version()` / `instance_id()` / `capabilities()`；raw 逃生口 `query_envelope` 直返 `AppResponse`。
-- `subscribe(streams, buffer, BackpressurePolicy) -> EventSubscription`：有界事件通道；`Drop` 策略静默丢弃并计数（`dropped_count`），`Error` 策略在溢出时向消费者返回 `SdkErrorKind::Backpressure`。
+- `subscribe(streams, buffer, BackpressurePolicy) -> EventSubscription`：有界事件通道；通道满时 `Drop` 策略丢弃新到的事件并计数（`dropped_events()`），`Error` 策略在溢出时向消费者返回 `SdkErrorKind::Backpressure`。
+- `unsubscribe(stream) -> usize` 按完整的 `EventStream` 值移除订阅槽并返回移除数。
 - 未知 / 不支持情况全部落显式错误类别（`UnknownResponseType` / `UnsupportedCapability` / `IncompatibleApiVersion`），不静默忽略。稳定面 = `PaworkClient` / `PaworkOptions` / `EventSubscription` / `SdkError` / `Transport` / `MockTransport`；`experimental::CompatOutcome` 可能不发 major 调整。B18（2026-10-08）保留 `MockTransport` 上四个零仓库调用的公开方法；`sdk_version_string` 公开可达但未列入该清单，同样保留，不升格进命名稳定面。
 
 **re-export（Desktop 依赖面）**
@@ -82,14 +83,14 @@ UI-6b G2：crate 根增加 `ProviderAccountSelectionMode`、`QuotaOverviewQuery/
 4. **事件泵与并发路由（FrameWant）**：连接实例先生成仅用于自动请求 id 的 namespace（process id + 时间戳 + 进程内序号）；所有读操作经 `recv_matching(timeout, want)`——先查共享 `inbox`（VecDeque 缓存），再持 `io` 互斥锁读传输层；读到不匹配的帧 stash 回 inbox 而不是丢弃。匹配规则：`Response` / `Resume` 按 `request_id` 严格匹配（含 request-scoped Error）；`Snapshot` 载荷帧**不携带 request_id**（协议无身份可关联），`snapshot` / `resume` 往返经 `snapshot_inflight` 串行锁保证同一时刻只有一个快照等待者，任意快照帧匹配因此只命中自己的回复；`Event` want 接受 Event 帧与 **`request_id = None` 的连接级 Error 帧**；`Pong(nonce)` 按 nonce。事件泵与并发 command 因此互不拆包（有内联回归钉住）。
 5. **消费事件**：`next_event*` 循环取 Event；收到连接级 Error（如 lag 后的 `ReplayUnavailable`）时显式报错，调用方决定 Resume 或重建。
 6. **ack**：消费端定期 `ack(global_sequence)` 声明消费进度（服务端据此裁剪重放窗口），`last_acked_sequence()` 可查。
-7. **断线与 Resume**：连接断开后新建客户端（或 `connect_with_resume`），带上次 `global_sequence` 调 `resume`：服务端返回 `Replay`（补发缺失事件，`global_sequence` 严格递增，收在 `ResumeOutcome::replayed`）、`SnapshotRequired`（重放不可用，附重建 Snapshot）或 `UpToDate`。GUI 断线**不会**取消进行中的 Run（宿主侧语义，contract / probe 双覆盖）。
+7. **断线与 Resume**：连接断开后新建客户端（或 `connect_with_resume`），带上次 `global_sequence` 调 `resume`：服务端返回 `Replay`（补发缺失事件，`global_sequence` 严格递增，收在 `ResumeOutcome::replayed`）、`SnapshotRequired`（重放不可用，附重建 Snapshot）或 `UpToDate`。`resume` 暂存响应前取出的事件、越过 replay 窗口的实时事件和 Replay 期间收到的 Snapshot 帧，返回或取消等待时按取出顺序放回 inbox 队首。GUI 断线**不会**取消进行中的 Run（宿主侧语义，contract / probe 双覆盖）。
 
 **headless SDK 数据流**
 
 1. `spawn(PaworkOptions)` 启动宿主进程（默认 args `["headless", "--json-stdio"]`，binary 取 `PAWORK_BIN` 环境变量或 `pawork`，可注入 env / timeout）→ `StdioTransport` 经 stdin/stdout 以 JSONL 行通信。
 2. hello/ack 握手：SDK 发 hello（声明 `SDK_API_VERSION` 与请求的 `SdkCapability`），宿主回 ack（实际 `api_version` / `instance_id` / 授予 capabilities）；major 不兼容 → `IncompatibleApiVersion`，未知响应类型 → `UnknownResponseType`，均显式失败。
 3. typed API 调用 → 组装 command / query / compat 帧写入 stdin。每个 `PaworkClient` 构造时取一份请求命名空间（pid + 纳秒 + 进程序号，与 GuiClient 每连接命名空间同形、各自取值，不与 CLI `command_namespace` 合并）；id 为 `{prefix}-{namespace}-{n}`（前缀 `cmd` / `qry` / `compat` / `compat-history`），避免 Automation scope 上裸 `cmd-1` 撞持久 command_ledger。`RouterState` 登记 pending → `reader_loop` 后台任务逐行解析 stdout：带 id 的 response 回填对应 pending；event 帧派发到匹配订阅槽的有界通道；**无 id 的 error 帧不误路由到唯一 pending 请求**（连接级信号）。
-4. 事件消费：`EventSubscription` 从有界通道拉取；通道满时按 `BackpressurePolicy`——`Drop` 丢最旧并累加 `dropped_count`，`Error` 让消费者收到 `SdkErrorKind::Backpressure`。
+4. 事件消费：`EventSubscription` 从有界通道拉取；通道满时按 `BackpressurePolicy`——`Drop` 丢弃新到的事件并累加 `dropped_events()`，`Error` 让消费者收到 `SdkErrorKind::Backpressure`。
 5. 宿主返回的业务错误（`AppResponse::Error`）映射为 `SdkErrorKind::RequestFailed`（保留错误码与消息）；请求超时 / 进程退出 / `close()` 时，所有 in-flight 与后续请求以 `Timeout` / `Cancelled` 显式失败，`close` 同时回收子进程。
 
 ## 5. 契约与不变量
@@ -144,13 +145,13 @@ UI-6b G2：crate 根增加 `ProviderAccountSelectionMode`、`QuotaOverviewQuery/
 
 （文件头注明两个 V2 用例不迁：同 command_id 重放在 pawork-app 单测覆盖；large artifact 分片读因 V2 无 artifact-store 停止宣告。）
 
-**`tests/client_tests.rs`（headless SDK × MockTransport，23 测试）**：握手三态（版本 / instance / capabilities 暴露、不兼容版本显式失败、未知响应类型显式失败）；`create_session` / `query` / `cancel` 往返 framing；宿主业务错误映射 `RequestFailed`、error 帧携带显式 kind、**无 id error 帧不误路由到唯一 pending**；订阅只路由匹配 stream、背压 Drop 计数 / Error 溢出、退订移除槽位；fork + resume 生命周期；compat 导入与历史往返；close 取消 in-flight 与后续请求；`tests/fixtures/` 5 个固定协议样例（`hello_ack.json` / `session_response.json` / `error_frames.json` / `run_events.jsonl` / `compat_import_response.json`）端到端解码；raw query 信封直返 `AppResponse`，其 `request_id` 等于实际发出的 query id；两个 `PaworkClient` 的首条 command id 不同且含命名空间段；mock 按序记录发送行，脚本响应里已有的 `request_id` 在投递时回显对应请求（fixture 仍是协议样例）；`SdkErrorKind::as_str` 标签稳定。这些测试不调用 `push_responses` / `fail_next_read` / `sent_count` / `assert_sent_json`。
+**`tests/client_tests.rs`（headless SDK × MockTransport，24 测试）**：握手三态（版本 / instance / capabilities 暴露、不兼容版本显式失败、未知响应类型显式失败）；`create_session` / `query` / `cancel` 往返 framing；宿主业务错误映射 `RequestFailed`、error 帧携带显式 kind、**无 id error 帧不误路由到唯一 pending**；订阅只路由匹配 stream、背压 Drop 计数 / Error 溢出、退订移除槽位且只移除请求的流（`run/1` 不连带 `run/10`）；fork + resume 生命周期；compat 导入与历史往返；close 取消 in-flight 与后续请求；`tests/fixtures/` 5 个固定协议样例（`hello_ack.json` / `session_response.json` / `error_frames.json` / `run_events.jsonl` / `compat_import_response.json`）端到端解码；raw query 信封直返 `AppResponse`，其 `request_id` 等于实际发出的 query id；两个 `PaworkClient` 的首条 command id 不同且含命名空间段；mock 按序记录发送行，脚本响应里已有的 `request_id` 在投递时回显对应请求（fixture 仍是协议样例）；`SdkErrorKind::as_str` 标签稳定。这些测试不调用 `push_responses` / `fail_next_read` / `sent_count` / `assert_sent_json`。
 
 **`tests/spawn_e2e.rs`（真实进程，3 测试；`PAWORK_BIN` 或 `target/debug/pawork`，缺二进制/无 `headless` 子命令时失败；`spawn-e2e` feature 显式启用）**：spawn + 握手 + 已映射 Command/Query 往返 + 未映射命令 fail-closed + compat 经真实 SessionStore 持久化 + 关闭回收；无凭证时 RunStart 接受后收到 Failed，SessionGet 历史仅有一条对应 Run 的失败终态及缺凭证原因；真实宿主强制执行已授予 capabilities。
 
 **`examples/probe.rs`（live 模式，需真实 `pawork gui serve`）**：`--connect`（握手 + WorkspaceList）、`--live-two-gui`（双客户端、kill 一个后 Resume Replay）、`--live-pty`（开 PTY、写入、断线重连续接）；token 缺省读 `{data_dir}/gui.token`。
 
-**`src/lib.rs` 内联（13）**：FrameWant 匹配矩阵（request-scoped vs 连接级 Error）、事件等待者与响应等待者互不饿死、并发 snapshot 往返串行化（第二个请求等第一个完成，request-scoped Error 与 Snapshot 各回各的调用方）、`next_event` 显式暴露 `ReplayUnavailable`、连接实例 request namespace 不重复、R-12 `snapshot_timeout_discards_connection`（超时废弃连接、后续请求报 Disconnected）等。
+**`src/lib.rs` 内联（14）**：FrameWant 匹配矩阵（request-scoped vs 连接级 Error）、事件等待者与响应等待者互不饿死、并发 snapshot 往返串行化（第二个请求等第一个完成，request-scoped Error 与 Snapshot 各回各的调用方）、`next_event` 显式暴露 `ReplayUnavailable`、连接实例 request namespace 不重复、R-12 `snapshot_timeout_discards_connection`（超时废弃连接、后续请求报 Disconnected）、`resume_defers_events_received_before_response`（Resume 响应前到达的 Event 延后放回 inbox，不空转、不丢不重）等。
 
 默认验证入口：`cargo test --offline --tests -p pawork-client --features probe-self-test`；真实子进程按 [验证规格](../verification.md#41-按用途选择入口) 构建 Host 并设置 `PAWORK_BIN` 后执行 `spawn_e2e`。
 

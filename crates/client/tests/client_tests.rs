@@ -381,6 +381,35 @@ async fn unsubscribe_removes_slot() {
 }
 
 #[tokio::test]
+async fn unsubscribe_only_removes_the_requested_stream() {
+    let mock = hello_ack();
+    let client = connect(&mock).await;
+    // RunId 可以包含槽位键使用的分隔符。
+    let requested = EventStream::Run(RunId::from("run-1"));
+    let other = EventStream::Run(RunId::from("run-1#alt"));
+    let _requested = client
+        .subscribe(requested.clone(), BackpressurePolicy::Drop, 8)
+        .await
+        .expect("subscribe requested stream");
+    let mut other_sub = client
+        .subscribe(other.clone(), BackpressurePolicy::Drop, 8)
+        .await
+        .expect("subscribe other stream");
+    assert_eq!(client.unsubscribe(requested).await, 1);
+
+    mock.clone().push_event(event_line(
+        other.clone(),
+        run_changed("run-1#alt", "streaming_response"),
+        1,
+    ));
+    let event = tokio::time::timeout(Duration::from_secs(2), other_sub.next_event())
+        .await
+        .expect("other stream keeps receiving events")
+        .expect("event delivered");
+    assert_eq!(event.stream, other);
+}
+
+#[tokio::test]
 async fn fork_and_resume_lifecycle() {
     let second_response = {
         let mut value: Value =
