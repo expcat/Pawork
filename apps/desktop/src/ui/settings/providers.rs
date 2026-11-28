@@ -691,6 +691,8 @@ impl AppView {
             .update(cx, |input, cx| input.reset_text("", cx));
         self.settings_terminal_rows_input
             .update(cx, |input, cx| input.reset_text("", cx));
+        self.settings_subagents_concurrency_input
+            .update(cx, |input, cx| input.reset_text("", cx));
         self.settings_api_key_editors.clear();
         self.settings_account_rename = None;
         self.settings_account_remove_confirm = None;
