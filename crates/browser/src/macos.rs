@@ -251,18 +251,19 @@ impl BrowserView {
             if view == nil {
                 return Err("Unable to create the system WebKit view".into());
             }
+            let world_name = NSString::alloc(nil).init_str("pawork-observe");
+            let world: id = msg_send![class!(WKContentWorld), worldWithName: world_name];
+            let _: () = msg_send![world_name, release];
+            if world == nil {
+                let _: () = msg_send![view, release];
+                return Err("Unable to create the isolated content world".into());
+            }
+            let _: id = msg_send![world, retain];
             let error = Box::new(RefCell::new(None));
             let generation: Rc<GenerationState> = Rc::new(Cell::new(0));
             let delegate: id = msg_send![delegate_class(), new];
             (*delegate).set_ivar(ERROR_IVAR, (&*error as *const ErrorState) as *mut c_void);
             (*delegate).set_ivar(GENERATION_IVAR, Rc::as_ptr(&generation) as *mut c_void);
-            let world_name = NSString::alloc(nil).init_str("pawork-observe");
-            let world: id = msg_send![class!(WKContentWorld), worldWithName: world_name];
-            let _: () = msg_send![world_name, release];
-            if world == nil {
-                return Err("Unable to create the isolated content world".into());
-            }
-            let _: id = msg_send![world, retain];
             let _: () = msg_send![view, setNavigationDelegate: delegate];
             let _: () = msg_send![view, setUIDelegate: delegate];
             let _: () = msg_send![view, setHidden: YES];

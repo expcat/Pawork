@@ -511,11 +511,23 @@ impl ProbeSnapshot {
         read_tree: bool,
     ) -> Self {
         let alive = probe.process_instance_alive(instance);
-        let generation = probe.window_generation(instance, window.window_id);
-        let tree = if read_tree {
-            probe.tree_revision(window)
+        let generation = if alive {
+            probe.window_generation(instance, window.window_id)
         } else {
             None
+        };
+        let (tree, origin, size) = if generation == Some(window.generation) {
+            (
+                if read_tree {
+                    probe.tree_revision(window)
+                } else {
+                    None
+                },
+                probe.current_origin(window),
+                probe.window_size(instance, window.window_id),
+            )
+        } else {
+            (None, None, None)
         };
         Self {
             instance: instance.clone(),
@@ -523,8 +535,8 @@ impl ProbeSnapshot {
             alive,
             generation,
             tree,
-            origin: probe.current_origin(window),
-            size: probe.window_size(instance, window.window_id),
+            origin,
+            size,
             read_tree,
         }
     }

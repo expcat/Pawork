@@ -194,7 +194,9 @@ fn visit(node: &Value, depth: usize, out: &mut Vec<SwayWindow>) -> Result<(), Se
         return Err(SeatError::Ipc("tree deeper than 64 levels".into()));
     }
     let kind = node.get("type").and_then(Value::as_str).unwrap_or_default();
-    if matches!(kind, "con" | "floating_con") && node.get("pid").is_some() {
+    if matches!(kind, "con" | "floating_con")
+        && (node.get("pid").is_some() || node.get("shell").is_some())
+    {
         match node.get("shell").and_then(Value::as_str) {
             Some("xdg_shell") => {}
             other => {
@@ -249,7 +251,7 @@ fn window(node: &Value) -> Result<SwayWindow, SeatError> {
         visible: node
             .get("visible")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .ok_or_else(|| field("visible"))?,
         focused: node
             .get("focused")
             .and_then(Value::as_bool)

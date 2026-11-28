@@ -82,7 +82,7 @@
 //! checks cancellation and target liveness between balanced steps and
 //! always releases pressed state on an early stop; a posted sequence is
 //! dispatch proof only, never effect proof.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
@@ -144,29 +144,28 @@ const LAUNCH_WITHOUT_ACTIVATION: usize = 0x0000_0200;
 extern "C" {}
 
 /// Window generations: a window id first seen in an enumeration is assigned
-/// a fresh generation; ids absent from an enumeration are forgotten, so a
-/// destroyed window whose identifier the window server reuses never matches
-/// the generation an old handle was bound to. Pure bookkeeping — the
-/// platform layer only feeds it snapshots.
+/// a fresh generation. Disappeared ids are forgotten and ids whose owner
+/// changes get a fresh generation, invalidating old handles.
 #[derive(Default)]
 struct WindowGenerations {
-    generations: HashMap<u32, u64>,
+    generations: HashMap<u32, (i32, u64)>,
     next: u64,
 }
 
 impl WindowGenerations {
-    fn sync(&mut self, current: &HashSet<u32>) {
-        self.generations.retain(|id, _| current.contains(id));
-        for id in current {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.generations.entry(*id) {
+    fn sync(&mut self, current: &HashMap<u32, i32>) {
+        self.generations
+            .retain(|id, (pid, _)| current.get(id) == Some(pid));
+        for (&id, &pid) in current {
+            self.generations.entry(id).or_insert_with(|| {
                 self.next += 1;
-                entry.insert(self.next);
-            }
+                (pid, self.next)
+            });
         }
     }
 
     fn generation(&self, id: u32) -> Option<u64> {
-        self.generations.get(&id).copied()
+        self.generations.get(&id).map(|&(_, generation)| generation)
     }
 }
 
@@ -1328,8 +1327,8 @@ impl MacosNative {
     ) -> T {
         let mut ledger = self.generations.lock().unwrap();
         let windows = enumerate_windows(titles_for_pid);
-        let ids: HashSet<u32> = windows.iter().map(|w| w.id).collect();
-        ledger.sync(&ids);
+        let owners = windows.iter().map(|w| (w.id, w.owner_pid)).collect();
+        ledger.sync(&owners);
         f(&windows, &ledger)
     }
 
@@ -1408,7 +1407,10 @@ impl NativeProbe for MacosNative {
         }
         tree_symbols().ok()?;
         let deadline = Instant::now() + AX_TREE_BOUNDS.max_read();
-        let pid = self.with_window_snapshot(None, |windows, _| {
+        let pid = self.with_window_snapshot(None, |windows, ledger| {
+            if ledger.generation(id) != Some(window.generation) {
+                return None;
+            }
             windows
                 .iter()
                 .find(|w| w.id == id && w.layer == 0)

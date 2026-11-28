@@ -75,13 +75,14 @@ mod linux {
     use std::collections::HashMap;
     use std::future::Future;
     use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::net::{Ipv4Addr, Shutdown, TcpListener};
     use std::os::unix::net::UnixStream;
     use std::task::Poll;
     use std::time::{Duration, Instant};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
     const DISPLAY_SOCKET: &str = "/tmp/.X11-unix/X0";
+    const MAX_X11_WINDOWS: usize = 4096;
     const NOT_FIREFOX: &str =
         "only the isolated firefox guest is admitted; this window is not firefox and is not an appkit application";
 
@@ -279,7 +280,7 @@ mod linux {
         let mut seen = 0usize;
         while let Some(window) = queue.pop() {
             seen += 1;
-            if seen > 4096 || found.len() > 4096 {
+            if seen > MAX_X11_WINDOWS || found.len() > MAX_X11_WINDOWS {
                 return Err("x11 window enumeration is incomplete".into());
             }
             let attrs = match x11.attributes(window) {
@@ -610,11 +611,11 @@ mod linux {
                 _ => return Err(format!("x11 property format {format}")),
             };
             let count = u32::from_le_bytes(reply[16..20].try_into().unwrap()) as usize;
-            let size = count * unit;
-            let end = 32 + size;
-            if end > reply.len() {
-                return Err("x11 property value is short".into());
-            }
+            let end = count
+                .checked_mul(unit)
+                .and_then(|size| size.checked_add(32))
+                .filter(|&end| end <= reply.len())
+                .ok_or("x11 property value is short")?;
             Ok(Some(reply[32..end].to_vec()))
         }
 
@@ -642,6 +643,11 @@ mod linux {
                 return Err(format!("x11 unexpected packet {}", header[0]));
             }
             let extra = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            // QueryTree is the largest reply: one CARD32 per child window.
+            if extra > MAX_X11_WINDOWS {
+                let _ = self.stream.shutdown(Shutdown::Both);
+                return Err("x11 reply exceeds the length budget".into());
+            }
             let mut reply = header.to_vec();
             let mut rest = vec![0u8; extra * 4];
             if !rest.is_empty() {

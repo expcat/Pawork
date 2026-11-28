@@ -332,6 +332,12 @@ fn windows_need_native_identity_from_the_compositor() {
     ));
     let anonymous = json!({"type": "root", "nodes": [toplevel(8, "xdg_shell", None)]});
     assert!(matches!(sway::windows(&anonymous), Err(SeatError::Ipc(_))));
+    for field in ["pid", "visible"] {
+        let mut incomplete = toplevel(9, "xdg_shell", Some("foot"));
+        incomplete.as_object_mut().unwrap().remove(field);
+        let tree = json!({"type": "root", "nodes": [incomplete]});
+        assert!(matches!(sway::windows(&tree), Err(SeatError::Ipc(_))));
+    }
 }
 
 #[test]

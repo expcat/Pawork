@@ -106,7 +106,52 @@ pub(crate) fn truncate_to_bytes(text: &str, keep: usize) -> String {
 
 pub(crate) fn read_page_script(observe_key: &str) -> String {
     format!(
-        "(function(){{\n{helper}\n{prologue}\nvar MAX={max};\nvar TEXT_MAX=24576;\nvar text=((document.body&&document.body.innerText)||'').slice(0,TEXT_MAX);\nvar links=[], as=document.querySelectorAll('a[href]');\nfor(var i=0;i<as.length&&links.length<80;i++){{\n  var a=as[i];\n  if(!visible(a)) continue;\n  var href=a.href||'';\n  if(!webUrl(href)) continue;\n  links.push({{selector:selectorFor(a),href:href,text:String(a.innerText||'').slice(0,200),rect:rectOf(a)}});\n}}\nvar inputs=[], fields=document.querySelectorAll('input,textarea,select');\nfor(var j=0;j<fields.length&&inputs.length<80;j++){{\n  var el=fields[j];\n  if(!visible(el)) continue;\n  var ty=inputType(el);\n  var item={{selector:selectorFor(el),type:ty,rect:rectOf(el)}};\n  if(ty!=='password'&&ty!=='file') item.value=el.value==null?'':String(el.value).slice(0,500);\n  inputs.push(item);\n}}\nvar buttons=[], btns=document.querySelectorAll('button,input[type=button],input[type=submit],input[type=reset]');\nfor(var k=0;k<btns.length&&buttons.length<80;k++){{\n  var btn=btns[k];\n  if(!visible(btn)) continue;\n  var ty=inputType(btn);\n  buttons.push({{selector:selectorFor(btn),type:ty,text:String(btn.innerText||btn.value||'').slice(0,200),rect:rectOf(btn)}});\n}}\nvar data={{url:String(location.href||''),title:String(document.title||''),dom_revision:st.revision,text:text,links:links,inputs:inputs,buttons:buttons}};\nvar out=JSON.stringify({{ok:true,data:data}});\nwhile(out.length>MAX&&data.text.length){{ data.text=data.text.slice(0,Math.max(0,data.text.length-1024)); out=JSON.stringify({{ok:true,data:data}}); }}\nwhile(out.length>MAX&&data.links.length){{ data.links.pop(); out=JSON.stringify({{ok:true,data:data}}); }}\nwhile(out.length>MAX&&data.inputs.length){{ data.inputs.pop(); out=JSON.stringify({{ok:true,data:data}}); }}\nwhile(out.length>MAX&&data.buttons.length){{ data.buttons.pop(); out=JSON.stringify({{ok:true,data:data}}); }}\nif(out.length>MAX) return JSON.stringify({{ok:false,error:'页面内容超过 64KiB / Page snapshot exceeds 64KiB'}});\nreturn out;\n}})();",
+        r#"(function(){{
+{helper}
+{prologue}
+var MAX={max};
+var encoder=new TextEncoder();
+function encode(data){{
+  // DOM strings and UTF-16 slices can contain lone surrogates. Rust needs Unicode scalar values.
+  return JSON.stringify({{ok:true,data:data}}, function(_, value){{
+    return typeof value==='string' ? value.replace(/[\uD800-\uDFFF]/gu, '\uFFFD') : value;
+  }});
+}}
+var TEXT_MAX=24576;
+var text=((document.body&&document.body.innerText)||'').slice(0,TEXT_MAX);
+var links=[], as=document.querySelectorAll('a[href]');
+for(var i=0;i<as.length&&links.length<80;i++){{
+  var a=as[i];
+  if(!visible(a)) continue;
+  var href=a.href||'';
+  if(!webUrl(href)) continue;
+  links.push({{selector:selectorFor(a),href:href,text:String(a.innerText||'').slice(0,200),rect:rectOf(a)}});
+}}
+var inputs=[], fields=document.querySelectorAll('input,textarea,select');
+for(var j=0;j<fields.length&&inputs.length<80;j++){{
+  var el=fields[j];
+  if(!visible(el)) continue;
+  var ty=inputType(el);
+  var item={{selector:selectorFor(el),type:ty,rect:rectOf(el)}};
+  if(ty!=='password'&&ty!=='file') item.value=el.value==null?'':String(el.value).slice(0,500);
+  inputs.push(item);
+}}
+var buttons=[], btns=document.querySelectorAll('button,input[type=button],input[type=submit],input[type=reset]');
+for(var k=0;k<btns.length&&buttons.length<80;k++){{
+  var btn=btns[k];
+  if(!visible(btn)) continue;
+  var ty=inputType(btn);
+  buttons.push({{selector:selectorFor(btn),type:ty,text:String(btn.innerText||btn.value||'').slice(0,200),rect:rectOf(btn)}});
+}}
+var data={{url:String(location.href||''),title:String(document.title||''),dom_revision:st.revision,text:text,links:links,inputs:inputs,buttons:buttons}};
+var out=encode(data);
+while(encoder.encode(out).length>MAX&&data.text.length){{ data.text=data.text.slice(0,Math.max(0,data.text.length-1024)); out=encode(data); }}
+while(encoder.encode(out).length>MAX&&data.links.length){{ data.links.pop(); out=encode(data); }}
+while(encoder.encode(out).length>MAX&&data.inputs.length){{ data.inputs.pop(); out=encode(data); }}
+while(encoder.encode(out).length>MAX&&data.buttons.length){{ data.buttons.pop(); out=encode(data); }}
+if(encoder.encode(out).length>MAX) return JSON.stringify({{ok:false,error:'页面内容超过 64KiB / Page snapshot exceeds 64KiB'}});
+return out;
+}})();"#,
         helper = HELPER,
         prologue = revision_prologue(observe_key),
         max = MAX_OUTPUT_BYTES,

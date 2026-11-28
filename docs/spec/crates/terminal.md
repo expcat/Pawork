@@ -24,7 +24,7 @@
 ## 4. 核心行为与数据流
 
 1. Host 经 GUI Connection Protocol 流式推送 PTY output；Desktop 投影只累积原始字节（上限 256KiB 裁剪），渲染时由本包对全量缓冲一次性 `feed`。
-2. `feed` 逐字符状态机：普通字符按 (row, col) 写格；CR 回列 0；LF 下一行；BS 只回移光标、不擦字符，DEL 忽略；TAB 到下一 8 列；CSI 处理 SGR / EL / ED / CUP(H/f) / CUU(A) / CUD(B) / CHA(G) / CUF(C) / CUB(D)，OSC / DCS / SOS / PM / APC 字符串整体跳过；带中间字节的 ESC（如 `ESC ( B`）整体跳过，畸形 / 私有 CSI 不当作擦行；稀疏水平寻址最多填到 500 列，已有长行仍可回移；支持 `?25` 光标显示与 `?2004` bracketed paste 模式；其余控制序列丢弃。
+2. `feed` 逐字符状态机：普通字符按 (row, col) 写格；CR 回列 0；LF 下一行；BS 只回移光标、不擦字符，DEL 忽略；TAB 到下一 8 列；CSI 处理 SGR / EL / ED / CUP(H/f) / CUU(A) / CUD(B) / CHA(G) / CUF(C) / CUB(D)，OSC / DCS / SOS / PM / APC 字符串整体跳过；带中间字节的 ESC（如 `ESC ( B`）整体跳过，畸形 / 私有 CSI 不当作擦行；稀疏水平寻址最多填到 500 列，已有长行仍可回移；覆盖或擦除只命中宽字符一半时，同时清除另一半；支持 `?25` 光标显示与 `?2004` bracketed paste 模式；其余控制序列丢弃。
 3. `display_lines` 保留光标所在行和光标格，历史尾部空行可裁剪；纯文本 `render_lines` / `plain_output` 仍裁尾随空白。Desktop 把 span 映射成主题色 `TextRun` 并在实际光标位置渲染光标及 IME 预编辑。
 4. 按键路径反向：gpui `Keystroke` 经 desktop 胶水转 `KeyEvent`，映射成 PTY 字节后走 `terminal_write`；普通字符和 IME 仅通过原生输入法提交一次，终端没有命令草稿输入框。
 
@@ -45,7 +45,7 @@
 
 | 资产 | 覆盖点 |
 | --- | --- |
-| `src/lib.rs` 内 9 个单元测试 | CR 覆盖、退格回移光标、bracketed paste 等控制序列剥离、SGR 不泄漏纯文本、SGR 属性分段（粗体 / 16 色索引）、EL 擦行、字符集与私有序列跳过、稀疏游标内存边界、shell 光标移动、折行、清屏与尾随提示符空格、尺寸钳制与 rem 缩放、Ctrl-C / 方向键 / 可打印字符 / platform 修饰键映射 |
+| `src/lib.rs` 内 9 个单元测试 | CR 覆盖、退格回移光标、bracketed paste 等控制序列剥离、SGR 不泄漏纯文本、SGR 属性分段（粗体 / 16 色索引）、EL 擦行、字符集与私有序列跳过、稀疏游标内存边界、shell 光标移动、宽字符交叠覆盖及半格擦除、折行、清屏与尾随提示符空格、尺寸钳制与 rem 缩放、Ctrl-C / 方向键 / 可打印字符 / platform 修饰键映射 |
 
 默认验证命令：`cargo test -p pawork-terminal --offline --lib --tests`。
 

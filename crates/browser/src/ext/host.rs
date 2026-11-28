@@ -109,7 +109,13 @@ pub fn serve(config: HostConfig, extension_origin: Option<&str>) -> io::Result<(
         socket: socket_path.to_string_lossy().into_owned(),
         token,
     };
-    discovery::write_discovery(&config.data_dir, &discovery)?;
+    if let Err(error) = listener
+        .set_nonblocking(true)
+        .and_then(|()| discovery::write_discovery(&config.data_dir, &discovery))
+    {
+        let _ = std::fs::remove_file(&socket_path);
+        return Err(error);
+    }
     let running = Arc::new(AtomicBool::new(true));
     // MV3 service workers are reclaimed after ~30 s without events; an
     // inbound port message resets that timer, so an idle bridge emits a
@@ -151,7 +157,6 @@ pub fn serve(config: HostConfig, extension_origin: Option<&str>) -> io::Result<(
     }
     // Main thread becomes the accept loop; non-blocking so stdin EOF
     // (browser closed the port) shuts the whole process down promptly.
-    listener.set_nonblocking(true)?;
     while running.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -228,13 +233,13 @@ fn handle_extension_message(shared: &Shared, message: &Value) -> Result<(), Stri
                 .as_str()
                 .ok_or("response without id")?
                 .to_string();
-            let pending = shared.pending.lock().unwrap().take();
-            if let Some((pending_id, sender)) = pending {
-                if pending_id == id {
-                    let _ = sender.send(message.clone());
-                } else {
-                    *shared.pending.lock().unwrap() = Some((pending_id, sender));
-                }
+            let pending = shared
+                .pending
+                .lock()
+                .unwrap()
+                .take_if(|(pending_id, _)| pending_id == &id);
+            if let Some((_, sender)) = pending {
+                let _ = sender.send(message.clone());
             }
             Ok(())
         }

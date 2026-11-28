@@ -127,9 +127,18 @@ impl WaylandGuest {
                 "sway output size does not match the screencopy output".into(),
             ));
         }
-        let resolved = self
-            .ledger
-            .sync(compositor, &windows)
+        let identified = self.ledger.sync(compositor, &windows);
+        if windows.iter().filter(|window| window.visible).count()
+            != identified
+                .iter()
+                .filter(|(window, _, _)| window.visible)
+                .count()
+        {
+            return Err(GuestError::Unavailable(
+                "process identity is unavailable for a visible wayland window".into(),
+            ));
+        }
+        let resolved = identified
             .into_iter()
             .map(|(window, instance, ledger)| Resolved {
                 local: SwayRect {

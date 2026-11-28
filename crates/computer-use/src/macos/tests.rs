@@ -11,24 +11,26 @@ fn scope() -> Scope {
 }
 
 #[test]
-fn window_generations_survive_and_reassign_after_vanish() {
+fn window_generations_survive_and_reassign_after_vanish_or_owner_change() {
     let mut generations = WindowGenerations::default();
-    generations.sync(&HashSet::from([1, 2]));
+    generations.sync(&HashMap::from([(1, 10), (2, 20)]));
     let first = generations.generation(1).unwrap();
     let second = generations.generation(2).unwrap();
     assert_ne!(first, second);
     // Surviving windows keep their generation.
-    generations.sync(&HashSet::from([1, 2, 3]));
+    generations.sync(&HashMap::from([(1, 10), (2, 20), (3, 30)]));
     assert_eq!(generations.generation(1), Some(first));
     // Window 1 vanished: forgotten.
-    generations.sync(&HashSet::from([2, 3]));
+    generations.sync(&HashMap::from([(2, 20), (3, 30)]));
     assert_eq!(generations.generation(1), None);
     assert_eq!(generations.generation(2), Some(second));
     // Identifier reused by a new window: a fresh generation, never the
     // one an old handle was bound to.
-    generations.sync(&HashSet::from([1, 2, 3]));
+    generations.sync(&HashMap::from([(1, 10), (2, 20), (3, 30)]));
     let reassigned = generations.generation(1).unwrap();
     assert_ne!(reassigned, first);
+    generations.sync(&HashMap::from([(1, 11), (2, 20), (3, 30)]));
+    assert_ne!(generations.generation(1).unwrap(), reassigned);
     assert_eq!(generations.generation(2), Some(second));
 }
 

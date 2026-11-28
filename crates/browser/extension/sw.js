@@ -520,6 +520,16 @@ function clickElement(selector, expectOrigin) {
     if (element.tagName === "INPUT" && element.type === "password") {
       return { error: "password input clicks are not allowed" };
     }
+    const link = element.closest("a[href], area[href]");
+    if (link) {
+      if (link.hasAttribute("download")) {
+        return { error: "downloads are not supported" };
+      }
+      const url = new URL(link.getAttribute("href"), document.baseURI);
+      if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
+        return { error: "this link is not supported" };
+      }
+    }
     element.scrollIntoView({ block: "center" });
     element.click();
     return {

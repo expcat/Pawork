@@ -67,16 +67,16 @@ impl Line {
         if col + width > self.cells.len() {
             self.cells.resize_with(col + width, blank);
         }
-        // 写到宽字符后半格或覆盖其首格时，清理旧宽字符留下的半格。
+        // 清理写入区两侧落单的旧宽字符半格。
         if self.cells[col].text.is_empty() && col > 0 {
             self.cells[col - 1] = blank();
         }
         if self
             .cells
-            .get(col + 1)
+            .get(col + width)
             .is_some_and(|cell| cell.text.is_empty())
         {
-            self.cells[col + 1] = blank();
+            self.cells[col + width] = blank();
         }
         self.cells[col] = Cell {
             text: ch.to_string(),
@@ -91,9 +91,12 @@ impl Line {
     }
 
     fn clear_from(&mut self, col: usize) {
-        if col < self.cells.len() {
-            self.cells.truncate(col);
-        }
+        let end = if self.cells.get(col).is_some_and(|cell| cell.text.is_empty()) {
+            col - 1
+        } else {
+            col
+        };
+        self.cells.truncate(end);
     }
 
     fn text(&self) -> String {
@@ -673,6 +676,10 @@ mod tests {
     #[test]
     fn erase_in_line_clears_from_cursor() {
         assert_eq!(plain_output("hello\r\u{1b}[Kworld"), "world");
+        let mut wide = Screen::with_size(20, 6);
+        wide.feed_with_width("中X\x1b[2G\x1b[K", |ch| if ch.is_ascii() { 1 } else { 2 });
+        assert_eq!(wide.cursor_byte_offset(), 1);
+        assert_eq!(wide.display_lines()[0].text, "  ");
     }
 
     #[test]
@@ -698,6 +705,10 @@ mod tests {
         assert_eq!(wide.cursor(), (0, 6));
         assert_eq!(wide.cursor_byte_offset(), "$ 中新".len());
         assert_eq!(wide.display_lines()[0].text, "$ 中新 ");
+        let mut overlap = Screen::with_size(20, 6);
+        overlap.feed_with_width("a中z\r新", |ch| if ch.is_ascii() { 1 } else { 2 });
+        assert_eq!(overlap.cursor(), (0, 2));
+        assert_eq!(overlap.display_lines()[0].text, "新 z");
         screen.feed("\u{1b}[?2004h");
         assert!(screen.bracketed_paste);
         let sparse = plain_output(&format!("{}X", "\u{1b}[65535C".repeat(100)));

@@ -263,12 +263,11 @@ pub struct TargetAuthorizer {
     /// `consume_dispatch_permit` arms that ticket and leaves it in place.
     /// A second consume, a wrong key, or a stale generation is denied and
     /// does not retire it. `retire_inflight` removes it after the platform
-    /// call. `grant`, `revoke`, and `revoke_scope` bump the generation and
-    /// drop the target's tickets, so a replaced grant cannot authorize a
-    /// call that is already in flight.
+    /// call. `grant` and `revoke` bump the generation and drop the target's
+    /// tickets. `revoke_scope` removes the entire run's ledger.
     dispatch_permits: HashMap<(Scope, TargetIdentity, String), DispatchTicket>,
-    /// Monotonic generation per scope and target. A ticket is current only
-    /// while its recorded generation still matches.
+    /// Generation per target during a scope's lifetime. A ticket is current
+    /// only while its recorded generation still matches.
     generations: HashMap<(Scope, TargetIdentity), u64>,
 }
 
@@ -351,10 +350,12 @@ impl TargetAuthorizer {
         self.bump_target(scope, target);
     }
 
-    /// Drop every grant of a run (run teardown). Other runs keep theirs.
+    /// Drop a run's grants, dispatch tickets and generations. Other runs keep theirs.
     pub fn revoke_scope(&mut self, scope: &Scope) {
         self.grants.retain(|(held, _), _| held != scope);
-        self.bump_scope(scope);
+        self.dispatch_permits
+            .retain(|(held, _, _), _| held != scope);
+        self.generations.retain(|(held, _), _| held != scope);
     }
 
     /// Non-consuming presence check: protected targets are always rejected;
@@ -487,23 +488,6 @@ impl TargetAuthorizer {
         self.generations.insert(key, next);
         self.dispatch_permits
             .retain(|(held_scope, held_target, _), _| held_scope != scope || held_target != target);
-    }
-
-    fn bump_scope(&mut self, scope: &Scope) {
-        let mut targets = HashSet::new();
-        for ((held_scope, held_target), _) in &self.generations {
-            if held_scope == scope {
-                targets.insert(held_target.clone());
-            }
-        }
-        for (held_scope, held_target, _) in self.dispatch_permits.keys() {
-            if held_scope == scope {
-                targets.insert(held_target.clone());
-            }
-        }
-        for target in targets {
-            self.bump_target(scope, &target);
-        }
     }
 }
 
@@ -920,6 +904,10 @@ mod tests {
             authorizer.check(&scope(), &site("https://example.com")),
             Err(TargetError::NotAuthorized)
         );
+        assert!(authorizer
+            .generations
+            .keys()
+            .all(|(held, _)| held != &scope()));
         assert!(authorizer.check(&other_run, &editor()).is_ok());
     }
 

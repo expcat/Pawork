@@ -202,6 +202,8 @@ struct DesktopState {
     /// exclusive shared boundary — a second run gets a visible conflict,
     /// never silent serialization or shared observations.
     owner: Option<(String, Instant)>,
+    /// Occupancy identity, stable across calls by the same live owner.
+    owner_epoch: u64,
     generation: u64,
     latest: Option<Lease>,
 }
@@ -223,6 +225,7 @@ impl DesktopSession {
             operation: Mutex::new(()),
             state: Mutex::new(DesktopState {
                 owner: None,
+                owner_epoch: 0,
                 generation: 0,
                 latest: None,
             }),
@@ -269,7 +272,7 @@ impl Computer {
     /// live owner is [`Error::Conflict`]. The call does not grant input and does
     /// not open the backend.
     pub fn claim_shared(scope: &str) -> Result<(), Error> {
-        claim(&shared_isolated_session(), scope)
+        claim(&shared_isolated_session(), scope).map(|_| ())
     }
 
     /// Crop one window out of the shared RFB framebuffer. Does not open a second client.
@@ -288,6 +291,13 @@ impl Computer {
         }
     }
 
+    fn release_current(&self, scope: &str, owner_epoch: u64) {
+        match self.session.state.lock() {
+            Ok(mut state) if state.owner_epoch == owner_epoch => abandon(&mut state, scope),
+            _ => {}
+        }
+    }
+
     /// `scope` identifies the host run. An observation authorizes at most one input
     /// in that run; it is invalidated before any virtual input, including failures.
     pub fn execute(
@@ -298,20 +308,18 @@ impl Computer {
     ) -> Result<Output, Error> {
         // Ownership gate before any lock waiting or backend access: a second
         // run gets a visible conflict immediately, never a silent queue.
-        claim(&self.session, scope)?;
+        let owner_epoch = claim(&self.session, scope)?;
         let _operation = self
             .session
             .operation
             .lock()
             .map_err(|_| Error::Backend("desktop operation lock poisoned".into()))?;
-        // Re-check after waiting for an in-flight operation: another run may
-        // have claimed the desktop while this call was queued.
-        claim(&self.session, scope)?;
         if cancelled() {
-            self.release(scope);
+            self.release_current(scope, owner_epoch);
             return Err(Error::Cancelled);
         }
-        let permissions = self.run_backend(scope, cancelled, || self.backend.permissions())?;
+        let permissions =
+            self.run_backend(scope, owner_epoch, cancelled, || self.backend.permissions())?;
         if matches!(action, Action::Status {}) {
             return Ok(Output {
                 observation: None,
@@ -325,7 +333,8 @@ impl Computer {
             return Err(Error::Permission("isolated desktop capture"));
         }
         if matches!(action, Action::Screenshot {}) {
-            let (observation, jpeg) = self.capture_observation(scope, cancelled, None)?;
+            let (observation, jpeg) =
+                self.capture_observation(scope, owner_epoch, cancelled, None)?;
             return Ok(Output {
                 observation: Some(observation),
                 permissions: None,
@@ -343,6 +352,7 @@ impl Computer {
                 .state
                 .lock()
                 .map_err(|_| Error::Backend("desktop state lock poisoned".into()))?;
+            verify_owned(&mut state, scope, owner_epoch)?;
             let lease = state.latest.take().ok_or(Error::Stale)?;
             if lease.generation != state.generation
                 || lease.scope != scope
@@ -352,7 +362,7 @@ impl Computer {
             }
             (lease, state.generation)
         };
-        if self.run_backend(scope, cancelled, || self.backend.desktop())?
+        if self.run_backend(scope, owner_epoch, cancelled, || self.backend.desktop())?
             != lease.observation.desktop
         {
             return Err(Error::Stale);
@@ -364,7 +374,7 @@ impl Computer {
                 .state
                 .lock()
                 .map_err(|_| Error::Backend("desktop state lock poisoned".into()))?;
-            verify_owned(&mut state, scope)?;
+            verify_owned(&mut state, scope, owner_epoch)?;
             if generation != state.generation {
                 return Err(Error::Stale);
             }
@@ -372,7 +382,7 @@ impl Computer {
             state.generation
         };
         if cancelled() {
-            self.release(scope);
+            self.release_current(scope, owner_epoch);
             return Err(Error::Cancelled);
         }
         // Ownership revocation is part of the backend's cancellation
@@ -380,19 +390,15 @@ impl Computer {
         // its remaining events the moment its run is released (or the
         // desktop is taken over); the backend balances key/button state on
         // cancellation.
-        let session = self.session.clone();
-        let dispatch_scope = scope.to_string();
-        let revoked = move || match session.state.lock() {
+        let revoked = || match self.session.state.lock() {
             Ok(state) => {
-                !state
-                    .owner
-                    .as_ref()
-                    .is_some_and(|(owner, _)| owner.as_str() == dispatch_scope)
+                state.owner.is_none()
+                    || state.owner_epoch != owner_epoch
                     || state.generation != dispatch_generation
             }
             Err(_) => true,
         };
-        self.run_backend(scope, cancelled, || {
+        self.run_backend(scope, owner_epoch, cancelled, || {
             self.backend.input(input, &|| cancelled() || revoked())
         })?;
         // CU-10: the dispatched input is a fact, not an effect proof. The
@@ -400,11 +406,15 @@ impl Computer {
         // the actual state; when that capture fails the dispatch already
         // happened and is reported as fact with the failure — never erased
         // by an error and never retried here.
-        let (observation, jpeg, observation_failure) =
-            match self.capture_observation(scope, cancelled, Some(dispatch_generation)) {
-                Ok((observation, jpeg)) => (Some(observation), Some(jpeg), None),
-                Err(error) => (None, None, Some(error.to_string())),
-            };
+        let (observation, jpeg, observation_failure) = match self.capture_observation(
+            scope,
+            owner_epoch,
+            cancelled,
+            Some(dispatch_generation),
+        ) {
+            Ok((observation, jpeg)) => (Some(observation), Some(jpeg), None),
+            Err(error) => (None, None, Some(error.to_string())),
+        };
         Ok(Output {
             observation,
             permissions: None,
@@ -428,6 +438,7 @@ impl Computer {
     fn capture_observation(
         &self,
         scope: &str,
+        owner_epoch: u64,
         cancelled: &dyn Fn() -> bool,
         dispatch_generation: Option<u64>,
     ) -> Result<(Observation, Vec<u8>), Error> {
@@ -437,19 +448,17 @@ impl Computer {
                 .state
                 .lock()
                 .map_err(|_| Error::Backend("desktop state lock poisoned".into()))?;
-            if let Some(expected) = dispatch_generation {
-                verify_owned(&mut state, scope)?;
-                if state.generation != expected {
-                    return Err(Error::Stale);
-                }
+            verify_owned(&mut state, scope, owner_epoch)?;
+            if dispatch_generation.is_some_and(|expected| state.generation != expected) {
+                return Err(Error::Stale);
             }
             state.latest = None;
             state.generation += 1;
             state.generation
         };
-        let capture = self.run_backend(scope, cancelled, || self.backend.capture())?;
+        let capture = self.run_backend(scope, owner_epoch, cancelled, || self.backend.capture())?;
         if cancelled() {
-            self.release(scope);
+            self.release_current(scope, owner_epoch);
             return Err(Error::Cancelled);
         }
         if capture.width == 0
@@ -463,7 +472,9 @@ impl Computer {
                 "screenshot exceeds dimensions or byte budget".into(),
             ));
         }
-        if self.run_backend(scope, cancelled, || self.backend.desktop())? != capture.desktop {
+        if self.run_backend(scope, owner_epoch, cancelled, || self.backend.desktop())?
+            != capture.desktop
+        {
             return Err(Error::Stale);
         }
         let observation = Observation {
@@ -484,10 +495,8 @@ impl Computer {
                 .map_err(|_| Error::Backend("desktop state lock poisoned".into()))?;
             // Store the lease only while this run still owns the desktop:
             // a concurrent host release must not resurrect a handle.
-            verify_owned(&mut state, scope)?;
-            // The screenshot's generation must still be current: a
-            // release that let the same scope re-claim (a queued call)
-            // must not deliver an observation that is stale on arrival.
+            verify_owned(&mut state, scope, owner_epoch)?;
+            // The screenshot's generation must still be current.
             if generation != state.generation {
                 return Err(Error::Stale);
             }
@@ -501,19 +510,27 @@ impl Computer {
         Ok((observation, capture.jpeg))
     }
 
-    /// Run one backend call of a claimed operation. When the host cancelled
-    /// while the backend was failing, ownership is released so an error path
-    /// cannot strand occupancy; the original error is returned unchanged.
+    /// Recheck the original occupancy before backend access, including after
+    /// the operation lock wait. On cancellation only that occupancy is released.
     fn run_backend<T>(
         &self,
         scope: &str,
+        owner_epoch: u64,
         cancelled: &dyn Fn() -> bool,
         call: impl FnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
+        {
+            let mut state = self
+                .session
+                .state
+                .lock()
+                .map_err(|_| Error::Backend("desktop state lock poisoned".into()))?;
+            verify_owned(&mut state, scope, owner_epoch)?;
+        }
         match call() {
             Err(error) => {
                 if matches!(error, Error::Cancelled) || cancelled() {
-                    self.release(scope);
+                    self.release_current(scope, owner_epoch);
                 }
                 Err(error)
             }
@@ -525,19 +542,25 @@ impl Computer {
 /// Claim or refresh this scope's ownership of the desktop. A different
 /// live owner is a visible conflict; an owner idle past [OWNERSHIP_TTL] is
 /// treated as gone (its observations are expired anyway).
-fn claim_state(state: &mut DesktopState, scope: &str) -> Result<(), Error> {
-    match &state.owner {
-        Some((owner, active)) if owner.as_str() != scope && active.elapsed() < OWNERSHIP_TTL => {
-            Err(Error::Conflict(owner.clone()))
+fn claim_state(state: &mut DesktopState, scope: &str) -> Result<u64, Error> {
+    match &mut state.owner {
+        Some((owner, active)) if active.elapsed() < OWNERSHIP_TTL => {
+            if owner != scope {
+                return Err(Error::Conflict(owner.clone()));
+            }
+            *active = Instant::now();
+            Ok(state.owner_epoch)
         }
         _ => {
             state.owner = Some((scope.into(), Instant::now()));
-            Ok(())
+            state.owner_epoch += 1;
+            state.latest = None;
+            Ok(state.owner_epoch)
         }
     }
 }
 
-fn claim(session: &DesktopSession, scope: &str) -> Result<(), Error> {
+fn claim(session: &DesktopSession, scope: &str) -> Result<u64, Error> {
     let mut state = session
         .state
         .lock()
@@ -548,13 +571,14 @@ fn claim(session: &DesktopSession, scope: &str) -> Result<(), Error> {
 /// Verify that `scope` still owns the desktop without ever claiming it.
 /// In-flight operations must not resurrect a slot the host released: a
 /// freed desktop reads as cancelled, a new owner as a visible conflict.
-fn verify_owned(state: &mut DesktopState, scope: &str) -> Result<(), Error> {
-    match &state.owner {
-        Some((owner, _)) if owner.as_str() == scope => {
-            state.owner = Some((scope.into(), Instant::now()));
+fn verify_owned(state: &mut DesktopState, scope: &str, owner_epoch: u64) -> Result<(), Error> {
+    match &mut state.owner {
+        Some((owner, _)) if owner != scope => Err(Error::Conflict(owner.clone())),
+        Some(_) if state.owner_epoch != owner_epoch => Err(Error::Stale),
+        Some((_, active)) => {
+            *active = Instant::now();
             Ok(())
         }
-        Some((owner, _)) => Err(Error::Conflict(owner.clone())),
         None => Err(Error::Cancelled),
     }
 }
@@ -914,8 +938,8 @@ mod tests {
         let c = Computer::new(backend.clone());
         let id = observe(&c);
         // The last input event has landed; before the post-input capture
-        // starts, the host releases the run and a queued call from the same
-        // scope re-claims the desktop (the CU-09 interleaving). The old
+        // starts, the host releases the run and a new call from the same
+        // scope claims the desktop. The old
         // call must not adopt the new generation and mint a lease across
         // the release.
         let session = c.session.clone();
@@ -1127,6 +1151,29 @@ mod tests {
     }
 
     #[test]
+    fn release_while_waiting_for_the_operation_lock_does_not_reclaim() {
+        let backend = Arc::new(Fake::new());
+        let c = Computer::new(backend.clone());
+        std::thread::scope(|threads| {
+            let operation = c.session.operation.lock().unwrap();
+            let queued = threads.spawn(|| c.execute("run-1", Action::Screenshot {}, &|| false));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while c.session.state.lock().unwrap().owner.is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "queued action never claimed the desktop"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            c.release("run-1");
+            drop(operation);
+            assert!(matches!(queued.join().unwrap(), Err(Error::Cancelled)));
+        });
+        assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
+        observe_as(&c, "run-2");
+    }
+
+    #[test]
     fn release_after_the_lease_is_taken_prevents_input_dispatch() {
         let backend = Arc::new(Fake::new());
         let c = Computer::new(backend.clone());
@@ -1220,7 +1267,7 @@ mod tests {
             if method == "capture" {
                 let mut state = session.state.lock().unwrap();
                 abandon(&mut state, "run-1");
-                // A queued call from the same run re-claims the freed slot
+                // A new call from the same scope claims the freed slot
                 // while the in-flight screenshot is still capturing.
                 claim_state(&mut state, "run-1").unwrap();
             }

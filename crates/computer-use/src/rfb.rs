@@ -273,8 +273,8 @@ impl Connection {
                         let scale = (MAX_IMAGE_EDGE as f64 / width.max(height) as f64).min(1.0);
                         let scaled = image::imageops::resize(
                             &raw,
-                            (width as f64 * scale).round() as u32,
-                            (height as f64 * scale).round() as u32,
+                            ((width as f64 * scale).round() as u32).max(1),
+                            ((height as f64 * scale).round() as u32).max(1),
                             FilterType::Triangle,
                         );
                         for quality in [75, 50, 30] {
@@ -599,5 +599,21 @@ mod tests {
             }
             thread.join().unwrap();
         }
+    }
+
+    #[test]
+    fn thin_frame_stays_one_pixel_high_after_scaling() {
+        let (stream, thread) = pair(|mut s| {
+            server(&mut s, DESKTOP_NAME, 4096);
+            read::<20>(&mut s);
+            read::<8>(&mut s);
+            read::<10>(&mut s);
+            s.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 16, 0, 0, 1, 0, 0, 0, 0])
+                .unwrap();
+            s.write_all(&vec![0; 4096 * 4]).unwrap();
+        });
+        let capture = Connection::open(stream).unwrap().capture().unwrap();
+        assert_eq!((capture.width, capture.height), (MAX_IMAGE_EDGE, 1));
+        thread.join().unwrap();
     }
 }

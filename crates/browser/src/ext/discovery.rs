@@ -6,8 +6,8 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -63,14 +63,20 @@ pub fn write_discovery(data_dir: &Path, entry: &BridgeDiscovery) -> io::Result<(
     });
     let body = serde_json::to_vec(&payload)?;
     let target = dir.join(format!("{}-{}.json", entry.browser.name(), entry.pid));
-    let temp = dir.join(format!(
-        ".{}.tmp",
-        target.file_name().unwrap().to_string_lossy()
-    ));
-    fs::write(&temp, &body)?;
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&temp, &target)?;
-    Ok(())
+    let temp = dir.join(format!(".{}.tmp", super::protocol::process_generation()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(&body))
+        .and_then(|()| fs::rename(&temp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Remove one bridge's discovery entry (best effort, used on shutdown).
