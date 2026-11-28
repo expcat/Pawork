@@ -141,7 +141,7 @@
    - 材料总上限 16,384 字符、单消息最多 4,096、单项最多 2,048，截断保留首尾预览并标记；嵌套最大深度 8。已知窗口用注入估算器缩减每条消息份额，连摘要指令都放不下时不请求 Provider；窗口未知保持 None。
    - 收集正文上限 8,192 字符（外加背景/损失说明）；失败或空结果丢弃部分输出，降级为同一提取器生成的最多 8,192 字符预览，明确原因与可能丢失事实。摘要末尾追加但标记为较早历史背景，不覆盖最近用户请求。
    - `context.compaction_summary` 记录 `model/fallback/cancelled`、`fallback_reason`（provider_error/empty_response/input_budget_exhausted）、安全错误种类、输入/输出截断、源消息数、估算/预算及可选真实 usage；不记录参数/正文/错误字符串。`accounting=diagnostic_only`，不改正式计费与 Goal 预算。
-4. `LoopContext::compact_history(reason, summary_text)`：`Err` → 终止当前 run；`Ok(outcome)` 提供持久化水位。
+4. `LoopContext::compact_history(reason, summary_text)`：`Err` → 终止当前 run。自动路径下非取消的宿主错误先发 `RunFailed`（`ErrorCategory::Internal`，message 为宿主错误文本，usage 为已累计 run 用量）再返回原 `EngineError`，run 留有唯一终态；宿主返回取消仍走唯一 `RunCancelled`。手动入口不是 run，只返回错误、不发 `RunFailed`。`Ok(outcome)` 提供持久化水位。
 5. 事件三连：`CompactionStarted { source_event_count }`（host 回传值，无 outcome 时用被压缩消息数）→ `MessageCommitted`（summary 为 User 角色新消息）→ `CompactionCompleted { summary_message_id, compacted_through }`（无 outcome 时 `compacted_through = 0`，fail-safe：无持久化水位不折叠任何已投影消息）。
 6. 重建消息列表 = `retained tail + [summary]`（与持久消息 sequence 同序，自动路径随后重注入资源层前缀）。App 只将当前投影可见的消息送入 retention，避免再次压缩时已折叠的调用影响新切点。
 
@@ -169,7 +169,7 @@ API 1.24 视频引用：context token 估算只统计 URL 字符文本，不能�
 - **不按 Provider 名称分支**：`src/` 出现任何已知 provider 名串即红线违规（`tests/no_provider_branch.rs` 守护，名单自 `CHANNEL_REGISTRY` 派生 + 基线别名）。压缩 = 重写前缀 = 缓存失效，不做任何厂商 cache 特例。
 - **依赖红线**：生产依赖唯一 `pawork-*` 为 `pawork-domain`（`tests/domain_only.rs` 守护）；不依赖 tools / exec / storage / policy。工具执行与落库由宿主注入；杀树由取消令牌桥到 exec 的 `ProcessTreeGuard`，engine 不链接 exec。
 - **`run_turn` 透传**：`ProviderStreamEvent` 14 变体全部由 provider 发射、sink 原样接收，engine 不滤不删；预取消时不调 provider 直接 `ProviderError::cancelled`。
-- **压缩失败即失败**：`compact_history` 的宿主错误必须终止当前 run；无持久化 outcome 时水位只能为 0，不得拿摘要事件自身 sequence 代替。
+- **压缩失败即失败**：`compact_history` 的宿主错误必须终止当前 run；无持久化 outcome 时水位只能为 0，不得拿摘要事件自身 sequence 代替。宿主错误（非取消）与 sink persist 失败同为 `EngineError::Sink`，engine 按来源区分：前者事件出口仍可用，自动路径先落 `RunFailed` 再返回；后者不补终态。
 - **fail-closed 审批**：gate 向量长度与调用数不匹配时全部按 Denied 处理，不执行任何工具。
 - **截断保底**：硬限截断永不丢最后 `retained_messages` 条，也不丢 System 消息。
 - **usage 口径**：run 级累计为饱和加法；内部摘要请求的 usage 不计入；全零 usage 在终态事件中省略为 None。

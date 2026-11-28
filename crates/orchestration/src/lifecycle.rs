@@ -342,7 +342,12 @@ pub fn replay_workers(events: &[OrchestrationEvent]) -> BTreeMap<AgentId, Worker
     for event in events {
         match event {
             OrchestrationEvent::WorkerCreated { agent_id, .. } => {
-                states.insert(agent_id.clone(), WorkerState::Created);
+                if !states
+                    .get(agent_id)
+                    .is_some_and(|state| state.is_terminal())
+                {
+                    states.insert(agent_id.clone(), WorkerState::Created);
+                }
             }
             OrchestrationEvent::WorkerAdmitted { agent_id, .. } => {
                 apply_replay(&mut states, agent_id, WorkerTransition::Admit);
@@ -351,7 +356,12 @@ pub fn replay_workers(events: &[OrchestrationEvent]) -> BTreeMap<AgentId, Worker
                 apply_replay(&mut states, agent_id, WorkerTransition::Start);
             }
             OrchestrationEvent::WorkerRunning { agent_id, .. } => {
-                apply_replay(&mut states, agent_id, WorkerTransition::BeginRunning);
+                let transition = if states.get(agent_id) == Some(&WorkerState::Waiting) {
+                    WorkerTransition::Resume
+                } else {
+                    WorkerTransition::BeginRunning
+                };
+                apply_replay(&mut states, agent_id, transition);
             }
             OrchestrationEvent::WorkerWaiting { agent_id, .. } => {
                 apply_replay(&mut states, agent_id, WorkerTransition::BeginWaiting);
@@ -379,7 +389,7 @@ pub fn replay_workers(events: &[OrchestrationEvent]) -> BTreeMap<AgentId, Worker
 ///
 /// 重放是容错的：终态事件（Complete / Cancel / Fail）直接落到对应终态，
 /// 不要求中间事件完整（事件日志可能因崩溃截断）；非终态事件仍走严格状态机，
-/// 非法时静默跳过。终态之后的迟到事件一律忽略。
+/// 非法时静默跳过。终态之后的迟到事件（含另一条终态）一律忽略，首个终态胜出。
 fn apply_replay(
     states: &mut BTreeMap<AgentId, WorkerState>,
     agent_id: &AgentId,
@@ -388,6 +398,9 @@ fn apply_replay(
     let Some(state) = states.get_mut(agent_id) else {
         return;
     };
+    if state.is_terminal() {
+        return;
+    }
     let next = match t {
         WorkerTransition::Complete => Some(WorkerState::Completed),
         WorkerTransition::Cancel => Some(WorkerState::Cancelled),
@@ -538,10 +551,18 @@ mod tests {
                 agent_id: AgentId::new("a"),
                 at_ms: 3,
             },
+            OrchestrationEvent::WorkerWaiting {
+                agent_id: AgentId::new("a"),
+                at_ms: 4,
+            },
+            OrchestrationEvent::WorkerRunning {
+                agent_id: AgentId::new("a"),
+                at_ms: 5,
+            },
             created_event("b"),
             OrchestrationEvent::WorkerAdmitted {
                 agent_id: AgentId::new("b"),
-                at_ms: 4,
+                at_ms: 6,
             },
             // 与 worker 状态无关的事件应被忽略。
             OrchestrationEvent::TaskCreated {
@@ -575,6 +596,13 @@ mod tests {
                 agent_id: AgentId::new("a"),
                 at_ms: 2,
             },
+            // 迟到的另一条终态同样不得改写首个终态。
+            OrchestrationEvent::WorkerFailed {
+                agent_id: AgentId::new("a"),
+                at_ms: 3,
+                reason: "late failure".into(),
+            },
+            created_event("a"),
         ];
         let states = replay_workers(&events);
         assert_eq!(states[&AgentId::new("a")], WorkerState::Completed);

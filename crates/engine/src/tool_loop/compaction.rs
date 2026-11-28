@@ -185,6 +185,40 @@ pub(super) fn estimate_tool_result_tokens(
         .sum()
 }
 
+/// [`apply_context_limits`] 的失败来源。事件出口 persist 失败后不得补终态，
+/// 而宿主压缩回调（[`LoopContext::compact_history`]）失败时出口仍可用，run
+/// 需要先落 `RunFailed` 再返回；两者都是 `EngineError::Sink`，只能按来源区分。
+pub(super) enum ContextLimitError {
+    Engine(EngineError),
+    CompactHistory(EngineError),
+}
+
+impl ContextLimitError {
+    pub(super) fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Engine(error) | Self::CompactHistory(error) => error.is_cancelled(),
+        }
+    }
+
+    pub(super) fn into_engine(self) -> EngineError {
+        match self {
+            Self::Engine(error) | Self::CompactHistory(error) => error,
+        }
+    }
+}
+
+impl From<EngineError> for ContextLimitError {
+    fn from(error: EngineError) -> Self {
+        Self::Engine(error)
+    }
+}
+
+impl From<ProviderError> for ContextLimitError {
+    fn from(error: ProviderError) -> Self {
+        Self::Engine(error.into())
+    }
+}
+
 /// 触发判定与消息集收敛（compute_compaction 语义：硬限优先、软限次之）：
 ///
 /// - 软限命中先走压缩链（摘要 + 事件三连 + 重建 retained tail 与 summary）；
@@ -199,7 +233,7 @@ pub(super) async fn apply_context_limits(
     current: &mut CanonicalModelRequest,
     estimate: &mut InputEstimate,
     cancel: CancellationToken,
-) -> Result<(), EngineError> {
+) -> Result<(), ContextLimitError> {
     let (Some(limits), Some(estimator)) = (context.limits.as_ref(), context.estimator.as_deref())
     else {
         return Ok(());
@@ -582,6 +616,7 @@ impl Material {
 /// 被压缩区间为空（消息数不超过 retained）时返回 None；source_event_count 取
 /// host 回传值，无 outcome 时用被压缩消息数；compacted_through 无 outcome 时
 /// 为 0（fail-safe：无持久化水位时不折叠任何已投影消息，摘要与尾部全保留）。
+/// 宿主回调失败标记为 [`ContextLimitError::CompactHistory`]，其余失败不标来源。
 async fn compact_messages(
     provider: &dyn ModelProvider,
     emitter: &EventEmitter<'_>,
@@ -592,7 +627,7 @@ async fn compact_messages(
     messages: &[Message],
     context: &TurnContext,
     cancel: CancellationToken,
-) -> Result<Option<Vec<Message>>, EngineError> {
+) -> Result<Option<Vec<Message>>, ContextLimitError> {
     let candidate = messages.len().saturating_sub(context.retained_messages);
     let split = tool_interaction_boundaries(messages)
         .into_iter()
@@ -626,7 +661,8 @@ async fn compact_messages(
 
     let outcome = loop_ctx
         .compact_history(reason, &summary_text, cancel)
-        .await?;
+        .await
+        .map_err(ContextLimitError::CompactHistory)?;
     let source_event_count = outcome
         .as_ref()
         .map(|outcome| outcome.source_event_count)
@@ -758,7 +794,7 @@ pub async fn run_manual_compaction(
         &next_sequence,
         events,
     );
-    compact_messages(
+    let rebuilt = compact_messages(
         provider,
         &emitter,
         loop_ctx,
@@ -770,9 +806,7 @@ pub async fn run_manual_compaction(
         cancel,
     )
     .await
-    .and_then(|rebuilt| {
-        rebuilt.ok_or_else(|| {
-            EngineError::sink("nothing to compact before a complete tool interaction")
-        })
-    })
+    .map_err(ContextLimitError::into_engine)?;
+    rebuilt
+        .ok_or_else(|| EngineError::sink("nothing to compact before a complete tool interaction"))
 }

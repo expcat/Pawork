@@ -59,7 +59,7 @@
 - `WorkerState`：`Created → Admitted → Starting → Running ↔ Waiting`，活动态可 `→ Cancelling → Cancelled` 或 `→ Failed`，`Starting|Running|Waiting → Completed`；`is_terminal` / `is_active`。终态拒绝一切转换（`LifecycleError::FromTerminal`）。
 - `transition(from, t)` 纯函数；`WorkerStateMachine::apply` 返回新状态。终态/生命周期事件由 supervisor 手工构造（携带 agent_id / at_ms / reason 等完整负载），不经事件提示双轨。
 - `OrchestrationEvent`（serde `tag = "type", content = "data"`）：Worker 九件套（Created/Admitted/Started/Running/Waiting/Completed/Cancelling/Cancelled/Failed）+ Task 七件套（Created/Ready/Assigned/Completed/Failed/Retried/Cancelled）+ `BudgetExceeded` + `ConcurrencyDenied` + Patch 三件套（Proposed/Merged/Conflict）。
-- `replay_workers(&[OrchestrationEvent]) -> BTreeMap<AgentId, WorkerState>`：事件溯源重建；终态事件（Complete/Cancel/Fail）直接落终态、不要求中间事件完整（日志可能因崩溃截断），非终态事件走严格状态机、非法静默跳过，终态后迟到事件忽略。
+- `replay_workers(&[OrchestrationEvent]) -> BTreeMap<AgentId, WorkerState>` 按事件流重建状态。非终态转换沿用状态机，非法转换静默跳过。`WorkerRunning` 在 `Starting` 时走 `BeginRunning`，在 `Waiting` 时走 `Resume`。已登记的 worker 即使缺少中间事件，也可由终态事件（Complete/Cancel/Fail）直接进入终态。首个终态胜出，随后到达的事件（含重复 `WorkerCreated`）均忽略。
 
 ### 3.4 任务图 / worktree / merge / identity
 

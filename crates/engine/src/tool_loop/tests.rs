@@ -2508,6 +2508,30 @@ async fn compact_history_error_fails_the_run_instead_of_being_swallowed() {
         !sink.types().contains(&"CompactionStarted"),
         "host 失败后不得继续发压缩事件三连"
     );
+    // 宿主回调失败时事件出口仍可用：run 必须留下唯一终态 RunFailed，
+    // 否则 CLI 路径的 run 停在 running 直到重启清扫。
+    let events = sink.snapshot();
+    let terminal_count = events
+        .iter()
+        .filter(|envelope| {
+            matches!(
+                envelope.payload,
+                AgentEvent::RunFailed { .. }
+                    | AgentEvent::RunCancelled { .. }
+                    | AgentEvent::RunCompleted { .. }
+            )
+        })
+        .count();
+    assert_eq!(terminal_count, 1, "exactly one terminal event: {events:?}");
+    assert!(
+        matches!(
+            events.last().map(|envelope| &envelope.payload),
+            Some(AgentEvent::RunFailed { error, usage: None })
+                if error.category == ErrorCategory::Internal
+                    && error.message == "session store unavailable"
+        ),
+        "host 失败必须落 RunFailed 终态: {events:?}"
+    );
 }
 
 #[tokio::test]

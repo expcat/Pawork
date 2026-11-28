@@ -26,7 +26,7 @@ use approval::{wait_and_apply, ApprovalWait};
 pub use compaction::run_manual_compaction;
 use compaction::{
     apply_context_limits, apply_injected_layers, estimate_input, estimate_tool_result_tokens,
-    injected_layers_details,
+    injected_layers_details, ContextLimitError,
 };
 use exec::{pending_invocations, snapshot_execute_commit, ToolRound};
 use round::{assistant_message, collect_stream_round, saturating_add_usage, StreamRound};
@@ -253,7 +253,23 @@ pub async fn run_session(
             if error.is_cancelled() {
                 return emit_cancelled(&emitter, "turn cancelled", &run_usage).await;
             }
-            return Err(error);
+            // 宿主压缩回调失败时事件出口仍可用：先落 RunFailed 终态再返回原错误。
+            // sink persist 失败（Engine 变体）不补终态。
+            if let ContextLimitError::CompactHistory(inner) = &error {
+                emitter
+                    .emit(AgentEvent::RunFailed {
+                        error: ErrorContext {
+                            category: ErrorCategory::Internal,
+                            message: inner.to_string(),
+                            retryable: false,
+                            retry_after_ms: None,
+                            diagnostics: Default::default(),
+                        },
+                        usage: optional_usage(&run_usage),
+                    })
+                    .await?;
+            }
+            return Err(error.into_engine());
         }
 
         if context.estimator.is_some() {
