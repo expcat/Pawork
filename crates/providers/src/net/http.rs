@@ -118,8 +118,20 @@ pub struct HttpClient {
     config: HttpClientConfig,
 }
 
-/// 字节流（由 [`HttpClient::post_stream`] 返回）。
+/// 字节流（由 [`HttpClient::post_stream_with_headers`] 返回）。
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>>;
+
+pub(crate) async fn read_stream_chunk(
+    stream: &mut ByteStream,
+    cancel: &CancellationToken,
+    cancelled_message: &'static str,
+) -> Result<Option<Bytes>, ProviderError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ProviderError::cancelled(cancelled_message)),
+        item = stream.next() => item.transpose(),
+    }
+}
 
 /// JSON 正文与 SSE 分别限制内存；生图与异步媒体任务共用同一读取边界。
 pub(crate) const MAX_JSON_BYTES: usize = 1024 * 1024;
@@ -129,14 +141,9 @@ pub(crate) async fn read_json_stream(
     cancel: CancellationToken,
 ) -> Result<serde_json::Value, ProviderError> {
     let mut bytes = Vec::new();
-    loop {
-        let item = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(ProviderError::cancelled("JSON response cancelled")),
-            item = stream.next() => item,
-        };
-        let Some(item) = item else { break };
-        let chunk = item?;
+    while let Some(chunk) =
+        read_stream_chunk(&mut stream, &cancel, "JSON response cancelled").await?
+    {
         if chunk.len() > MAX_JSON_BYTES - bytes.len() {
             return Err(ProviderError::new(
                 ProviderErrorKind::MalformedResponse,
@@ -272,21 +279,8 @@ impl HttpClient {
             }
             response = &mut send_fut => {
                 let response = response.map_err(http_error)?;
-                if !response.status().is_success() {
-                    let status = response.status();
-                    let retry_after = response
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    drop(response);
-                    return Err(classify_status(status, retry_after.as_deref()));
-                }
-                let value = response
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(http_error)?;
-                Ok(value)
+                let stream = self.handle_response(response).await?;
+                read_json_stream(stream, cancel.clone()).await
             }
         }
     }
@@ -330,7 +324,7 @@ pub fn is_local_target(host: &str) -> bool {
 pub fn loopback_aware_proxy(proxy: &str) -> Result<reqwest::Proxy, String> {
     let parsed: reqwest::Url = proxy
         .parse()
-        .map_err(|err| format!("invalid proxy {}: {err}", redact_proxy_url(proxy)))?;
+        .map_err(|err| format!("invalid proxy URL: {err}"))?;
     Ok(reqwest::Proxy::custom(move |url| {
         if is_local_target(url.host_str().unwrap_or_default()) {
             None
@@ -340,24 +334,12 @@ pub fn loopback_aware_proxy(proxy: &str) -> Result<reqwest::Proxy, String> {
     }))
 }
 
-/// Debug / 错误消息只保留 scheme/host/port，剥掉 userinfo（以及 path/query/fragment）。
+/// Debug 只保留可解析 URL 的 origin。
 fn redact_proxy_url(proxy: &str) -> String {
     match proxy.parse::<reqwest::Url>() {
         Ok(url) => super::redact_url_origin(&url),
-        Err(_) => strip_userinfo(proxy),
+        Err(_) => "[REDACTED]".into(),
     }
-}
-
-fn strip_userinfo(raw: &str) -> String {
-    let Some(scheme_end) = raw.find("://") else {
-        return raw.to_string();
-    };
-    let rest = &raw[scheme_end + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let Some(at) = rest[..authority_end].rfind('@') else {
-        return raw.to_string();
-    };
-    format!("{}{}", &raw[..scheme_end + 3], &rest[at + 1..])
 }
 
 #[cfg(test)]
@@ -431,25 +413,14 @@ mod tests {
         assert!(!debug.contains("/hidden"), "{debug}");
         assert!(!debug.contains("token=abc"), "{debug}");
 
-        let invalid = format!("http://alice:{SECRET}@not a url");
-        let err = loopback_aware_proxy(&invalid).expect_err("invalid proxy");
-        assert!(!err.contains("alice"), "{err}");
-        assert!(!err.contains(SECRET), "{err}");
-        let provider_err = ProviderError::new(ProviderErrorKind::InvalidRequest, err);
-        assert!(
-            !provider_err.message.contains("alice"),
-            "{}",
-            provider_err.message
-        );
-        assert!(
-            !provider_err.message.contains(SECRET),
-            "{}",
-            provider_err.message
-        );
-        assert!(
-            !provider_err.message.contains(&invalid),
-            "{}",
-            provider_err.message
-        );
+        let invalid = HttpClientConfig::builder()
+            .proxy(format!("http://not a host/hidden?token={SECRET}"))
+            .build();
+        let debug = format!("{invalid:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(SECRET));
+        let error = HttpClient::new(invalid).err().expect("invalid proxy");
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(!error.message.contains(SECRET));
     }
 }

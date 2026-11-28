@@ -11,7 +11,7 @@ use pawork_domain::{Citation, ServerToolEvent, ServerToolMappingError, TokenUsag
 use pawork_domain::{ProviderError, ProviderErrorKind, ProviderStreamEvent};
 use serde_json::Value;
 
-use crate::usage::{map_stop_reason, normalize_usage};
+use crate::usage::{map_stop_reason, update_usage};
 
 /// 解析单条 SSE data 时可能得到的流产物。
 #[derive(Debug)]
@@ -55,16 +55,10 @@ pub(crate) fn parse_event(data: &str, state: &mut AnthropicStreamState) -> Vec<S
                     response_id,
                 }));
                 if let Some(usage) = message.get("usage") {
-                    let normalized = normalize_usage(usage);
-                    if normalized != TokenUsage::default() {
-                        state.input_tokens = normalized.input_tokens;
-                        state.cache_read_tokens = normalized.cache_read_tokens;
-                        state.cache_write_tokens = normalized.cache_write_tokens;
-                        if normalized.output_tokens > 0 {
-                            state.output_tokens = normalized.output_tokens;
-                        }
+                    update_usage(usage, &mut state.usage);
+                    if !state.usage.is_zero() {
                         outputs.push(StreamOutput::Event(ProviderStreamEvent::UsageUpdated(
-                            normalized,
+                            state.usage.clone(),
                         )));
                     }
                 }
@@ -290,23 +284,9 @@ pub(crate) fn parse_event(data: &str, state: &mut AnthropicStreamState) -> Vec<S
                 }
             }
             if let Some(usage) = value.get("usage") {
-                let normalized = normalize_usage(usage);
-                if normalized.output_tokens > 0 {
-                    state.output_tokens = normalized.output_tokens;
-                }
-                if normalized.cache_read_tokens > 0 {
-                    state.cache_read_tokens = normalized.cache_read_tokens;
-                }
-                if normalized.cache_write_tokens > 0 {
-                    state.cache_write_tokens = normalized.cache_write_tokens;
-                }
+                update_usage(usage, &mut state.usage);
                 outputs.push(StreamOutput::Event(ProviderStreamEvent::UsageUpdated(
-                    TokenUsage {
-                        input_tokens: state.input_tokens,
-                        output_tokens: state.output_tokens,
-                        cache_read_tokens: state.cache_read_tokens,
-                        cache_write_tokens: state.cache_write_tokens,
-                    },
+                    state.usage.clone(),
                 )));
             }
         }
@@ -432,10 +412,7 @@ pub(crate) struct AnthropicStreamState {
     server_tool_results: HashSet<usize>,
     last_server_tool_id: Option<String>,
     pub stop_reason: Option<String>,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    usage: TokenUsage,
     pub finished: bool,
 }
 

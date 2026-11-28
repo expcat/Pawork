@@ -4,7 +4,7 @@ use pawork_domain::{
 };
 use pawork_domain::{
     CanonicalModelRequest, CredentialKind, ModelProvider, PromptCachePreference, ProviderErrorKind,
-    RequestBudget, ResolvedCredential, ResponseFormat, ToolChoice,
+    ProviderStreamEvent, RequestBudget, ResolvedCredential, ResponseFormat, TokenUsage, ToolChoice,
 };
 use pawork_providers::net::http::HttpClientConfig;
 use pawork_providers::{ChatGptConfig, ChatGptProvider};
@@ -111,6 +111,45 @@ async fn oauth_headers_models_and_responses_path_are_wired() {
         .iter()
         .all(|request| !request.headers.contains_key("x-opencode-session")));
     server.verify().await;
+}
+
+#[tokio::test]
+async fn incomplete_response_emits_cached_usage_before_completion() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(common::sse_frames(&[concat!(
+                r#"{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","#,
+                r#""incomplete_details":{"reason":"max_output_tokens"},"#,
+                r#""usage":{"input_tokens":9,"output_tokens":4,"#,
+                r#""input_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}}"#,
+            )])),
+        )
+        .mount(&server)
+        .await;
+
+    let sink = RecordingProviderSink::default();
+    let summary = provider(&server)
+        .stream(&request(), &sink, CancellationToken::new())
+        .await
+        .expect("stream ok");
+    assert_eq!(summary.stop_reason, StopReason::MaxTokens);
+    assert_eq!(summary.response_id.as_deref(), Some("resp_1"));
+    assert_eq!(
+        summary.usage,
+        TokenUsage {
+            input_tokens: 9,
+            output_tokens: 4,
+            cache_read_tokens: 3,
+            cache_write_tokens: 2,
+        }
+    );
+    assert!(matches!(
+        sink.events().as_slice(),
+        [ProviderStreamEvent::UsageUpdated(usage),
+            ProviderStreamEvent::ResponseCompleted(StopReason::MaxTokens)] if usage == &summary.usage
+    ));
 }
 
 #[tokio::test]

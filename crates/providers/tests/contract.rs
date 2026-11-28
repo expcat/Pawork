@@ -1,4 +1,4 @@
-//! Provider Contract Tests：用 wiremock 驱动 OpenAI-compatible 适配器。
+//! Provider Contract Tests：用本地 TCP / wiremock 驱动共享传输与通道适配器。
 //!
 //! 覆盖 ADR-015 用例集：text、tool call、multiple tool calls、usage+stop、
 //! cancel、timeout、rate limit、malformed stream、partial JSON、reconnect、context overflow。
@@ -24,6 +24,9 @@ use pawork_domain::{
     ProviderEventSink, ProviderStreamEvent, RequestBudget, ResolvedCredential, ResponseFormat,
     ToolChoice,
 };
+use pawork_providers::responses::{ResponsesTransport, ResponsesTransportConfig};
+#[cfg(feature = "anthropic")]
+use pawork_providers::{AnthropicConfig, AnthropicProvider};
 use pawork_providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use pawork_testkit::RecordingProviderSink;
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -145,6 +148,30 @@ fn spawn_slow_chunked_server(
         Ok(())
     });
     (format!("http://{address}"), handle)
+}
+
+fn spawn_held_open_sse(
+    body: String,
+) -> (
+    String,
+    std::sync::mpsc::Sender<()>,
+    thread::JoinHandle<std::io::Result<()>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stream server");
+    let address = listener.local_addr().expect("stream server address");
+    let (release, hold_open) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let _ = stream.read(&mut [0_u8; 8192])?;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        )?;
+        let _ = hold_open.recv();
+        Ok(())
+    });
+    (format!("http://{address}"), release, server)
 }
 
 async fn mount_chat_ok(server: &MockServer, body: String) {
@@ -353,6 +380,38 @@ async fn contract_pre_cancel_does_not_send_request() {
 }
 
 #[tokio::test]
+async fn contract_cancellation_wakes_a_stalled_stream_read() {
+    let (base_url, release, server) = spawn_held_open_sse(common::sse_frames(&[
+        r#"{"choices":[{"delta":{"content":"first"}}]}"#,
+    ]));
+    let p = provider_at(base_url, None);
+    let cancel = CancellationToken::new();
+    let sink = RecordingProviderSink::default();
+    let request = request("gpt-4o");
+    let stream = p.stream(&request, &sink, cancel.clone());
+    tokio::pin!(stream);
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| {
+            let result = std::future::Future::poll(stream.as_mut(), cx);
+            // 确认已经收到数据且下一次读取已阻塞，再触发取消。
+            if result.is_pending() && !cancel.is_cancelled() && sink.events().len() == 2 {
+                cancel.cancel();
+            }
+            result
+        }),
+    )
+    .await;
+    drop(release);
+    let error = result.expect("取消应唤醒等待读取的流").expect_err("已取消");
+    server
+        .join()
+        .expect("stream server thread")
+        .expect("stream server IO");
+    assert_eq!(error.kind, ProviderErrorKind::Cancelled);
+}
+
+#[tokio::test]
 async fn contract_timeout_is_normalized() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -515,6 +574,31 @@ async fn contract_malformed_chunk_fails_even_if_done_follows() {
 }
 
 #[tokio::test]
+async fn contract_error_envelope_fails_even_if_done_follows() {
+    let server = MockServer::start().await;
+    mount_chat_ok(
+        &server,
+        common::sse_body(&[
+            r#"{"error":{"code":"upstream_error","message":"upstream-private-secret"}}"#,
+        ]),
+    )
+    .await;
+    let sink = RecordingProviderSink::default();
+    let error = provider(&server, None)
+        .stream(&request("gpt-4o"), &sink, CancellationToken::new())
+        .await
+        .expect_err("错误帧必须终止流");
+    assert_eq!(error.kind, ProviderErrorKind::Unknown);
+    assert_eq!(
+        error.message,
+        "chat completions stream error (code=upstream_error)"
+    );
+    assert!(
+        matches!(sink.events().last(), Some(ProviderStreamEvent::Error(emitted)) if emitted == &error)
+    );
+}
+
+#[tokio::test]
 async fn contract_reconnect_after_interrupted_stream() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -560,22 +644,108 @@ async fn contract_reconnect_after_interrupted_stream() {
 
 #[tokio::test]
 async fn contract_done_without_finish_reason_is_completed() {
-    let server = MockServer::start().await;
     let body = common::sse_body(&[r#"{"choices":[{"delta":{"content":"done"}}]}"#]);
-    mount_chat_ok(&server, body).await;
-
-    let p = provider(&server, None);
+    let (base_url, release, server) = spawn_held_open_sse(body);
+    let p = provider_at(base_url, None);
     let sink = RecordingProviderSink::default();
-    let summary = p
-        .stream(
-            &request("gpt-4o"),
-            &sink,
-            pawork_domain::CancellationToken::new(),
-        )
-        .await
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        p.stream(&request("gpt-4o"), &sink, CancellationToken::new()),
+    )
+    .await;
+    drop(release);
+    let summary = result
+        .expect("收到 [DONE] 后无须等待 HTTP 连接关闭")
         .expect("[DONE] 应正常结束");
 
+    server
+        .join()
+        .expect("stream server thread")
+        .expect("stream server IO");
     assert_eq!(summary.stop_reason, StopReason::Completed);
+    assert_eq!(summary.response_id.as_deref(), Some("trace-1"));
+}
+
+#[tokio::test]
+async fn contract_responses_completion_does_not_wait_for_eof() {
+    let mut body = common::responses_text_stream_body("resp_held", &["done"], (3, 2));
+    body.push_str("data: not-json");
+    let (base_url, release, server) = spawn_held_open_sse(body);
+    let mut config = ResponsesTransportConfig::new(base_url, "test");
+    config.http = pawork_providers::net::http::HttpClientConfig::builder()
+        .disable_system_proxy()
+        .build();
+    let transport = ResponsesTransport::new(
+        config,
+        ResolvedCredential::new(CredentialKind::ApiKey, "sk-test"),
+    )
+    .expect("construct Responses transport");
+    let sink = RecordingProviderSink::default();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        transport.stream(&request("gpt-4o"), &sink, CancellationToken::new()),
+    )
+    .await;
+    drop(release);
+    let summary = result
+        .expect("response.completed 后无须等待 HTTP 连接关闭")
+        .expect("response.completed 应正常结束");
+
+    server
+        .join()
+        .expect("stream server thread")
+        .expect("stream server IO");
+    assert_eq!(summary.stop_reason, StopReason::Completed);
+    assert_eq!(summary.response_id.as_deref(), Some("resp_held"));
+    assert_eq!(summary.usage.input_tokens, 3);
+    assert_eq!(summary.usage.output_tokens, 2);
+}
+
+#[cfg(feature = "anthropic")]
+#[tokio::test]
+async fn contract_anthropic_completion_does_not_wait_for_eof() {
+    let mut body = common::sse_frames(&[
+        r#"{"type":"message_start","message":{"id":"msg_held","usage":{"input_tokens":3,"output_tokens":1}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]);
+    body.push_str("data: not-json");
+    let (base_url, release, server) = spawn_held_open_sse(body);
+    let mut config = AnthropicConfig::new(base_url).with_provider_id("test");
+    config.http = pawork_providers::net::http::HttpClientConfig::builder()
+        .disable_system_proxy()
+        .build();
+    let provider = AnthropicProvider::new(
+        config,
+        Some(ResolvedCredential::new(
+            CredentialKind::ApiKey,
+            "sk-ant-test",
+        )),
+    )
+    .expect("construct Anthropic provider");
+    let sink = RecordingProviderSink::default();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        provider.stream(
+            &request("claude-3-5-sonnet"),
+            &sink,
+            CancellationToken::new(),
+        ),
+    )
+    .await;
+    drop(release);
+    let summary = result
+        .expect("message_stop 后无须等待 HTTP 连接关闭")
+        .expect("message_stop 应正常结束");
+
+    server
+        .join()
+        .expect("stream server thread")
+        .expect("stream server IO");
+    assert_eq!(summary.stop_reason, StopReason::Completed);
+    assert_eq!(summary.response_id.as_deref(), Some("msg_held"));
+    assert_eq!(summary.usage.input_tokens, 3);
+    assert_eq!(summary.usage.output_tokens, 2);
 }
 
 #[tokio::test]
@@ -696,6 +866,26 @@ async fn contract_list_models() {
     assert!(models
         .iter()
         .all(|model| model.capabilities.hosted_tool_tags.is_empty()));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn contract_list_models_rejects_oversized_json() {
+    let server = MockServer::start().await;
+    let body = format!(r#"{{"data":[],"padding":"{}"}}"#, "x".repeat(1024 * 1024));
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = provider(&server, None)
+        .list_models(None)
+        .await
+        .expect_err("JSON 目录不得绕过统一的 1 MiB 读取上限");
+    assert_eq!(error.kind, ProviderErrorKind::MalformedResponse);
+    assert_eq!(error.message, "JSON response exceeds buffer limit");
     server.verify().await;
 }
 

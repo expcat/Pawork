@@ -476,7 +476,8 @@ impl ModelRegistry {
 
     /// 异步探测：同一 provider 只执行一次 `list_models`，结果与失败均按
     /// provider 缓存；并发调用共享同一次探测（线程安全，不持锁跨 await）。
-    /// 失败可经 [`Self::clear_probe`] 清除后重试。探测进行中若并发
+    /// 探测被取消时释放槽位，等待者可重新认领。失败可经 [`Self::clear_probe`]
+    /// 清除后重试。探测进行中若并发
     /// [`Self::record_probe`] 固定了新结果，本调用以固定结果为准。
     pub async fn probe_provider(
         &self,
@@ -491,6 +492,7 @@ impl ModelRegistry {
             }
             match slot.try_claim() {
                 ClaimOutcome::Won => {
+                    let _claim = ProbeClaim { slot: &slot };
                     let result = match provider.list_models(credential).await {
                         Ok(definitions) => Ok(Arc::new(ProviderProbe {
                             provider: provider_id.clone(),
@@ -498,7 +500,7 @@ impl ModelRegistry {
                         })),
                         Err(error) => Err(ProbeError::new(error.to_string())),
                     };
-                    if slot.complete_claimed(result.clone()) {
+                    if slot.finish_claim(ProbeState::Done(result.clone())) {
                         return result;
                     }
                     // 探测期间被并发 `record_probe` 固定了新结果：以固定结果为准。
@@ -597,9 +599,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 单个 provider 的探测槽位。状态机：`Idle -> InFlight -> Done`；`Done` 同时
 /// 缓存成功结果与失败原因。所有锁仅在同步段内持有，不跨 await。
 ///
-/// 写入分两种：[`ProbeSlot::complete`] 为强制固定（`record_probe` 路径，
-/// last-write-wins，可从任意状态进入 `Done`）；[`ProbeSlot::complete_claimed`]
-/// 仅当槽位仍为自己的 `InFlight` 时提交，防止迟到的探测结果覆盖已固定结果。
+/// [`ProbeSlot::complete`] 从任意状态固定 `record_probe` 的结果。
+/// [`ProbeSlot::finish_claim`] 仅在 `InFlight` 时提交结果或释放取消的探测。
 #[derive(Default)]
 struct ProbeSlot {
     state: Mutex<ProbeState>,
@@ -668,24 +669,32 @@ impl ProbeSlot {
         }
     }
 
-    /// Claim 完成（`probe_provider` owner 路径）：仅当槽位仍为自己的
-    /// `InFlight` 时提交结果并唤醒等待者，返回 `true`；若已被强制固定为
-    /// `Done`（或槽位处于 `Idle`），丢弃本次结果并返回 `false`，调用方应
-    /// 重新读取缓存。
-    fn complete_claimed(&self, result: Result<Arc<ProviderProbe>, ProbeError>) -> bool {
+    /// 结束当前探测并唤醒等待者。`record_probe` 已固定的结果优先。
+    fn finish_claim(&self, next: ProbeState) -> bool {
         let wakers = {
             let mut state = lock(&self.state);
             let ProbeState::InFlight { wakers } = &mut *state else {
                 return false;
             };
             let wakers = std::mem::take(wakers);
-            *state = ProbeState::Done(result);
+            *state = next;
             wakers
         };
         for waker in wakers {
             waker.wake();
         }
         true
+    }
+}
+
+/// `list_models` 的 future 被丢弃时归还探测槽位。
+struct ProbeClaim<'a> {
+    slot: &'a ProbeSlot,
+}
+
+impl Drop for ProbeClaim<'_> {
+    fn drop(&mut self) {
+        self.slot.finish_claim(ProbeState::Idle);
     }
 }
 
@@ -2211,6 +2220,44 @@ mod tests {
             assert!(probe.contains("mock-model"));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "并发探测仍只发现一次");
+    }
+
+    #[tokio::test]
+    async fn cancelled_probe_wakes_waiter_to_retry() {
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+
+        impl std::task::Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let registry = ModelRegistry::empty();
+        let provider = BlockingProvider {
+            id: ProviderId::new("mock"),
+            started: Arc::new(AtomicBool::new(false)),
+            release: Arc::new(AtomicBool::new(false)),
+            result: Ok(vec![mock_definition("fresh", ModelCapabilities::default())]),
+        };
+        let mut owner = Box::pin(registry.probe_provider(&provider, None));
+        let mut owner_cx = Context::from_waker(Waker::noop());
+        assert!(owner.as_mut().poll(&mut owner_cx).is_pending());
+        assert!(provider.started.load(Ordering::SeqCst));
+
+        let awakened = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&awakened));
+        let mut waiter_cx = Context::from_waker(&waker);
+        let mut waiter = Box::pin(registry.probe_provider(&provider, None));
+        assert!(waiter.as_mut().poll(&mut waiter_cx).is_pending());
+
+        drop(owner);
+        assert!(awakened.0.load(Ordering::SeqCst));
+        provider.release.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            waiter.as_mut().poll(&mut waiter_cx),
+            Poll::Ready(Ok(probe)) if probe.contains("fresh")
+        ));
     }
 
     #[tokio::test]

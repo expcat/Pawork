@@ -80,6 +80,7 @@ pub struct SseParser {
     buf: Vec<u8>,
     acc: EventAccumulator,
     bom_seen: bool,
+    skip_next_lf: bool,
     discard_until_boundary: bool,
 }
 
@@ -96,6 +97,7 @@ impl SseParser {
             buf: Vec::new(),
             acc: EventAccumulator::default(),
             bom_seen: false,
+            skip_next_lf: false,
             discard_until_boundary: false,
         }
     }
@@ -105,6 +107,12 @@ impl SseParser {
         self.buf.extend_from_slice(bytes);
         self.strip_bom_once();
         remove_invalid_utf8(&mut self.buf);
+        if self.skip_next_lf && !self.buf.is_empty() {
+            self.skip_next_lf = false;
+            if self.buf[0] == b'\n' {
+                self.buf.drain(..1);
+            }
+        }
 
         let mut items = Vec::new();
         loop {
@@ -163,6 +171,8 @@ impl SseParser {
     /// 取出下一条完整行（不含行终止符）；无完整行或需等待更多字节时返回 `None`。
     fn take_next_line(&mut self) -> Result<Option<String>, SseParseError> {
         if let Some((line_end, term_end)) = find_terminator(&self.buf) {
+            // CR 可立即结束一行。若下一块以 LF 开头，两字节仍只算一次换行。
+            self.skip_next_lf = term_end == self.buf.len() && self.buf.ends_with(b"\r");
             if line_end > MAX_BUFFER_BYTES {
                 self.buf.drain(..term_end);
                 return Err(SseParseError::BufferLimitExceeded {
@@ -362,10 +372,15 @@ mod tests {
 
     #[test]
     fn crlf_line_endings() {
-        let mut parser = SseParser::new();
-        let events = feed_events(&mut parser, b"data: hi\r\n\r\n");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data, "hi");
+        let wire = b"event: add\r\ndata: hello\r\ndata: world\r\n\r\n";
+        for split in 0..=wire.len() {
+            let mut parser = SseParser::new();
+            let mut events = feed_events(&mut parser, &wire[..split]);
+            events.extend(feed_events(&mut parser, &wire[split..]));
+            assert_eq!(events.len(), 1, "split at {split}");
+            assert_eq!(events[0].event.as_deref(), Some("add"));
+            assert_eq!(events[0].data, "hello\nworld");
+        }
     }
 
     #[test]

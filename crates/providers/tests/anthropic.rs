@@ -118,12 +118,12 @@ async fn mount_ok(server: &MockServer, body: String) {
 async fn contract_text_stream() {
     let server = MockServer::start().await;
     let body = sse(&[
-        r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,"output_tokens":1}}}"#,
+        r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":3,"cache_creation_input_tokens":7}}}"#,
         r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
         r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#,
         r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}"#,
         r#"{"type":"content_block_stop","index":0}"#,
-        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":12,"output_tokens":5,"cache_read_input_tokens":0}}"#,
         r#"{"type":"message_stop"}"#,
     ]);
     mount_ok(&server, body).await;
@@ -138,8 +138,18 @@ async fn contract_text_stream() {
         )
         .await
         .expect("stream ok");
-    contract::assert_text_stream(&sink.events());
+    let events = sink.events();
+    contract::assert_text_stream(&events);
     assert_eq!(summary.stop_reason, StopReason::Completed);
+    assert_eq!(summary.usage.input_tokens, 12);
+    assert_eq!(summary.usage.output_tokens, 5);
+    assert_eq!(summary.usage.cache_read_tokens, 0);
+    assert_eq!(summary.usage.cache_write_tokens, 7);
+    let last_usage = events.iter().rev().find_map(|event| match event {
+        ProviderStreamEvent::UsageUpdated(usage) => Some(usage),
+        _ => None,
+    });
+    assert_eq!(last_usage, Some(&summary.usage));
     assert_eq!(p.id().as_str(), "test");
 }
 
@@ -435,7 +445,7 @@ async fn contract_prompt_cache_and_thinking_are_written() {
         sent["thinking"],
         serde_json::json!({"type":"enabled","budget_tokens":1024})
     );
-    assert_eq!(sent["system"]["cache_control"]["type"], "ephemeral");
+    assert_eq!(sent["system"][0]["cache_control"]["type"], "ephemeral");
 }
 
 /// SEARCH-1：Anthropic 声明服务端 `web_search_20250305`——hosted WebSearch

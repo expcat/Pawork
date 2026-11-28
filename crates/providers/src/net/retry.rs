@@ -31,13 +31,11 @@ pub fn classify_status(status: reqwest::StatusCode, retry_after: Option<&str>) -
     let mut error = ProviderError::new(kind, format!("HTTP {}", status.as_u16()));
     error.http_status = Some(status.as_u16());
 
-    // Retry-After 仅对可重试类有意义；解析失败时忽略（不 panic）。
+    // 只保留能用毫秒表示的 Retry-After。
     if error.retryable {
-        if let Some(retry_after) = retry_after {
-            if let Some(duration) = parse_retry_after(retry_after) {
-                error.retry_after_ms = Some(duration.as_millis() as u64);
-            }
-        }
+        error.retry_after_ms = retry_after
+            .and_then(parse_retry_after)
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     }
 
     error
@@ -82,49 +80,60 @@ fn redact_request_error(error: &reqwest::Error) -> String {
 
 /// 解析 HTTP `Retry-After` 头。支持：
 /// - 整数秒（`"120"`）；
-/// - HTTP-date（RFC 7231，如 `"Wed, 21 Oct 2015 07:28:00 GMT"`）。
+/// - IMF-fixdate（如 `"Wed, 21 Oct 2015 07:28:00 GMT"`）。
 ///
 /// 解析失败返回 `None`，绝不 panic。
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
     let value = value.trim();
 
     // 整数秒
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok().map(Duration::from_secs);
     }
 
-    // HTTP-date：解析常见 RFC 7231 IMF-fixdate 格式。
     parse_http_date(value)
 }
 
 /// 最小化的 HTTP-date 解析器：仅识别 `Wed, 21 Oct 2015 07:28:00 GMT` 这类
 /// IMF-fixdate。相对当前时间计算等待时长（已过期为 0 等待，但仍返回 Some(0)）。
 fn parse_http_date(value: &str) -> Option<Duration> {
-    // 形如 "Day, DD Mon YYYY HH:MM:SS GMT"
-    let value = value.trim();
-    let mut parts = value.split_whitespace();
-    let _weekday = parts.next()?; // "Wed,"
-    let day: u32 = parts.next()?.trim_end_matches(',').parse().ok()?;
-    let month_str = parts.next()?;
-    let year: i64 = parts.next()?.parse().ok()?;
-    let time = parts.next()?;
-    let tz = parts.next()?;
-    if tz != "GMT" {
-        None
-    } else {
-        let month = month_index(month_str)?;
-        let (h, m, s) = parse_hms(time)?;
-        // 转为 Unix 时间戳（UTC）。用简单民用日期 → 天数算法，避免引入 chrono。
-        let days = civil_to_days(year, month, day)?;
-        let epoch_seconds = days * 86_400 + h * 3_600 + m * 60 + s;
-        let now = current_unix_seconds();
-        let delta = epoch_seconds - now;
-        Some(if delta < 0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs(delta as u64)
-        })
+    let mut parts = value.split(' ');
+    let weekday = parts.next()?;
+    let day = parse_date_digits(parts.next()?, 2)?;
+    let month = month_index(parts.next()?)?;
+    let year = parse_date_digits(parts.next()?, 4)?;
+    let (h, m, s) = parse_hms(parts.next()?)?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
     }
+
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 => 28 + i64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+
+    let days = civil_to_days(year, month, day);
+    // Unix epoch 为周四。
+    if weekday
+        != ["Thu,", "Fri,", "Sat,", "Sun,", "Mon,", "Tue,", "Wed,"][days.rem_euclid(7) as usize]
+    {
+        return None;
+    }
+    let epoch_seconds = days * 86_400 + h * 3_600 + m * 60 + s;
+    let delta = epoch_seconds.saturating_sub(current_unix_seconds()).max(0);
+    Some(Duration::from_secs(delta as u64))
+}
+
+fn parse_date_digits(value: &str, width: usize) -> Option<i64> {
+    if value.len() != width || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 fn month_index(s: &str) -> Option<i64> {
@@ -147,20 +156,21 @@ fn month_index(s: &str) -> Option<i64> {
 
 fn parse_hms(time: &str) -> Option<(i64, i64, i64)> {
     let mut it = time.split(':');
-    let h: i64 = it.next()?.parse().ok()?;
-    let m: i64 = it.next()?.parse().ok()?;
-    let s: i64 = it.next()?.parse().ok()?;
-    Some((h, m, s))
+    let h = parse_date_digits(it.next()?, 2)?;
+    let m = parse_date_digits(it.next()?, 2)?;
+    let s = parse_date_digits(it.next()?, 2)?;
+    (h <= 23 && m <= 59 && s <= 60 && it.next().is_none()).then_some((h, m, s))
 }
 
 /// Howard Hinnant 的民用日期 → 自 epoch 起的天数算法（返回 UTC 天数）。
-fn civil_to_days(y: i64, m: i64, d: u32) -> Option<i64> {
+fn civil_to_days(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64; // [0, 399]
-    let doy = (153 * ((if m > 2 { m - 3 } else { m + 9 }) as u64) + 2) / 5 + (d as u64) - 1; // [0, 365]
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let month = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * month + 2) / 5 + d - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    Some(era * 146_097 + doe as i64 - 719_468)
+    era * 146_097 + doe - 719_468
 }
 
 /// 获取当前 Unix 时间戳（秒）。优先用 std，跨平台一致。
@@ -219,8 +229,22 @@ mod tests {
         let past = parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT");
         assert_eq!(past, Some(Duration::ZERO));
 
-        // 非法值
-        assert_eq!(parse_retry_after("not-a-date"), None);
+        assert_eq!(
+            parse_retry_after("Tue, 29 Feb 2000 23:59:59 GMT"),
+            Some(Duration::ZERO)
+        );
+        for value in [
+            "not-a-date",
+            "+5",
+            "Mon, 00 Mar 2026 00:00:00 GMT",
+            "Mon, 29 Feb 2100 00:00:00 GMT",
+            "Mon, 31 Apr 2026 00:00:00 GMT",
+            "Sun, 01 Mar 2026 24:00:00 GMT",
+            "Sun, 01 Mar 2026 00:00:00 GMT extra",
+            "Mon, 01 Mar 2026 00:00:00 GMT",
+        ] {
+            assert_eq!(parse_retry_after(value), None, "{value}");
+        }
     }
 
     #[test]

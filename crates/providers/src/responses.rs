@@ -7,10 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::net::http::{HttpClient, HttpClientConfig};
+use crate::net::http::{read_stream_chunk, HttpClient, HttpClientConfig};
 use crate::net::sse::SseParser;
 use crate::ReasoningProtector;
-use futures::StreamExt;
 use pawork_domain::{
     CancellationToken, ContentPart, ImageContent, ImageSource, Message, MessageRole, ProviderId,
     StopReason, TokenUsage, ToolCallId,
@@ -211,11 +210,13 @@ impl ResponsesTransport {
         };
         let mut saw_completion = false;
 
-        while let Some(item) = bytes.next().await {
-            if cancel.is_cancelled() {
-                return Err(ProviderError::cancelled("Responses stream cancelled"));
-            }
-            for event in sse.feed(&item?) {
+        'stream: while let Some(chunk) =
+            read_stream_chunk(&mut bytes, &cancel, "Responses stream cancelled").await?
+        {
+            for event in sse.feed(&chunk) {
+                if cancel.is_cancelled() {
+                    return Err(ProviderError::cancelled("Responses stream cancelled"));
+                }
                 let data = event?.data;
                 if data.trim().is_empty() || data.trim() == "[DONE]" {
                     continue;
@@ -223,13 +224,19 @@ impl ResponsesTransport {
                 for assembled in assembler.feed(data.trim()) {
                     saw_completion |= self.emit_assembled(assembled, sink, &mut summary).await?;
                 }
+                if saw_completion {
+                    break 'stream;
+                }
             }
         }
-        if let Some(event) = sse.finish()? {
-            let data = event.data.trim();
-            if !data.is_empty() && data != "[DONE]" {
-                for assembled in assembler.feed(data) {
-                    saw_completion |= self.emit_assembled(assembled, sink, &mut summary).await?;
+        if !saw_completion {
+            if let Some(event) = sse.finish()? {
+                let data = event.data.trim();
+                if !data.is_empty() && data != "[DONE]" {
+                    for assembled in assembler.feed(data) {
+                        saw_completion |=
+                            self.emit_assembled(assembled, sink, &mut summary).await?;
+                    }
                 }
             }
         }
@@ -875,10 +882,6 @@ impl ResponsesStreamAssembler {
 
     fn response_completed(&mut self, value: &Value) -> Vec<ResponsesAssemblyEvent> {
         let response = response(value).unwrap_or(value);
-        if let Some(id) = response.get("id").and_then(Value::as_str) {
-            self.response_id = Some(id.to_string());
-        }
-        self.usage = normalize_usage(response);
         let has_tool_calls = !self.function_calls.is_empty();
         let status = response.get("status").and_then(Value::as_str);
         let stop = if !has_tool_calls && status == Some("completed") {
@@ -886,6 +889,24 @@ impl ResponsesStreamAssembler {
         } else {
             map_stop_reason(status, has_tool_calls)
         };
+        self.complete(response, stop)
+    }
+
+    fn response_incomplete(&mut self, value: &Value) -> Vec<ResponsesAssemblyEvent> {
+        let response = response(value).unwrap_or(value);
+        let reason = response
+            .get("incomplete_details")
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str);
+        let stop = map_stop_reason(reason, !self.function_calls.is_empty());
+        self.complete(response, stop)
+    }
+
+    fn complete(&mut self, response: &Value, stop: StopReason) -> Vec<ResponsesAssemblyEvent> {
+        if let Some(id) = response.get("id").and_then(Value::as_str) {
+            self.response_id = Some(id.to_string());
+        }
+        self.usage = normalize_usage(response);
         self.stop_reason = Some(stop.clone());
         self.completed = true;
         let mut events = Vec::new();
@@ -898,21 +919,6 @@ impl ResponsesStreamAssembler {
             ProviderStreamEvent::ResponseCompleted(stop),
         ));
         events
-    }
-
-    fn response_incomplete(&mut self, value: &Value) -> Vec<ResponsesAssemblyEvent> {
-        let response = response(value).unwrap_or(value);
-        self.usage = normalize_usage(response);
-        let reason = response
-            .get("incomplete_details")
-            .and_then(|details| details.get("reason"))
-            .and_then(Value::as_str);
-        let stop = map_stop_reason(reason, !self.function_calls.is_empty());
-        self.stop_reason = Some(stop.clone());
-        self.completed = true;
-        vec![ResponsesAssemblyEvent::Canonical(
-            ProviderStreamEvent::ResponseCompleted(stop),
-        )]
     }
 
     fn response_failed(&mut self, value: &Value) -> Vec<ResponsesAssemblyEvent> {

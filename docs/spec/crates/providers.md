@@ -119,7 +119,7 @@ CAP-PROBE（2026-09-23 五通道端点实测，glm-coding / opencode-go / qwen-t
 
 ### 3.5 计价与用量
 
-- `normalize_usage(&Value) -> TokenUsage`：usage 视图可在顶层或嵌套 `"usage"` 键下；字段名兼容 OpenAI（`prompt_tokens` / `completion_tokens`、嵌套 `prompt_tokens_details.cached_tokens`）与 Anthropic（`input_tokens` / `output_tokens`、`cache_read_input_tokens` / `cache_creation_input_tokens`）等拼写；缺失按 0，绝不 panic。
+- `normalize_usage(&Value) -> TokenUsage` 读取顶层或嵌套 `"usage"` 键下的字段。OpenAI Chat / Responses 分别从 `prompt_tokens_details` / `input_tokens_details` 读取 `cached_tokens`、`cache_write_tokens`。缺少缓存读明细时可回退到 DeepSeek 的 `prompt_cache_hit_tokens`。Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens` 同样归一。单次快照缺字段按 0，累计快照缺字段保留上一值。
 - `map_stop_reason(finish, has_tool_calls) -> StopReason`：`has_tool_calls` 为真直接 `ToolUse`；`stop`/`end_turn`/`ended` → `Completed`；`length`/`max_tokens`/`max_output_tokens` → `MaxTokens`；`tool_calls`/`tool_use`/`function_call` 等 → `ToolUse`；`content_filter`/`safety` → `ContentFiltered`；`cancelled` → `Cancelled`；`None`（协议正常收尾但未给 finish）→ `Completed`；其余 → `Other(原文)`。
 - 会话累计在 app 的事件重放（同 request 取最新快照，再跨 request 累加）。providers 只负责单次响应的 usage 归一，不维护会话累计器。
 - 定价由 `pawork_models::estimate_cost` 负责，providers 不再导出计价 API。
@@ -135,9 +135,10 @@ CAP-PROBE（2026-09-23 五通道端点实测，glm-coding / opencode-go / qwen-t
 
 ### 3.7 网络层（net，feature 无关）
 
-- `HttpClientConfig::builder()`：`timeout` / `no_timeout` / `proxy` / `user_agent` / `header` / `disable_system_proxy`；`HttpClient::new(config)`（代理不合法等报 `ProviderError`）。凭证头在 Debug 输出中显示为脱敏值；proxy URL 的 Debug / 解析错误只保留 scheme/host/port。`is_local_target(host)` / `loopback_aware_proxy(proxy)`：loopback 目标绕过代理。
-- `SseParser::new()` / `feed(&[u8]) -> Vec<Result<SseEvent, SseParseError>>` / `finish()`：增量解析，容忍 CRLF/LF、注释行、跨 chunk UTF-8 截断；缓冲超 `MAX_BUFFER_BYTES`（1 MiB）报错。
-- `classify_status(status, retry_after)`：状态码 → `ProviderErrorKind` 固定映射——401 `Authentication`、403 `Authorization`、404 `ModelNotFound`、408 `Timeout`、413 `ContextTooLarge`、429 `RateLimited`、400 `InvalidRequest`、451 `ContentFiltered`、402 `QuotaExceeded`、500/502/503/504 `ProviderUnavailable`，其余 4xx/5xx 按类别兜底。非 2xx 直接丢弃响应，不把正文读入内存。`message` 固定为 `HTTP <code>`（上游正文可能回显 token）；`Retry-After`（秒数或 RFC 7231 IMF-fixdate，`parse_retry_after`）仅对 retryable 类采纳为 `retry_after_ms`。
+- `HttpClientConfig::builder()` 提供 `timeout` / `no_timeout` / `proxy` / `user_agent` / `header` / `disable_system_proxy`。凭证头的 Debug 值脱敏，合法代理的 Debug 只显示 scheme/host/port。非法代理在 Debug 中整段脱敏，`HttpClient::new(config)` 只报告解析错误类别。`is_local_target(host)` / `loopback_aware_proxy(proxy)` 让 loopback 目标绕过代理。
+- `SseParser::new()` / `feed(&[u8]) -> Vec<Result<SseEvent, SseParseError>>` / `finish()`：增量解析，容忍 CRLF/LF、注释行、跨 chunk UTF-8 截断；块末单独的 CR 与下一块开头的 LF 合成一次换行；缓冲超 `MAX_BUFFER_BYTES`（1 MiB）报错。
+- Chat Completions、Responses、Anthropic Messages 和 JSON 正文读取共用 `read_stream_chunk`，等待读取下一块响应体时收到取消信号即返回 `Cancelled`。GET 目录 / usage、非流式生图与视频任务的 JSON 均经 `read_json_stream` 读取，上限 1 MiB。
+- `classify_status(status, retry_after)`：状态码 → `ProviderErrorKind` 固定映射——401 `Authentication`、403 `Authorization`、404 `ModelNotFound`、408 `Timeout`、413 `ContextTooLarge`、429 `RateLimited`、400 `InvalidRequest`、451 `ContentFiltered`、402 `QuotaExceeded`、500/502/503/504 `ProviderUnavailable`，其余 4xx/5xx 按类别兜底。非 2xx 直接丢弃响应，不把正文读入内存。`message` 固定为 `HTTP <code>`（上游正文可能回显 token）；`Retry-After` 仅对 retryable 类采纳为 `retry_after_ms`：只接受纯数字秒数或严格 IMF-fixdate（`Wed, 21 Oct 2015 07:28:00 GMT`，须为 GMT、真实日期、星期与日期一致、时间不超过 23:59:60），过去时间为 0；解析失败或无法用毫秒表示时忽略。
 - `classify_request_error(reqwest::Error)`：timeout → `Timeout`、connect → `Network`、body/decode → `StreamInterrupted`、request 构造 → `InvalidRequest`、其余 → `Network`；消息只保留错误类别与 origin，不含 userinfo/path/query。
 
 ### 3.8 wire 纯函数与错误表
@@ -164,8 +165,8 @@ UI-6b G2：`fetch_go_usage(config, &ResolvedCredential, cancel)` 单次认证 GE
 2. `stream(&request, sink, cancel)`：先查 `cancel`——预取消不发任何 HTTP 请求。
 3. `to_chat_completions_body` 生成请求体：messages / tools / response_format 按 canonical 语义翻译，`provider_options` 白名单透传（保留键忽略并 `tracing` 告警）。
 4. `HttpClient` POST `{base_url}/chat/completions`，凭证经 `Authorization: Bearer` 头注入；请求阶段错误走 `classify_request_error`，非 2xx 走 `classify_status`，再经 `normalize_vendor_error` 按渠道细化。
-5. 响应字节流喂 `SseParser::feed`；每个 SSE event 的 data 经 `chunk_to_events`（`ChunkState` 跨 chunk 组装工具调用 id/name/参数增量）映射为 `ProviderStreamEvent`，逐个 `sink.emit`；`Error` 事件（如畸形 chunk）先广播再终止流，不被后续 `[DONE]` 救回（R-08）。
-6. usage chunk 经 `normalize_usage` 发 `UsageUpdated`；`finish_reason` 经 `map_stop_reason` 发 `ResponseCompleted`；`[DONE]` 到达而无 finish_reason 时按 `Completed` 收尾。
+5. 响应字节流喂 `SseParser::feed`。每个 SSE event 的 data 经 `chunk_to_events` 映射为 `ProviderStreamEvent`，逐个 `sink.emit`。`ChunkState` 跨 chunk 组装工具参数，`error` 对象只保留符合诊断格式的 `code` 后映射为 `Error`。`Error` 先广播再终止流，即便其后有 `[DONE]`（R-08）。
+6. usage chunk 经 `normalize_usage` 发 `UsageUpdated`；`finish_reason` 经 `map_stop_reason` 发 `ResponseCompleted`；`[DONE]` 到达而无 finish_reason 时按 `Completed` 收尾，并立即停止读取而不等待 HTTP EOF。
 7. 每收到一个 chunk 重置读超时（长流不误杀）；流中断（未见完成信号）报 `StreamInterrupted`；取消点贯穿字节循环与事件循环。
 8. `ApiKeyChannelProvider` 额外一步：若模型 capability 显式声明 Responses transport，则路由到共享 `ResponsesTransport`——按能力数据路由，不按通道名分支。
 
@@ -183,8 +184,8 @@ API-key 通道策略（Go 会话头、Responses hosted search、Qwen 搜索仅�
 2. 请求中的历史 `ReasoningItem` 经 `ReasoningProtector::recover` 还原成 reasoning input（`encrypted_content`），交给 `to_responses_body(request, reasoning_inputs, wire)`。
 3. `ResponsesWireOptions` 控制 wire 细节：`store`（ChatGPT OAuth 默认 `Some(false)`，xAI 与 API-key 通道不设）、`include_encrypted_reasoning`（请求返回加密 reasoning continuation）与 SEARCH-1 的 `hosted_web_search`（`true` 时 canonical hosted `WebSearch` 写成 `tools: [{"type":"web_search"}]` 内置工具；`false` 时 hosted tools 在流入口发 HTTP 前拒绝——API-key 通道默认 `false`，opencode-go 自 2026-09-23 实测 grok 家族透传后按通道放开 `true`，未登记 `default_hosted_web_search` 的模型仍由协商层 fail-closed）；保留键防覆盖同样生效。
 4. 认证头：ChatGPT 为 Bearer + `chatgpt-account-id`（构造入参或 id_token JWT claim 提取）+ `originator: codex_cli_rs`；xAI 仅 Bearer。
-5. SSE → `ResponsesStreamAssembler::feed`：文本增量、工具调用、reasoning item（`encrypted_content` 经 `protect` 换 `protected_blob_ref` 后发 `ReasoningItem` 事件）、usage 与完成信号。SEARCH-1：`web_search_call` item 的 added 映射为 `ServerTool::Started`；done 仅 `status=completed` 映射 Completed，其余状态映射 Failed，同调用终态去重；`response.output_text.annotation.added` 的 `url_citation` 归一为 `CitationAdded`（`source_kind = WebSearch`，归到最近一次 web_search 调用，缺省时退回事件 `item_id`），其余 annotation 类型忽略（forward-compat）。
-6. malformed 事件立即报错——即便其后跟着完成事件也不救回（防止半损坏流被误判成功）；`finish()` 输出 `ResponsesFinalState` 收尾校验。
+5. SSE → `ResponsesStreamAssembler::feed`：文本增量、工具调用、reasoning item（`encrypted_content` 经 `protect` 换 `protected_blob_ref` 后发 `ReasoningItem` 事件）、usage 与完成信号。`response.completed` 与 `response.incomplete` 在用量非空时都先发 `UsageUpdated`，再发 `ResponseCompleted`。SEARCH-1：`web_search_call` item 的 added 映射为 `ServerTool::Started`；done 仅 `status=completed` 映射 Completed，其余状态映射 Failed，同调用终态去重；`response.output_text.annotation.added` 的 `url_citation` 归一为 `CitationAdded`（`source_kind = WebSearch`，归到最近一次 web_search 调用，缺省时退回事件 `item_id`），其余 annotation 类型忽略（forward-compat）。
+6. malformed 事件立即报错——即便其后跟着完成事件也不救回（防止半损坏流被误判成功）；`response.completed` / `response.incomplete` 后立即停止读取，`finish()` 输出 `ResponsesFinalState` 汇总 response ID、usage 与 stop reason，无须等待 HTTP EOF。
 
 ### 4.3 Anthropic Messages 能力收口（`prepare_request`，写 wire 或发 HTTP 前拒绝）
 
@@ -193,8 +194,8 @@ API-key 通道策略（Go 会话头、Responses hosted search、Qwen 搜索仅�
 3. prompt cache 三态：`Disabled` 不写；`Automatic` 依能力；`Required` 且能力未声明 → 拒绝。
 4. thinking 预检：`reasoning` 优先经 `clamp_reasoning_to_thinking` 翻译；budget < `MIN_THINKING_BUDGET_TOKENS`（1024）、`temperature != 1.0`、`max_output_tokens <= budget` 均拒绝。
 5. 历史 thinking 块经 `ReasoningProtector::recover` 还原签名（`resolve_thinking_blocks`）。
-6. 组装 `MessagesWirePlan { write_cache, thinking_budget, resolved_thinking_blocks }` → `to_messages_body_with_plan`；`Required` 但 body 无任何 `cache_control` 断点 → 拒绝。
-7. 发 HTTP（`x-api-key` + `anthropic-version`）；SSE → `parse_event`：thinking signature 以 `PendingSignature` 输出，经 `protect` 变 `ReasoningItem`（`continuation_metadata` 带 anthropic model hint）；无 `message_stop` 即 `StreamInterrupted`；畸形事件 JSON 即 `MalformedResponse` 终止（R-08）。
+6. 组装 `MessagesWirePlan { write_cache, thinking_budget, resolved_thinking_blocks }` → `to_messages_body_with_plan`。system 文本块一律写成数组，单块也是数组；`Required` 但 body 无任何 `cache_control` 断点 → 拒绝。
+7. 发 HTTP（`x-api-key` + `anthropic-version`）；SSE → `parse_event`：thinking signature 以 `PendingSignature` 输出，经 `protect` 变 `ReasoningItem`（`continuation_metadata` 带 anthropic model hint）；`message_delta.usage` 只覆盖出现的数值字段，缺键保留此前累计值；`message_stop` 后立即停止读取而不等待 HTTP EOF，EOF 前无 `message_stop` 才报 `StreamInterrupted`；畸形事件 JSON 即 `MalformedResponse` 终止（R-08）。
 8. 服务端工具的 `server_tool_use` 结束只代表参数块结束；收到对应 result 块并结束后才发 Completed。`web_search_tool_result_error` / `is_error` 发 Failed（保留 error_code），同调用只发一个终态；引用可在终态后继续到达。依据：[Anthropic Web Search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)。
 
 ### 4.4 usage / pricing 计量
@@ -258,22 +259,22 @@ HTTP/SSE contract 覆盖 Chat 文本、并行工具与 usage；定向回归覆�
 
 | 测试资产 | required-features | 覆盖点 |
 | --- | --- | --- |
-| `src/**` 内 `#[cfg(test)]` | — | 通道注册与端点、双认证、远端目录（wiremock）、请求/wire/SSE、错误分类脱敏、图片尺寸/格式、hosted 工具拒绝与 Responses 引用归一。registry / negotiate / pricing 的原回归随源码迁至 [models](models.md)。 |
+| `src/**` 内 `#[cfg(test)]` | — | 通道注册与端点、双认证、远端目录（wiremock）、请求/wire/SSE、错误分类脱敏、`Retry-After` 边界、图片尺寸/格式、hosted 工具拒绝与 Responses 引用归一。registry / negotiate / pricing 的原回归随源码迁至 [models](models.md)。 |
 | `tests/common/mod.rs` | —（随引用它的测试目标编译） | 集成测试共享件单一来源（MOCK-7 去重）：SSE 帧拼装 `sse_frames`/`sse_body`、chat 文本流 / 单工具调用 / usage+stop / 最小成功 / 仅收尾样例、Responses 完成 / 文本流样例；`contract` 流断言（text / tool / usage / error 归一）供 contract.rs 与 api_key_channels.rs 共用 |
-| `tests/contract.rs` | —（默认即跑） | OpenAI-compatible 契约全集（见下） |
+| `tests/contract.rs` | —（默认即跑） | Chat / Responses / Anthropic 共享传输与 OpenAI-compatible 契约（见下） |
 | `tests/anthropic.rs` | `anthropic` | Messages 契约（见下） |
 | `tests/chatgpt.rs` | `chatgpt-oauth` | OAuth 头 / models / Responses 路径接线；malformed Responses 事件即使后随完成事件也报错 |
 | `tests/xai.rs` | `xai-oauth` | 模型能力选 Responses/Chat；Grok 订阅 `/models` 目录、实际模型 ID 与协议路由、认证头（含 `x-grok-client-version` 存在性）与模型路由头、VISION-2 默认图像回填与 Responses 模型 WebSearch 声明；Responses 带 OAuth Bearer 的全链路往返 |
 | `tests/responses.rs` | `chatgpt-oauth` | `to_responses_body` 保留 canonical tools、拦截保留键覆盖 |
 | `tests/api_key_channels.rs` | 五个 API-key feature（含 kimi-platform） | 五通道默认 id/endpoint 覆盖、未声明 api_key 的 preset 与缺/错凭证 fail-closed、固定凭证头拒绝、Bearer Chat 路径、模型声明 transport 选 Responses 且不按通道分支；混合目录的生图请求使用普通 JSON mock，文本仍使用 SSE，验证实际图片输出 |
 
-`tests/contract.rs` 契约点（wiremock 驱动）：
+`tests/contract.rs` 契约点（本地 TCP / wiremock 驱动）：
 
 - 文本流 / 单工具调用 / usage + stop 三切面合并为默认执行的 `contract_chat_facets_default_coverage`，五通道表驱动用例另外复用 `tests/common` 样例与断言；并行工具调用回归保留；
 - 流中取消与预取消（预取消不发请求）、超时归一、长流逐 chunk 重置读超时；
 - 生图完整 JSON 与 `output.choices` 封装归一、用量和唯一完成事件；错误正文、未完成 / 截断 / 缺完成标记 / 无图、非法 URL、超大正文及非 JSON 不能产生成功输出；
 - 429 归一（含 `Retry-After`）、上下文溢出（413）归一；
-- malformed 流中断与中断后重连、畸形 chunk 后 `[DONE]` 仍失败（R-08）、`[DONE]` 无 finish_reason 按完成、部分 JSON 工具参数跨 chunk 组装、`list_models`。
+- malformed 流中断与中断后重连、畸形 chunk 后 `[DONE]` 仍失败（R-08）、`[DONE]` 无 finish_reason 按完成、Responses / Anthropic 终态在连接保持打开且有尾随残余时完成、部分 JSON 工具参数跨 chunk 组装、`list_models` 与 1 MiB JSON 上限。
 
 `tests/anthropic.rs` 契约点：
 

@@ -65,12 +65,9 @@ pub(crate) fn to_messages_body_with_plan(
     if let Some(instruction) = structured_output_instruction(&request.response_format) {
         system_blocks.push(json!({"type":"text","text": instruction}));
     }
-    if system_blocks.len() == 1 {
-        body.insert(
-            "system".into(),
-            system_blocks.pop().expect("single system block exists"),
-        );
-    } else if !system_blocks.is_empty() {
+    if !system_blocks.is_empty() {
+        // 单块也必须是数组：官方 system 只收字符串或 TextBlockParam 数组，
+        // 裸对象会被拒绝，且 cache_control 只能挂在块上。
         body.insert("system".into(), Value::Array(system_blocks));
     }
 
@@ -503,7 +500,7 @@ mod tests {
             },
         );
         let body = to_messages_body(&req);
-        assert_eq!(body["system"]["text"], "be helpful");
+        assert_eq!(body["system"][0]["text"], "be helpful");
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
         assert_eq!(body["messages"][0]["role"], "user");
     }
@@ -546,7 +543,7 @@ mod tests {
             planned["thinking"],
             json!({"type":"enabled","budget_tokens": 1024})
         );
-        assert_eq!(planned["system"]["cache_control"]["type"], "ephemeral");
+        assert_eq!(planned["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(planned["tools"][0]["cache_control"]["type"], "ephemeral");
     }
 
@@ -770,7 +767,7 @@ mod tests {
             schema: json!({"type":"object","required":["ok"]}),
         };
         let body = to_messages_body(&req);
-        let system = body["system"]["text"].as_str().expect("system text");
+        let system = body["system"][0]["text"].as_str().expect("system text");
         assert!(system.contains("JSON Schema named `answer`"));
         assert!(system.contains("\"required\":[\"ok\"]"));
     }

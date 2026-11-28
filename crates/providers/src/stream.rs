@@ -43,6 +43,17 @@ pub(crate) fn chunk_to_events(data: &str, pending: &mut ChunkState) -> Vec<Provi
         }
     };
 
+    if let Some(error) = value.get("error").filter(|error| error.is_object()) {
+        return vec![ProviderStreamEvent::Error(ProviderError::new(
+            ProviderErrorKind::Unknown,
+            stream_error_message(
+                "chat completions stream error",
+                "code",
+                error.get("code").and_then(Value::as_str),
+            ),
+        ))];
+    }
+
     let mut events = Vec::new();
 
     // usage（部分 provider 在最后 chunk 带完整 usage）

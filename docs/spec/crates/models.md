@@ -22,7 +22,7 @@
 
 - `ModelRegistry::{empty,builtin,register,try_register,extend_with,resolve,list,filter,estimate_cost}`：目录、别名、能力筛选与计价；上下文窗口仍由 `CatalogEntry::context_window_tokens` 提供。`CatalogEntry::to_definition` 转为 domain 模型定义。
 - `merge_provider_models`：按 Provider 合并提供方目录；App 的 `assemble_registry` 直接调用此入口。
-- `probe_provider` / `record_probe` / `clear_probe`、`ProviderProbe` / `ProbeError`：按 Provider 缓存发现结果及失败，并发共享探测槽，取消后的槽可重试。
+- `probe_provider` / `record_probe` / `clear_probe`、`ProviderProbe` / `ProbeError`：按 Provider 缓存发现结果及失败，并发共享探测槽。探测 future 被取消（丢弃）时槽位回到空闲并唤醒等待者，等待者重新认领后再次 `list_models`；`record_probe` 已固定的结果优先。
 - `set_override` / `remove_override`、`capability_evidence`：读写单模型能力证据，支持静态、仅探测与仅覆盖的模型。`CapabilityEvidence::merged` / `merge_capabilities` 对已出现来源取保守交集。
 - `registry::{default_supported_efforts,default_image_input,default_image_output,default_text,default_hosted_web_search}` 与 `apply_default_*`：逐型号默认能力，远端显式声明优先；未知保持未知。端点限制仍由 providers 执行。
 - `purpose_requirements` / `capabilities_support_purpose`（ADR-064）：canonical `ModelPurpose` → 既有能力位要求的映射与逐条判定。Gateway / CLI 对实际选择目录逐用途检查，多个用途取交集；通用 registry 筛选可组合 `filter` 与 `purpose_requirements`。`caps_satisfied` 的 v1 布尔链覆盖 `image_output`。
@@ -52,6 +52,8 @@ B5 裁决（2026-10-08）：删除仅由本包测试消费的 `validate_context`
 ## 7. 测试与 golden 资产
 
 原 registry / negotiate / pricing 内联回归完整迁移，覆盖别名冲突、并发探测/取消、能力收窄、图片/视频与 hosted tools 拒绝、推理强度和整数计价。执行 `cargo test --offline --tests -p pawork-models`；跨适配器联动执行 `cargo test --offline --tests -p pawork-models -p pawork-providers --all-features`。本次不新增镜像测试。
+
+`cancelled_probe_wakes_waiter_to_retry` 覆盖探测 owner 的 future 被丢弃后等待者被唤醒，并重新认领完成探测。
 
 B5 保留既有 `merge_provider_catalog_feeds_v2_caps_into_evidence_without_name_match`、`purpose_filter_covers_four_capabilities_and_intersects`，改为直接调用保留入口；三源 / probe-only / override-only 断言改用 `capability_evidence_covers_all_three_sources`。仅移除已删除入口的上下文布尔包装测试、全量快照排序与枚举断言；能力收窄、嵌套图片及用途交集回归保留。嵌套视频检测与 App / providers 视频回归未修改，本轮未执行后两包的视频行为测试。
 

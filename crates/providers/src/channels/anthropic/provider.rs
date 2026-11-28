@@ -23,7 +23,7 @@ use pawork_domain::{
 use serde_json::{json, Value};
 
 use crate::memory_protector::InMemoryReasoningProtector;
-use crate::net::http::{HttpClient, HttpClientConfig};
+use crate::net::http::{read_stream_chunk, HttpClient, HttpClientConfig};
 use crate::net::sse::SseParser;
 use crate::{ReasoningProtectError, ReasoningProtector};
 use pawork_models::negotiate::{clamp_reasoning_to_thinking, CapabilityNegotiator};
@@ -309,12 +309,9 @@ impl AnthropicProvider {
         };
         let mut saw_completion = false;
 
-        use futures::StreamExt;
-        while let Some(item) = byte_stream.next().await {
-            if cancel.is_cancelled() {
-                return Err(ProviderError::cancelled("stream cancelled"));
-            }
-            let bytes = item?;
+        'stream: while let Some(bytes) =
+            read_stream_chunk(&mut byte_stream, &cancel, "stream cancelled").await?
+        {
             for event in sse.feed(&bytes) {
                 if cancel.is_cancelled() {
                     return Err(ProviderError::cancelled("stream cancelled"));
@@ -326,14 +323,19 @@ impl AnthropicProvider {
                 }
                 self.process_chunk(data, model, state, sink, &mut summary, &mut saw_completion)
                     .await?;
+                if saw_completion {
+                    break 'stream;
+                }
             }
         }
 
-        if let Some(event) = sse.finish()? {
-            let data = event.data.trim();
-            if !data.is_empty() {
-                self.process_chunk(data, model, state, sink, &mut summary, &mut saw_completion)
-                    .await?;
+        if !saw_completion {
+            if let Some(event) = sse.finish()? {
+                let data = event.data.trim();
+                if !data.is_empty() {
+                    self.process_chunk(data, model, state, sink, &mut summary, &mut saw_completion)
+                        .await?;
+                }
             }
         }
 
@@ -928,7 +930,7 @@ mod tests {
             body["thinking"],
             serde_json::json!({"type":"enabled","budget_tokens":4096})
         );
-        assert_eq!(body["system"]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["max_tokens"], 4097);
     }
 

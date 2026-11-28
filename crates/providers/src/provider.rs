@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::net::http::{read_json_stream, HttpClient, HttpClientConfig};
+use crate::net::http::{read_json_stream, read_stream_chunk, HttpClient, HttpClientConfig};
 use crate::net::sse::SseParser;
 use async_trait::async_trait;
 use pawork_domain::{CancellationToken, ModelId, ProviderId, StopReason, TokenUsage};
@@ -172,7 +172,6 @@ impl OpenAiCompatibleProvider {
         sink.emit(ProviderStreamEvent::ResponseStarted { response_id })
             .await?;
 
-        use futures::StreamExt;
         if image_response {
             let value = read_json_stream(byte_stream, cancel).await?;
             let malformed =
@@ -245,7 +244,7 @@ impl OpenAiCompatibleProvider {
         let mut summary = ModelResponseSummary {
             stop_reason: StopReason::Error,
             usage: TokenUsage::default(),
-            response_id: None,
+            response_id: request.trace_id.clone(),
             provider_metadata: Value::Null,
         };
         let mut saw_completion = false;
@@ -275,11 +274,9 @@ impl OpenAiCompatibleProvider {
             Ok(())
         }
 
-        while let Some(item) = byte_stream.next().await {
-            if cancel.is_cancelled() {
-                return Err(ProviderError::cancelled("stream cancelled"));
-            }
-            let bytes = item?;
+        while let Some(bytes) =
+            read_stream_chunk(&mut byte_stream, &cancel, "stream cancelled").await?
+        {
             for event in sse.feed(&bytes) {
                 if cancel.is_cancelled() {
                     return Err(ProviderError::cancelled("stream cancelled"));
@@ -290,8 +287,7 @@ impl OpenAiCompatibleProvider {
                     if summary.stop_reason == StopReason::Error {
                         summary.stop_reason = StopReason::Completed;
                     }
-                    saw_completion = true;
-                    break;
+                    return Ok(summary);
                 }
                 if data.is_empty() {
                     continue;
@@ -324,7 +320,6 @@ impl OpenAiCompatibleProvider {
             ));
         }
 
-        summary.response_id = request.trace_id.clone();
         Ok(summary)
     }
 }
