@@ -18,7 +18,7 @@
 //! `FileSnapshot.pre_blob` 经 [`BlobId`] 的 hex serde 派生，磁盘 JSON 仍是
 //! 64 字符 hex 字符串（与 V1 手写绕道形状兼容）。`state` 的锁用
 //! `std::sync::Mutex` 而非 `tokio::sync::Mutex`：`list_changes` 是同步访问器，
-//! 本 crate 从不跨 `.await` 持锁（FS/Blob 操作均在锁外完成）。
+//! 该锁不跨 `.await`。写入由异步锁串行化，状态文件落盘后才发布内存快照。
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -161,17 +161,14 @@ impl CheckpointService {
         })
     }
 
-    async fn persist(&self) -> Result<(), CheckpointError> {
-        let _serial = self.persist_lock.lock().await;
-        let snapshot = guard(&self.state).clone();
-        let bytes = serde_json::to_vec(&snapshot)?;
+    async fn persist(&self, state: &PersistedCheckpointState) -> Result<(), CheckpointError> {
+        let bytes = serde_json::to_vec(state)?;
         write_bytes_atomically((*self.state_path).clone(), bytes).await
     }
 
     /// 写前快照：读取当前内容（若存在）存 Blob，挂到该 tool_call 的 change 记录。
     ///
-    /// 同一 `run_id + tool_call_id + relative_path` 已记录过则直接返回既有快照，
-    /// 不再 `put`。若并发下仍先 `put` 再发现重复，会 `release` 多余引用。
+    /// 同一 `run_id + tool_call_id + relative_path` 已持久化则复用既有快照。
     pub async fn snapshot_before_write(
         &self,
         run_id: &str,
@@ -179,6 +176,7 @@ impl CheckpointService {
         roots: &[PathBuf],
         relative_path: &str,
     ) -> Result<FileSnapshot, CheckpointError> {
+        let serial = self.persist_lock.clone().lock_owned().await;
         let absolute = resolve_within_roots(roots, relative_path).await?;
 
         if let Some(existing) = self.existing_snapshot(run_id, tool_call_id, relative_path) {
@@ -191,6 +189,31 @@ impl CheckpointService {
             return Ok(existing);
         }
 
+        let service = self.clone();
+        let run_id = run_id.to_string();
+        let tool_call_id = tool_call_id.to_string();
+        let relative_path = relative_path.to_string();
+        // 即使调用方取消，拿到 blob 引用的任务也要完成状态提交或释放引用。
+        tokio::spawn(async move {
+            let _serial = serial;
+            service
+                .record_snapshot(&run_id, &tool_call_id, relative_path, absolute)
+                .await
+        })
+        .await
+        .map_err(|source| CheckpointError::Io {
+            context: " while recording checkpoint".to_string(),
+            source: std::io::Error::other(source),
+        })?
+    }
+
+    async fn record_snapshot(
+        &self,
+        run_id: &str,
+        tool_call_id: &str,
+        relative_path: String,
+        absolute: PathBuf,
+    ) -> Result<FileSnapshot, CheckpointError> {
         let (existed, bytes, unix_mode) = match tokio::fs::read(&absolute).await {
             Ok(bytes) => (true, bytes, read_unix_mode(&absolute).await),
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -213,79 +236,57 @@ impl CheckpointService {
         };
 
         let snapshot = FileSnapshot {
-            relative_path: relative_path.to_string(),
+            relative_path,
             existed,
-            pre_blob: pre_blob.clone(),
+            pre_blob,
             pre_hash,
             unix_mode,
         };
 
-        // 挂到 change 记录（去重）。锁内只做 BTreeMap 操作，不跨 await。
-        let duplicate = {
-            let mut state = guard(&self.state);
-            let run = state
-                .runs
-                .entry(run_id.to_string())
-                .or_insert_with(|| RunCheckpoint {
-                    run_id: run_id.to_string(),
-                    created_at_ms: now_ms(),
-                    head: None,
-                    changes: Vec::new(),
-                });
-            let index = match run
-                .changes
-                .iter()
-                .position(|change| change.tool_call_id == tool_call_id)
-            {
-                Some(index) => index,
-                None => {
-                    run.changes.push(ChangeRecord {
-                        tool_call_id: tool_call_id.to_string(),
-                        files: Vec::new(),
-                    });
-                    run.changes.len() - 1
-                }
-            };
-            let change = &mut run.changes[index];
-            if let Some(existing) = change
-                .files
-                .iter()
-                .find(|file| file.relative_path == relative_path)
-                .cloned()
-            {
-                Some(existing)
-            } else {
-                change.files.push(snapshot.clone());
-                state
-                    .paths
-                    .entry(run_id.to_string())
-                    .or_default()
-                    .entry(tool_call_id.to_string())
-                    .or_default()
-                    .insert(relative_path.to_string(), absolute);
-                None
-            }
-        };
-
-        if let Some(existing) = duplicate {
-            if let Some(id) = pre_blob {
-                self.store.release(&id).await?;
-            }
-            tracing::debug!(
-                run_id = run_id,
-                tool_call_id = tool_call_id,
-                relative_path = relative_path,
-                "snapshot already recorded after put; released extra ref"
-            );
-            return Ok(existing);
+        let mut state = guard(&self.state).clone();
+        let run = state
+            .runs
+            .entry(run_id.to_string())
+            .or_insert_with(|| RunCheckpoint {
+                run_id: run_id.to_string(),
+                created_at_ms: now_ms(),
+                head: None,
+                changes: Vec::new(),
+            });
+        if let Some(change) = run
+            .changes
+            .iter_mut()
+            .find(|change| change.tool_call_id == tool_call_id)
+        {
+            change.files.push(snapshot.clone());
+        } else {
+            run.changes.push(ChangeRecord {
+                tool_call_id: tool_call_id.to_string(),
+                files: vec![snapshot.clone()],
+            });
         }
+        state
+            .paths
+            .entry(run_id.to_string())
+            .or_default()
+            .entry(tool_call_id.to_string())
+            .or_default()
+            .insert(snapshot.relative_path.clone(), absolute);
 
-        self.persist().await?;
+        if let Err(error) = self.persist(&state).await {
+            if let Some(id) = &snapshot.pre_blob {
+                if let Err(release_error) = self.store.release(id).await {
+                    tracing::warn!(error = %release_error, "checkpoint blob release failed");
+                }
+            }
+            return Err(error);
+        }
+        *guard(&self.state) = state;
 
         tracing::debug!(
             run_id = run_id,
             tool_call_id = tool_call_id,
-            relative_path = relative_path,
+            relative_path = snapshot.relative_path,
             existed,
             "snapshot recorded"
         );
@@ -778,19 +779,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_retry_persists_after_state_write_failure() {
+        let h = Harness::new("persist-retry").await;
+        let svc = CheckpointService::open(h.store.clone()).await.unwrap();
+        let state_path = h.store_dir.join(STATE_FILE);
+        let target = h.ws.join("f.txt");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+
+        let error = svc
+            .snapshot_before_write("run", "call", &h.roots(), "f.txt")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CheckpointError::Io { .. }));
+        assert!(svc.list_changes("run").is_none());
+        std::fs::remove_dir(&state_path).unwrap();
+
+        let snapshot = svc
+            .snapshot_before_write("run", "call", &h.roots(), "f.txt")
+            .await
+            .expect("retry snapshot");
+        let recovered = CheckpointService::open(h.store.clone()).await.unwrap();
+        std::fs::write(&target, b"changed").unwrap();
+        recovered
+            .rollback_tool_call("run", "call")
+            .await
+            .expect("retry must provide a durable rollback point");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        let blob = snapshot.pre_blob.unwrap();
+        assert_eq!(h.store.metadata(&blob).await.unwrap().ref_count, 1);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn snapshot_dedupes_same_path_in_call() {
         let h = Harness::new("dedupe").await;
         let svc = CheckpointService::new(h.store.clone());
         std::fs::write(h.ws.join("f.txt"), b"x").expect("write");
 
-        let first = svc
-            .snapshot_before_write("run", "tc", &h.roots(), "f.txt")
-            .await
-            .expect("first");
-        let second = svc
-            .snapshot_before_write("run", "tc", &h.roots(), "f.txt")
-            .await
-            .expect("second");
+        let roots = h.roots();
+        let (first, second) = tokio::join!(
+            svc.snapshot_before_write("run", "tc", &roots, "f.txt"),
+            svc.snapshot_before_write("run", "tc", &roots, "f.txt"),
+        );
+        let first = first.expect("first");
+        let second = second.expect("second");
         assert_eq!(first, second);
 
         let cp = svc.list_changes("run").expect("list");

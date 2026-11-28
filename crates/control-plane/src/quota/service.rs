@@ -294,6 +294,11 @@ impl CacheEntry {
     }
 }
 
+fn is_local_snapshot(snapshot: &QuotaSnapshot) -> bool {
+    snapshot.provenance.adapter_kind == AdapterKind::LocalLedger
+        || snapshot.confidence == Confidence::Derived
+}
+
 #[derive(Default)]
 struct QuotaCache {
     entries: Mutex<HashMap<CacheKey, CacheEntry>>,
@@ -343,11 +348,7 @@ impl QuotaCache {
         self.entries
             .lock()
             .expect("quota cache poisoned")
-            .retain(|key, entry| {
-                let is_local = entry.snapshot.provenance.adapter_kind == AdapterKind::LocalLedger
-                    || entry.snapshot.confidence == Confidence::Derived;
-                !(key.scope == *scope && is_local)
-            });
+            .retain(|key, entry| key.scope != *scope || !is_local_snapshot(&entry.snapshot));
     }
 }
 
@@ -527,6 +528,13 @@ impl Drop for LeaderGuard {
 }
 
 impl Singleflight {
+    fn invalidate_scope(&self, scope: &QuotaScope, cache: &QuotaCache) {
+        // Serialize detaching the old flights and clearing the cache with writeback.
+        let mut flights = self.in_flight.lock().expect("singleflight poisoned");
+        flights.retain(|key, _| key.scope != *scope);
+        cache.remove_local_for_scope(scope);
+    }
+
     /// Deduplicate `build_work` across concurrent callers for `key`.
     ///
     /// `build_work` is a factory invoked once per leader promotion; it returns
@@ -546,7 +554,7 @@ impl Singleflight {
         caller_cancel: &CancellationToken,
     ) -> SingleflightResult
     where
-        W: Fn() -> Fut + Send,
+        W: Fn(Arc<Flight>) -> Fut + Send,
         Fut: std::future::Future<Output = Arc<ReadOutcome>> + Send,
     {
         let mut promotions = 0u32;
@@ -583,7 +591,7 @@ impl Singleflight {
                 let result = tokio::select! {
                     biased;
                     _ = caller_cancel.cancelled() => None,
-                    work = build_work() => Some(work),
+                    work = build_work(flight.clone()) => Some(work),
                 };
                 match result {
                     Some(result) => {
@@ -724,7 +732,9 @@ impl QuotaService {
     /// instead of serving the pre-write derived window; remote authoritative
     /// entries in the same scope keep their own cache/TTL semantics.
     pub fn invalidate_local_scope(&self, scope: &QuotaScope) {
-        self.inner.cache.remove_local_for_scope(scope);
+        self.inner
+            .singleflight
+            .invalidate_scope(scope, &self.inner.cache);
     }
 
     /// Number of cached entries (test/diagnostic helper).
@@ -756,9 +766,7 @@ impl QuotaService {
     /// window + unit key.
     pub fn publish_local_snapshot(&self, snapshot: QuotaSnapshot) -> Result<(), QuotaError> {
         validate_scope(&snapshot.scope)?;
-        let is_local = snapshot.provenance.adapter_kind == AdapterKind::LocalLedger
-            || snapshot.confidence == Confidence::Derived;
-        if !is_local {
+        if !is_local_snapshot(&snapshot) {
             return Err(QuotaError::unsupported(
                 "publish_local_snapshot only accepts LocalLedger/Derived snapshots",
             ));
@@ -876,9 +884,6 @@ async fn read_impl(
             });
         }
     }
-    // Stale fallback retained for recovery on fresh-fetch failure.
-    let stale_fallback = inner.cache.get(&key);
-
     // Singleflight around the fresh fetch. The work factory owns an
     // `Arc<Inner>` so it can write through to the shared cache. A follower that
     // cancels only bows out of its own wait; the leader (a different caller)
@@ -893,8 +898,8 @@ async fn read_impl(
     let outcome = inner
         .singleflight
         .run(
-            key,
-            move || {
+            key.clone(),
+            move |flight| {
                 let inner = work_inner.clone();
                 let key = work_key.clone();
                 let request = work_request.clone();
@@ -909,7 +914,19 @@ async fn read_impl(
                     let leader_cancel = CancellationToken::new();
                     let outcome = fetch_fresh(&inner, &request, credential, &leader_cancel).await;
                     if let Some(snap) = outcome.snapshot_for_cache() {
-                        inner.cache.put(key, snap.clone(), inner.clock.now());
+                        let now = inner.clock.now();
+                        let flights = inner
+                            .singleflight
+                            .in_flight
+                            .lock()
+                            .expect("singleflight poisoned");
+                        let is_current = flights
+                            .get(&key)
+                            .is_some_and(|current| Arc::ptr_eq(current, &flight));
+                        // An invalidated flight may finish for its existing readers.
+                        if is_current {
+                            inner.cache.put(key, snap.clone(), now);
+                        }
                     }
                     Arc::new(outcome)
                 }
@@ -942,7 +959,7 @@ async fn read_impl(
             served_stale: false,
         }),
         ReadOutcome::AllFailed(failures) => {
-            if let Some(entry) = stale_fallback {
+            if let Some(entry) = inner.cache.get(&key) {
                 // Rewrite provenance.stale = true so downstream readers can
                 // branch on staleness from the snapshot alone. Clone first so
                 // the cached entry is untouched.
@@ -1799,7 +1816,7 @@ mod tests {
         let served = match sf
             .run(
                 key,
-                move || {
+                move |_| {
                     fetches_for_work.fetch_add(1, Ordering::SeqCst);
                     async {
                         Arc::new(ReadOutcome::Ok {
@@ -2404,5 +2421,81 @@ mod tests {
         assert_eq!(remaining_a[0].window, QuotaWindow::Monthly);
         assert_eq!(svc.cached_snapshots_for_scope(&scope_b).len(), 1);
         assert_eq!(svc.cache_size(), 2);
+    }
+
+    #[tokio::test]
+    async fn quota_reads_after_invalidation_do_not_reuse_an_older_fetch() {
+        struct PausedLedgerAdapter {
+            used: AtomicU64,
+            sampled: Notify,
+            resume: Notify,
+        }
+
+        #[async_trait]
+        impl QuotaAdapter for PausedLedgerAdapter {
+            fn kind(&self) -> AdapterKind {
+                AdapterKind::LocalLedger
+            }
+
+            fn supports(&self, _: &QuotaRequest) -> bool {
+                true
+            }
+
+            async fn fetch(
+                &self,
+                request: &QuotaRequest,
+                _: Option<&ResolvedCredential>,
+                _: &CancellationToken,
+            ) -> Result<QuotaSnapshot, QuotaError> {
+                let used = self.used.load(Ordering::SeqCst);
+                if used == 25 {
+                    self.sampled.notify_one();
+                    self.resume.notified().await;
+                }
+                let mut result = snapshot(
+                    &request.scope,
+                    request.window,
+                    request.unit.clone(),
+                    Confidence::Derived,
+                    self.kind(),
+                    1_000,
+                );
+                result.values.used = QuotaMeasure::exact(used);
+                Ok(result)
+            }
+        }
+
+        let svc = Arc::new(QuotaService::new(Arc::new(MutableQuotaClock::at(1_000))));
+        let adapter = Arc::new(PausedLedgerAdapter {
+            used: AtomicU64::new(25),
+            sampled: Notify::new(),
+            resume: Notify::new(),
+        });
+        svc.register(ScopeMatch::any(), adapter.clone());
+        let request = request(QuotaWindow::Monthly);
+        let older_read = tokio::spawn({
+            let svc = svc.clone();
+            let request = request.clone();
+            async move { svc.read(&request, &CancellationToken::new()).await.unwrap() }
+        });
+        adapter.sampled.notified().await;
+
+        adapter.used.store(50, Ordering::SeqCst);
+        svc.invalidate_local_scope(&request.scope);
+        let cancel = CancellationToken::new();
+        let mut newer_read = std::pin::pin!(svc.read(&request, &cancel));
+        let immediate = futures::poll!(&mut newer_read);
+        adapter.resume.notify_one();
+        assert_eq!(
+            older_read.await.unwrap().snapshot.values.used.exact_value(),
+            Some(25)
+        );
+        let newer = match immediate {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => newer_read.await,
+        };
+        assert_eq!(newer.unwrap().snapshot.values.used.exact_value(), Some(50));
+        let cached = svc.read(&request, &cancel).await.unwrap();
+        assert_eq!(cached.snapshot.values.used.exact_value(), Some(50));
     }
 }

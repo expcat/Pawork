@@ -196,6 +196,9 @@ fn persist_export_in_transaction(
     let created = i64::try_from(export.created_at_ms).map_err(|_| {
         SessionStoreError::ProjectionInvariant("timestamp exceeds SQLite INTEGER".into())
     })?;
+    let updated = i64::try_from(export.updated_at_ms).map_err(|_| {
+        SessionStoreError::ProjectionInvariant("timestamp exceeds SQLite INTEGER".into())
+    })?;
     transaction.execute(
         "INSERT INTO sessions(session_id, title, created_at_ms, updated_at_ms, tenant_id, principal_id) \
          VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
@@ -256,10 +259,11 @@ fn persist_export_in_transaction(
         });
     }
     transaction.execute(
-        "UPDATE sessions SET active_branch=?1, archived=?2 WHERE session_id=?3",
+        "UPDATE sessions SET active_branch=?1, archived=?2, updated_at_ms=?3 WHERE session_id=?4",
         params![
             export.active_branch,
             if export.archived { 1i64 } else { 0 },
+            updated,
             export.session_id
         ],
     )?;
@@ -464,6 +468,10 @@ mod tests {
         let path = temp_path();
         let (store, _) = SessionStore::open(&path).await.expect("store");
         let session = build_session(&store).await;
+        store
+            .rename_session(&session, "renamed", 2_000)
+            .await
+            .expect("rename after last event");
 
         let export = store.export_session(&session).await.expect("export");
         assert_eq!(export.schema_version, EXPORT_SCHEMA_VERSION);
@@ -487,11 +495,12 @@ mod tests {
             .expect("import");
 
         let re_exported = store2.export_session(&session).await.expect("re-export");
-        // 事件与分支结构等价（created/updated ms 可能因导入顺序不同，故只比对核心事实）。
         assert_eq!(re_exported.events, export.events);
         assert_eq!(re_exported.branches, export.branches);
         assert_eq!(re_exported.tags, export.tags);
         assert_eq!(re_exported.title, export.title);
+        assert_eq!(re_exported.created_at_ms, export.created_at_ms);
+        assert_eq!(re_exported.updated_at_ms, 2_000);
 
         store.shutdown().await.expect("shutdown");
         store2.shutdown().await.expect("shutdown2");

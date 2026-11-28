@@ -568,6 +568,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_grok_replays_all_calls_and_text_from_one_message() {
+        let store = open_store().await;
+        let content = r#"{"id":"parallel","messages":[
+            {"role":"assistant","content":"I will compare both files.","tool_calls":[
+                {"id":"call-a","function":{"name":"read_a"}},
+                {"id":"call-b","function":{"name":"read_b"}}
+            ]},
+            {"role":"tool","call_id":"call-a","output":"first result"},
+            {"role":"tool","call_id":"call-b","output":"second result"}
+        ]}"#;
+        let report = store
+            .import_compat(ExternalSource::Grok, content)
+            .await
+            .expect("import both calls and results");
+        assert_eq!(report.imported_messages, 1);
+        assert_eq!(report.imported_tool_calls, 2);
+        assert_eq!(report.imported_tool_results, 2);
+        let session_id = SessionId::from(report.session_id);
+        let call_a = format!("compat-tool-{session_id}-call-a");
+        let call_b = format!("compat-tool-{session_id}-call-b");
+        let events = store
+            .replay_events(&session_id, 1, 100)
+            .await
+            .expect("replay");
+        let order: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                AgentEvent::MessageCommitted { .. } => Some(("message", "")),
+                AgentEvent::ToolCallStarted { tool_call_id, .. } => {
+                    Some(("start", tool_call_id.as_str()))
+                }
+                AgentEvent::ToolExecutionCompleted { tool_call_id, .. } => {
+                    Some(("complete", tool_call_id.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("message", ""),
+                ("start", call_a.as_str()),
+                ("start", call_b.as_str()),
+                ("complete", call_a.as_str()),
+                ("complete", call_b.as_str()),
+            ]
+        );
+
+        let projection = store
+            .projection_snapshot(&session_id)
+            .await
+            .expect("read imported projection");
+        assert!(matches!(
+            projection.messages[0].content.as_slice(),
+            [pawork_domain::ContentPart::Text(text)] if text.text == "I will compare both files."
+        ));
+        assert_eq!(projection.tool_calls.len(), 2);
+        for (id, expected) in [(&call_a, "first result"), (&call_b, "second result")] {
+            let call = projection
+                .tool_calls
+                .iter()
+                .find(|call| call.tool_call_id.as_str() == id.as_str())
+                .expect("projected tool call");
+            assert_eq!(call.state, "completed");
+            let result = call.result.as_ref().expect("projected tool result");
+            assert_eq!(
+                result["content"][0]["data"]["text"].as_str(),
+                Some(expected),
+                "result for {id}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn import_rejects_secret_and_persists_nothing() {
         let store = open_store().await;
         let malicious = r#"{"id":"x","messages":[{"role":"user","content":"my key is sk-ant-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#;

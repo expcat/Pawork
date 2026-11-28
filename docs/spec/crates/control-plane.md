@@ -59,7 +59,7 @@
 - `AuditEventV1::new(...)` 构造 → `validate()` 校验 → `AuditSink::append` 落盘。事件只含结构化元数据：who（tenant / principal）、what（`AuditAction`）、result（`AuditDecision`）、target（`AuditTargetKind` + id）与可选关联维度（session / agent / provider / account / client / trace），**不含** prompt、secret、tool 输出。
 - `AUDIT_SCHEMA_VERSION = 1` 写进每条事件。
 - `AuditSink::append(event)` 是唯一写入口：校验通过后追加，重复 `event_id` 返回 `AuditError::DuplicateEvent`。
-- `FileAuditStore::open(path)`：JSONL 追加式存储（一行一条、`\n` 结尾）；打开时校验历史行并拒绝重复 id。`InMemoryAuditStore` 供测试；`path()` 暴露落盘位置。
+- `FileAuditStore::open(path)`：JSONL 追加式存储（一行一条、`\n` 结尾）。打开时校验历史行并拒绝重复 id，通过校验的末行缺少换行时先补齐分隔符。`InMemoryAuditStore` 供测试；`path()` 暴露落盘位置。
 - `PolicyDecisionEvent::new(gate, kind, reason, ...)`：策略决策审计事件（版本化）；`kind_of(&TenantPolicyDecision)` 把 tenant 决策映射为 `PolicyDecisionKind`；`reason` 一律过 `sanitize_reason`（脱敏 + 长度截断）。
 - `PolicyGate::Retention`：`as_str` 与 serde 的 `"retention"` 标签保持兼容；当前没有生产保留期执行入口，不据此声称已有执行器。
 
@@ -137,14 +137,14 @@ UI-6b G2：`QuotaUnit::Percent` 表示整数百分点，与协议镜像同形；
 4. 使用期间 `AccountHealth` 跟踪 `active_leases`；lease 的 `credential_id` 只是 opaque 定位符，resolve 明文 secret 是宿主的事。
 5. `release(lease_id, outcome)`：`Acquired → Released` 归还额度；只有 `Failed` 累加 `consecutive_failures`，`Cancelled` 只累加取消计数（取消不惩罚账号健康）；重复释放幂等（`already_released = true`）。`LeaseGuard` 被 Drop 时自动走该路径。
 6. TTL 过期：`reclaim_expired` 扫描过期的 `Acquired → Expired`（归还额度），再把所有 `Released` / `Expired` 收敛到终态 `Reclaimed` 并事务化持久化每个 lease 的终态 snapshot 与事件；返回 `ReclaimReport`。这是库边界入口，App 当前没有启动 / 心跳接线。
-7. 恢复：`restore` 从投影加载 outstanding 快照后交给 `recover_records`；未过 TTL 的 `Acquired` 重建 active，过 TTL / 已 settled 的记录推进回收，不能理解为重启立即回收所有孤儿。恢复、TTL 与投影失败回归保留；App 默认 `NullLeaseProjection`，没有持久租约恢复保障，激活条件见 [backlog §8](../backlog.md#8-条件性工程项)。
+7. `restore` 在池对外服务前从投影加载 outstanding 快照。每条过期或已释放租约的回收落盘后，立即移除对应的内存记录，并归还仍占用的租户与账号额度。纯内存入口 `recover_records` 直接移除回收的租约并归还其占用的额度。两者均按 lease ID 只登记一次存活租约，`restore` 在持久化阶段全部成功后登记。App 默认使用 `NullLeaseProjection`，持久租约恢复的激活条件见 [backlog §8](../backlog.md#8-条件性工程项)。
 
 **quota 读取与窗口聚合**
 
 1. `overview` / `overview_with_credential` 对 scope 匹配适配器的各 (window, unit) 并发调用私有 `read_impl`：`QuotaRequest`（scope + window + unit）先查 per-key 缓存，TTL 内的 fresh 条目直接返回。
 2. 缓存未命中进 singleflight：同 key 并发请求只有 leader 真正调用 `QuotaAdapter::fetch`，followers 等待共享结果；leader future 被 drop（调用方取消 / panic）时 `LeaderGuard` 标记 leaderless 并唤醒 followers，下一个 follower 晋升重跑（abort-safe，有界重试）。
 3. `overview`：对 scope 匹配（`ScopeMatch`）的所有适配器按多窗口并发 fetch，按 `Confidence` 优先级（`Exact > Derived > Scraped`）取最优快照；其余失败以 `QuotaFailure`（typed，含 retryable / retry_after_ms）附带返回——部分失败不掩盖成功窗口（`QuotaOverview::ok_count` / `all_failures`）。
-4. fetch 失败且存在旧缓存时才返回 stale 数据，并置 `QuotaRead::served_stale` 让来源 / 新鲜度链路可见；成功 fetch 总是刷新缓存。
+4. fetch 失败时从当前缓存取兜底条目，并置 `QuotaRead::served_stale`。本地入账失效同时移除该 scope 的派生缓存与在途查询登记。失效前的查询可以完成并返回给已等待的调用方，失效后的调用不会加入旧查询，旧查询也不会再写入缓存。
 5. `publish_local_snapshot` 允许本地投影（如 Ledger 派生、宿主推送）直接写入缓存；`set_ledger_reconciler` 注册后，读路径可用 Ledger 事实对远端读数做增量对账。
 6. `LedgerQuotaAdapter` 把 usage 事实换算为窗口读数：窗口起点用本模块 `window_start_ms` 滚动近似（`now − 窗口长度`，Overall 为 0，非 UTC 日历月），私有 `BudgetCap` 的带 cap 分支计算 remaining = limit − used（饱和）；生产无 budget，limit / remaining 为 `Infinite`。
 
@@ -185,11 +185,11 @@ UI-6b G2：`QuotaUnit::Percent` 表示整数百分点，与协议镜像同形；
 无独立 `tests/` 目录，默认 sqlite 门下的内联测试：
 
 - `usage.rs`（35）：幂等重放 / 冲突、存储层去重（`sqlite_dedup_unique_index_is_registered` 断言 `idx_usage_dedup` 已登记、`sqlite_dedup_by_request_and_attempt_conflicts` 断言不同 record_id 的同 (request, attempt) 冲突、`in_memory_dedup_matches_sqlite_semantics` 保证双实现语义一致）、`sqlite_v2_to_v3_migration_preserves_history`（迁移保历史）、跨币种聚合拒绝、查询过滤与半开区间、类型由 `SqliteUsageLedger` 的 `Mutex<Connection>` 承担并发。
-- `credential/mod.rs`（27）+ `credential/lease.rs`（8）：并发额度（账号 / 租户 cap / 按 (tenant, account) 覆盖）、幂等释放、`LeaseGuard` Drop 释放（含 detached 驱动）、TTL 过期与 `reclaim_expired`、投影事务失败回滚计数、`recover_records` 崩溃恢复、状态机合法 / 非法迁移、property 测试（proptest）。
-- `quota/service.rs`（30）：缓存 TTL、`invalidate_local_scope` 只清本 scope 本地派生窗口（R-13）、singleflight 并发去重（`singleflight_dedups_concurrent_reads`）与 leader 中止后 follower 晋升、stale 兜底 + `served_stale` 标记、部分失败聚合（`QuotaFailure` 附带）、confidence 择优、`read_impl` / `overview_with_credential` 注入凭证但不序列化 Secret。
+- `credential/mod.rs`（29）+ `credential/lease.rs`（8）：并发额度（账号 / 租户 cap / 按 (tenant, account) 覆盖）、幂等释放、`LeaseGuard` Drop 释放（含 detached 驱动）、TTL 过期与 `reclaim_expired`、投影事务失败回滚计数、崩溃恢复、存活租约重试只占一次额度、`restore` 与 `recover_records` 重试回收过期租约后可重新申请额度、状态机合法 / 非法迁移、property 测试（proptest）。
+- `quota/service.rs`（31）：缓存 TTL、`invalidate_local_scope` 只清本 scope 本地派生窗口并隔离旧查询（R-13）、singleflight 并发去重（`singleflight_dedups_concurrent_reads`）与 leader 中止后 follower 晋升、stale 兜底 + `served_stale` 标记、部分失败聚合（`QuotaFailure` 附带）、confidence 择优、`read_impl` / `overview_with_credential` 注入凭证但不序列化 Secret。
 - `quota/ledger.rs`（26）：Ledger 派生窗口读数（月窗 / 滚动窗）、私有 `BudgetCap` limit 算术与 Percent 拒绝、`reconcile` 对账。
 - `quota/domain.rs`（4）/ `quota/error.rs`（4）/ `quota/adapter.rs`（2）/ `quota/util.rs`（2）：领域类型不变量（measure / confidence 优先级 / endpoint 清洗）、错误可重试分类与 retry_after 透传。
-- `audit.rs`（4）：**`audit_event_v1_jsonl_matches_frozen_fixture`——与 `fixtures/audit/event-v1.jsonl` 逐字节比对**，并断言 fixture 单行、`\n` 结尾、不含 `prompt` / `secret` / `tool_output`；validate 拒绝路径；append 拒绝重复 id；重开后文件行数与解析出的 tenant 保持。
+- `audit.rs`（5）：**`audit_event_v1_jsonl_matches_frozen_fixture`——与 `fixtures/audit/event-v1.jsonl` 逐字节比对**，并断言 fixture 单行、`\n` 结尾、不含 `prompt` / `secret` / `tool_output`；validate 拒绝路径；append 拒绝重复 id；重开保留行数与租户；末行 JSON 完整但缺换行时仍可追加并重开。
 - `decision.rs`（6）：`sanitize_reason` 脱敏与截断、gate / kind 标签稳定；既有 `gate_and_kind_strings_are_stable` 同时验证 Retention 的 `as_str` / serde 序列化 / 反序列化。`rbac.rs`（6）：deny-first 合并、角色权限表。`tenant.rs`（8）：引擎 `check_*` 决策分支（预算 / 白名单 / 权限）与 `set_policy` 覆盖。`identity.rs`（3）：默认哨兵身份、JSON 往返与空白身份拒绝。
 
 默认验证命令：`cargo test --offline --tests -p pawork-control-plane`（默认 sqlite）。

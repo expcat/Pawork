@@ -166,6 +166,35 @@ async fn read_range_detects_corruption_like_get() {
 }
 
 #[tokio::test]
+async fn read_range_rejects_incorrect_stored_size() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let store = open_store(root.path()).await;
+    let id = store.put(b"blob").await.expect("put").id;
+    let hash = id.to_string();
+    store
+        .database()
+        .call(move |connection| {
+            connection.execute("UPDATE artifact_blobs SET size = 5 WHERE hash = ?1", [hash])
+        })
+        .await
+        .expect("actor")
+        .expect("change stored size");
+
+    let error = store
+        .read_range(&id, 0, 5)
+        .await
+        .expect_err("inconsistent size must fail");
+    assert!(matches!(
+        error,
+        ArtifactStoreError::InvalidStoredValue {
+            field: "size",
+            value: 5
+        }
+    ));
+    store.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn sharded_reads_reassemble_full_content() {
     let root = temp_root("range-shards");
     let store = open_store(&root).await;

@@ -255,6 +255,7 @@ pub trait CredentialPool: Send + Sync {
     /// 从持久化投影重建池状态（崩溃 / 重启恢复）。
     ///
     /// 读取投影中所有非终态 lease 快照，重建 active 计数并回收孤儿 lease。
+    /// 在池对外服务前执行。同一存活 lease 在恢复重试时只占一个额度。
     /// 默认实现为空（无持久化的池无需恢复）。实现约定：可在 `.await` 上挂起
     /// （不在 [`LeaseGuard`] 的 `Drop` 路径调用）。
     async fn restore(&self) -> Result<ReclaimReport, PoolError> {
@@ -666,7 +667,7 @@ impl CredentialPool for InMemoryCredentialPool {
                 error = %err,
                 "lease projection apply failed; rolling back in-memory acquire"
             );
-            self.rollback_acquire(&record);
+            self.remove_lease(&record.lease_id);
             return Err(PoolError::Projection(err));
         }
         tracing::trace!(
@@ -874,31 +875,19 @@ impl CredentialPool for InMemoryCredentialPool {
             .map_err(PoolError::Projection)?;
         // 纯计算：划分为「需持久化的终态转换」与「存活 lease」。
         let (report, terminal_batch, live) = plan_restore(records, &*self.clock);
-        // durable-first：先持久化全部终态转换；任一失败 → Err，内存保持空（不提交
-        // 任何状态，重启可重试）。终态转换幂等，重复执行不产生额外事件。
+        // 逐条对账：已落盘的终态不会再出现在下次 load_outstanding 中。
         for (snapshot, events) in &terminal_batch {
             if let Err(err) = self.projection.apply(snapshot, events).await {
                 tracing::error!(
                     lease_id = %snapshot.lease_id,
                     error = %err,
-                    "restore persist failed; pool stays empty, retry on next restore"
+                    "lease reclaim during restore failed; retry on next restore"
                 );
                 return Err(PoolError::Projection(err));
             }
+            self.remove_lease(&snapshot.lease_id);
         }
-        // durable 全部成功后才提交内存（重建 active 计数）。
-        {
-            let mut state = lock(&self.inner);
-            for record in live {
-                *state.tenants.entry(record.tenant_id.clone()).or_insert(0) += 1;
-                state
-                    .accounts
-                    .entry((record.tenant_id.clone(), record.account_id.clone()))
-                    .or_default()
-                    .active += 1;
-                state.leases.insert(record.lease_id.clone(), record);
-            }
-        }
+        self.restore_live_leases(live);
         Ok(report)
     }
 }
@@ -906,13 +895,23 @@ impl CredentialPool for InMemoryCredentialPool {
 impl InMemoryCredentialPool {
     /// 从给定记录重建池状态（纯内存，不做投影 I/O；测试 / 低层恢复入口）。
     ///
-    /// 与 [`CredentialPool::restore`] 的差异：不持久化终态转换（纯内存池 / 调用方
-    /// 自行持久化）。报告语义与 `restore` 一致（expired/reclaimed 计数、存活 lease
-    /// 重建 active）。
+    /// 移除本次回收的租约，归还它们仍占用的额度，并登记存活租约。报告语义与
+    /// [`CredentialPool::restore`] 一致。终态转换的持久化由调用方负责。
     pub fn recover_records(&self, records: Vec<LeaseRecord>) -> ReclaimReport {
-        let (report, _terminal_batch, live) = plan_restore(records, &*self.clock);
+        let (report, terminal_batch, live) = plan_restore(records, &*self.clock);
+        for (snapshot, _) in terminal_batch {
+            self.remove_lease(&snapshot.lease_id);
+        }
+        self.restore_live_leases(live);
+        report
+    }
+
+    fn restore_live_leases(&self, live: Vec<LeaseRecord>) {
         let mut state = lock(&self.inner);
         for record in live {
+            if state.leases.contains_key(&record.lease_id) {
+                continue;
+            }
             *state.tenants.entry(record.tenant_id.clone()).or_insert(0) += 1;
             state
                 .accounts
@@ -921,7 +920,6 @@ impl InMemoryCredentialPool {
                 .active += 1;
             state.leases.insert(record.lease_id.clone(), record);
         }
-        report
     }
 
     /// 锁内登记 inflight 标记；投影失败时调用（内存 / durable 均保持原状态）。
@@ -999,11 +997,16 @@ impl InMemoryCredentialPool {
         }
     }
 
-    /// 回滚一次未持久化成功的 acquire：移除 lease、归还 tenant/account 计数。
-    fn rollback_acquire(&self, record: &LeaseRecord) {
+    /// 移除 lease，仅对仍占额度的记录归还 tenant/account 计数。
+    fn remove_lease(&self, lease_id: &LeaseId) {
         let mut state = lock(&self.inner);
-        let key = (record.tenant_id.clone(), record.account_id.clone());
-        state.leases.remove(&record.lease_id);
+        let Some(record) = state.leases.remove(lease_id) else {
+            return;
+        };
+        if !record.state.holds_slot() {
+            return;
+        }
+        let key = (record.tenant_id.clone(), record.account_id);
         if let Some(account_state) = state.accounts.get_mut(&key) {
             account_state.active = account_state.active.saturating_sub(1);
         }
@@ -1573,7 +1576,7 @@ mod tests {
         let advanced =
             std::sync::Arc::new(FixedLeaseClock::new(Timestamp::from_unix_millis(6_001)));
         let pool = InMemoryCredentialPool::with_projection(
-            PoolConfig::new(8),
+            PoolConfig::new(1).with_tenant_cap(1),
             advanced.clone(),
             projection.clone(),
         );
@@ -1583,6 +1586,16 @@ mod tests {
         assert_eq!(report.reclaimed, 2);
         assert_eq!(pool.active_count(&AccountId::new("acct-rec")), 1);
         assert_eq!(projection.len(), 1, "仅存活的 live 留在投影");
+
+        let retry = pool.restore().await.expect("restore retry");
+        assert_eq!(retry.reclaimed, 0);
+        pool.recover_records(vec![live.clone()]);
+        assert_eq!(pool.active_count(&AccountId::new("acct-rec")), 1);
+        pool.release(live.lease_id, LeaseOutcome::Completed)
+            .await
+            .expect("release restored lease");
+        assert_eq!(pool.active_count(&AccountId::new("acct-rec")), 0);
+        pool.acquire(req).await.expect("lease slot is available");
     }
 
     #[tokio::test]
@@ -1693,6 +1706,75 @@ mod tests {
         fn now(&self) -> Timestamp {
             Timestamp::from_unix_millis(self.0.load(std::sync::atomic::Ordering::Relaxed))
         }
+    }
+
+    #[tokio::test]
+    async fn recover_records_retry_releases_expired_lease_capacity() {
+        let now_ms = Arc::new(AtomicU64::new(1_000));
+        let clock = Arc::new(MutableClock(now_ms.clone()));
+        let config = PoolConfig::new(1).with_tenant_cap(1).with_ttl_ms(100);
+        let account = AccountId::new("acct-recover");
+        let req = sample_request(Some(account.clone()));
+        let old_id = LeaseId::new("recovered-lease");
+        let (record, _, _) =
+            LeaseRecord::open(&req, old_id.clone(), CredentialId::new("c"), &*clock, 100);
+        let pool = InMemoryCredentialPool::with_clock(config, clock);
+
+        assert_eq!(pool.recover_records(vec![record.clone()]).reclaimed, 0);
+        assert_eq!(pool.active_count_for(&req.tenant_id, &account), 1);
+
+        now_ms.store(1_101, Ordering::Relaxed);
+        let report = pool.recover_records(vec![record]);
+        assert_eq!((report.expired, report.reclaimed), (1, 1));
+        assert_eq!(report.lease_ids, vec![old_id.clone()]);
+
+        let active = pool.active_count_for(&req.tenant_id, &account);
+        let acquired = pool.acquire(req).await;
+        assert_eq!(active, 0, "acquire after recovery: {acquired:?}");
+        acquired.expect("tenant and account slots are available");
+        assert_eq!(pool.lease_state(&old_id), None);
+    }
+
+    #[tokio::test]
+    async fn restore_retry_releases_expired_lease_capacity() {
+        let now_ms = Arc::new(AtomicU64::new(1_000));
+        let clock = Arc::new(MutableClock(now_ms.clone()));
+        let projection = Arc::new(FailingProjection::new());
+        let config = PoolConfig::new(1).with_tenant_cap(1).with_ttl_ms(100);
+        let account = AccountId::new("acct-restore");
+        let req = sample_request(Some(account.clone()));
+        let old_lease = InMemoryCredentialPool::with_projection(
+            config.clone(),
+            clock.clone(),
+            projection.clone(),
+        )
+        .acquire(req.clone())
+        .await
+        .expect("acquire before restart");
+
+        let pool = InMemoryCredentialPool::with_projection(config, clock, projection.clone());
+        assert_eq!(pool.restore().await.unwrap().reclaimed, 0);
+        assert_eq!(pool.active_count_for(&req.tenant_id, &account), 1);
+
+        now_ms.store(1_101, Ordering::Relaxed);
+        projection.set_fail(true);
+        assert!(matches!(
+            pool.restore().await,
+            Err(PoolError::Projection(_))
+        ));
+        assert_eq!(projection.inner.len(), 1);
+        assert_eq!(pool.active_count_for(&req.tenant_id, &account), 1);
+
+        projection.set_fail(false);
+        let report = pool.restore().await.expect("restore after TTL");
+        assert_eq!(report.expired, 1);
+        assert_eq!(report.reclaimed, 1);
+        assert!(projection.inner.is_empty());
+        assert_eq!(pool.active_count_for(&req.tenant_id, &account), 0);
+        assert_eq!(pool.lease_state(&old_lease.lease_id), None);
+        pool.acquire(req)
+            .await
+            .expect("tenant and account slots are available");
     }
 
     /// #2 + #3：expiry 闭区间（now >= expires），且 reclaim_expired 异步持久化终态事件。

@@ -215,11 +215,16 @@ impl FileAuditStore {
         // `open` is a startup gate, not a lazy descriptor constructor: create and
         // open the file for append now so an unwritable audit path fails before
         // CoreRuntime starts accepting work.
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(|error| AuditError::Io(error.to_string()))?;
+        // The previous writer may have stopped after the JSON and before its newline.
+        if !content.is_empty() && !content.ends_with('\n') {
+            file.write_all(b"\n")
+                .map_err(|error| AuditError::Io(error.to_string()))?;
+        }
         file.sync_data()
             .map_err(|error| AuditError::Io(error.to_string()))?;
         Ok(Self {
@@ -378,6 +383,30 @@ mod tests {
             "rejected duplicate must not append another line"
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn durable_store_separates_complete_line_without_final_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let first = event("event-1", "tenant-a");
+        let second = event("event-2", "tenant-b");
+        fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+
+        FileAuditStore::open(&path)
+            .unwrap()
+            .append(second.clone())
+            .unwrap();
+        let reopened = FileAuditStore::open(&path).expect("reopen after append");
+        let content = fs::read_to_string(reopened.path()).unwrap();
+        assert_eq!(
+            content,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&second).unwrap()
+            )
+        );
     }
 
     #[test]

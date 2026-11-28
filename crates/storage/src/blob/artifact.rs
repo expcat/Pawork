@@ -363,7 +363,7 @@ impl ArtifactStore {
     }
 
     /// 按 `[offset, offset + limit)` 读取 blob 的一部分，完整性校验与
-    /// [`Self::get`] 相同（读取时重算 BLAKE3 哈希，检测缺失与损坏）。
+    /// [`Self::get`] 一样重算 BLAKE3 哈希，并校验文件长度与元数据一致。
     ///
     /// 错误语义（结构化可区分）：
     ///
@@ -371,6 +371,7 @@ impl ArtifactStore {
     /// - `limit == 0`（空范围）：[`ArtifactStoreError::EmptyRange`]；
     /// - `offset > size`（offset 超尾）：[`ArtifactStoreError::RangeOffsetOutOfBounds`]；
     /// - `offset == size && limit > 0`：返回空 `Vec`，作为分片循环的自然终止。
+    /// - 文件长度与记录不符：[`ArtifactStoreError::InvalidStoredValue`]。
     ///
     /// 分片读取（如 100k 行 diff 按 ≤64KiB chunk 切分）时循环推进
     /// `offset += chunk.len()`，直到返回空切片或错误。
@@ -396,10 +397,10 @@ impl ArtifactStore {
                 },
             )
             .await??;
-        let Some(size) = size else {
+        let Some(stored_size) = size else {
             return Err(ArtifactStoreError::UnknownBlob { id: id.clone() });
         };
-        let size = to_stored_u64(size, "size")?;
+        let size = to_stored_u64(stored_size, "size")?;
         if limit == 0 {
             return Err(ArtifactStoreError::EmptyRange {
                 id: id.clone(),
@@ -437,8 +438,15 @@ impl ArtifactStore {
                 actual: actual.to_hex().to_string(),
             });
         }
+        let actual_size = data.len() as u64;
+        if actual_size != size {
+            return Err(ArtifactStoreError::InvalidStoredValue {
+                field: "size",
+                value: stored_size,
+            });
+        }
         let start = offset as usize;
-        let end = offset.saturating_add(limit).min(size) as usize;
+        let end = offset.saturating_add(limit).min(actual_size) as usize;
         Ok(data[start..end].to_vec())
     }
 
@@ -568,7 +576,9 @@ impl ArtifactStore {
 
     /// 回收引用计数为零的 blob；有引用 / 有数据库记录的 blob 一律不触碰。
     ///
-    /// 同时清理 `blobs/` 下：
+    /// 同时清理 `blobs/` 下与 Artifact Store 根目录直属的过期临时文件。
+    /// 符合 `.tmp-{pid}-{counter}` 命名的文件须确认写入进程退出；无法确认时保留。
+    /// `blobs/` 下还会清理：
     /// - mtime 超过 24h 的 `.tmp-` 崩溃残留；
     /// - mtime 超过 24h、内容哈希与文件名一致、且数据库无记录的 final 孤儿
     ///   （rename 成功后 INSERT 前崩溃留下的内容寻址文件）。
@@ -615,7 +625,8 @@ impl ArtifactStore {
             })
             .await??;
         report.deleted_tmp_orphans =
-            clean_stale_tmp_orphans(&self.root.join(BLOBS_DIR), TMP_ORPHAN_MAX_AGE)?;
+            clean_stale_tmp_orphans(&self.root.join(BLOBS_DIR), TMP_ORPHAN_MAX_AGE, true)?
+                + clean_stale_tmp_orphans(&self.root, TMP_ORPHAN_MAX_AGE, false)?;
         Ok(report)
     }
 
@@ -813,15 +824,19 @@ fn reclaim_stale_final_orphans(
 }
 
 /// 清理 mtime 超过阈值的 `.tmp-` 崩溃残留文件。
-fn clean_stale_tmp_orphans(dir: &Path, max_age: Duration) -> Result<u64, ArtifactStoreError> {
+fn clean_stale_tmp_orphans(
+    dir: &Path,
+    max_age: Duration,
+    in_blob_tree: bool,
+) -> Result<u64, ArtifactStoreError> {
     let mut deleted = 0u64;
     let mut files = Vec::new();
-    collect_tmp_files(dir, &mut files).map_err(|source| ArtifactStoreError::Io {
+    collect_tmp_files(dir, &mut files, in_blob_tree).map_err(|source| ArtifactStoreError::Io {
         source,
         path: dir.to_path_buf(),
     })?;
     let now = SystemTime::now();
-    for path in files {
+    for (path, writer_pid) in files {
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
@@ -845,7 +860,7 @@ fn clean_stale_tmp_orphans(dir: &Path, max_age: Duration) -> Result<u64, Artifac
             Ok(age) => age,
             Err(_) => continue, // 未来时间戳：跳过，避免误删进行中写入
         };
-        if age <= max_age {
+        if age <= max_age || writer_pid.is_some_and(|pid| !tmp_writer_exited(pid)) {
             continue;
         }
         match fs::remove_file(&path) {
@@ -859,8 +874,12 @@ fn clean_stale_tmp_orphans(dir: &Path, max_age: Duration) -> Result<u64, Artifac
     Ok(deleted)
 }
 
-/// 递归收集 `.tmp-` 前缀的临时文件。
-fn collect_tmp_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+/// blobs 下递归收集 `.tmp-` 文件并解析写入者 PID。根目录只收集命名匹配的直属普通文件。
+fn collect_tmp_files(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, Option<u32>)>,
+    in_blob_tree: bool,
+) -> io::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -869,19 +888,85 @@ fn collect_tmp_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            collect_tmp_files(&path, out)?;
-        } else {
-            let is_temp = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".tmp-"));
-            if is_temp {
-                out.push(path);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            if in_blob_tree {
+                collect_tmp_files(&path, out, in_blob_tree)?;
             }
+            continue;
+        }
+        let Some(suffix) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(".tmp-"))
+        else {
+            continue;
+        };
+        let writer_pid = atomic_tmp_pid(suffix);
+        if in_blob_tree {
+            out.push((path, writer_pid));
+        } else if !file_type.is_file() {
+            continue;
+        } else if writer_pid.is_some() {
+            out.push((path, writer_pid));
         }
     }
     Ok(())
+}
+
+fn atomic_tmp_pid(suffix: &str) -> Option<u32> {
+    let (pid, counter) = suffix.split_once('-')?;
+    let pid = pid.parse::<u32>().ok()?;
+    let counter = counter.parse::<u64>().ok()?;
+    (pid != 0 && suffix == format!("{pid}-{counter}")).then_some(pid)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn tmp_writer_exited(pid: u32) -> bool {
+    use std::ffi::c_int;
+
+    const ESRCH: i32 = 3; // Linux、macOS 上的「进程不存在」。
+    unsafe extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    let Ok(pid) = c_int::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: 正 PID 只指一个进程。信号 0 只检查存在性和权限。
+    pid > 0
+        && unsafe { kill(pid, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+}
+
+#[cfg(windows)]
+fn tmp_writer_exited(pid: u32) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const WAIT_OBJECT_0: u32 = 0;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> RawHandle;
+        fn WaitForSingleObject(handle: RawHandle, timeout_ms: u32) -> u32;
+    }
+
+    // SAFETY: 参数都是标量，成功时返回由调用方持有的进程句柄。
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return pid != 0
+            && io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: 这是刚取得的非空进程句柄，由 OwnedHandle 负责关闭。
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // SAFETY: 句柄拥有 SYNCHRONIZE 权限并在零超时查询期间保持打开。
+    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn tmp_writer_exited(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -1071,16 +1156,19 @@ mod tests {
 
         let stale = blob_dir.join(".tmp-stale-orphan");
         let fresh = blob_dir.join(".tmp-fresh-orphan");
+        let pending = blob_dir.join(format!(".tmp-{}-0", std::process::id()));
         fs::write(&stale, b"stale temp").expect("write stale tmp");
         fs::write(&fresh, b"fresh temp").expect("write fresh tmp");
+        fs::write(&pending, b"pending blob").expect("write pending blob");
 
         let stale_mtime = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
-        let file = fs::File::options()
-            .write(true)
-            .open(&stale)
-            .expect("open stale tmp");
-        file.set_modified(stale_mtime).expect("set stale mtime");
-        drop(file);
+        for path in [&stale, &pending] {
+            let file = fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open stale tmp");
+            file.set_modified(stale_mtime).expect("set stale mtime");
+        }
 
         let report = store.gc().await.expect("gc");
         assert_eq!(report.deleted, 0);
@@ -1088,9 +1176,73 @@ mod tests {
         assert_eq!(report.deleted_final_orphans, 0);
         assert!(!stale.exists(), "stale .tmp- orphan must be reclaimed");
         assert!(fresh.exists(), "fresh .tmp- must survive 24h threshold");
+        let published = blob_dir.join("published");
+        fs::rename(&pending, &published).expect("active writer finishes after GC");
+        assert_eq!(
+            fs::read(published).expect("read published blob"),
+            b"pending blob"
+        );
         assert!(store.blob_path(&referenced).exists());
         store.shutdown().await.expect("shutdown");
         cleanup(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn gc_reclaims_stale_checkpoint_temp_in_root() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::open(root.path()).await.expect("open store");
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start temporary writer process");
+        let exited_pid = child.id();
+        assert!(child.wait().expect("wait for writer to exit").success());
+        drop(child); // Windows 持有子进程句柄时，系统仍保留对应的进程对象。
+        let stale = root.path().join(format!(".tmp-{exited_pid}-1"));
+        let fresh = root.path().join(format!(".tmp-{exited_pid}-2"));
+        let unrelated = root.path().join(".tmp-unrelated");
+        let other_dir = root.path().join("other");
+        fs::create_dir(&other_dir).expect("create unrelated directory");
+        let nested = other_dir.join(format!(".tmp-{exited_pid}-3"));
+
+        let stale_mtime = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        for path in [&stale, &unrelated, &nested] {
+            fs::File::create(path)
+                .expect("create file")
+                .set_modified(stale_mtime)
+                .expect("set stale mtime");
+        }
+        fs::write(&fresh, b"fresh temp").expect("write fresh tmp");
+
+        let pending = root.path().join(format!(".tmp-{}-0", std::process::id()));
+        let mut writer = fs::File::create(&pending).expect("create pending checkpoint");
+        writer.write_all(b"checkpoint").expect("write checkpoint");
+        writer.sync_all().expect("sync checkpoint");
+        writer.set_modified(stale_mtime).expect("set stale mtime");
+
+        let report = store.gc().await.expect("gc");
+        drop(writer);
+        let published = root.path().join("checkpoint-state-v1.json");
+        let renamed = fs::rename(&pending, &published);
+        assert!(
+            renamed.is_ok(),
+            "rename after GC removed {} temporary files: {renamed:?}",
+            report.deleted_tmp_orphans
+        );
+        assert_eq!(fs::read(published).expect("read checkpoint"), b"checkpoint");
+        assert_eq!(report.deleted_tmp_orphans, 1);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(unrelated.exists());
+        assert!(nested.exists());
+        store.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test]

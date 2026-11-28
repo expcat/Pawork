@@ -298,7 +298,7 @@ fn parse_claude_export(
     let mut records = Vec::new();
     if let Some(msgs) = messages {
         for msg in msgs {
-            records.push(record_from_message(msg, "sender"));
+            records_from_message(msg, "sender", &mut records);
         }
     }
     Ok(ParsedExternalSession {
@@ -646,7 +646,7 @@ fn parse_json_conversation(
     let mut records = Vec::new();
     if let Some(msgs) = messages {
         for msg in msgs {
-            records.push(record_from_message(msg, "role"));
+            records_from_message(msg, "role", &mut records);
         }
     }
     Ok(ParsedExternalSession {
@@ -757,7 +757,7 @@ impl CodexFlatParser {
         }
         let entry_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
         match entry_type {
-            "message" => parsed.records.push(record_from_message(&value, "role")),
+            "message" => records_from_message(&value, "role", &mut parsed.records),
             "function_call" => {
                 let call_id = obj
                     .get("call_id")
@@ -1147,9 +1147,9 @@ fn codex_token_count_usage(payload: &Value) -> ExternalRecord {
     }
 }
 
-/// 把一条消息对象归一为 [`ExternalRecord`]。`role_key` 决定从 `role` 还是 `sender`
-/// 字段读取角色（Claude 用 `sender`，其余用 `role`）。
-fn record_from_message(msg: &Value, role_key: &str) -> ExternalRecord {
+/// 把消息对象归一为一条或多条 [`ExternalRecord`]。`role_key` 决定从
+/// `role` 还是 `sender` 字段读取角色。
+fn records_from_message(msg: &Value, role_key: &str, records: &mut Vec<ExternalRecord>) {
     // 评审类：带 file + line 的评论。
     if let (Some(file), Some(line)) = (
         msg.get("file")
@@ -1163,12 +1163,13 @@ fn record_from_message(msg: &Value, role_key: &str) -> ExternalRecord {
                 .or_else(|| msg.get("level"))
                 .and_then(Value::as_str),
         );
-        return ExternalRecord::ReviewComment {
+        records.push(ExternalRecord::ReviewComment {
             file: file.to_string(),
             line: u32::try_from(line).unwrap_or(0),
             severity,
             body,
-        };
+        });
+        return;
     }
     // 内嵌工具调用。
     if let Some(tc) = msg.get("tool_use").or_else(|| msg.get("function_call")) {
@@ -1188,34 +1189,42 @@ fn record_from_message(msg: &Value, role_key: &str) -> ExternalRecord {
                 .get("arguments")
                 .or_else(|| tc_obj.get("input"))
                 .map(|v| v.to_string());
-            return ExternalRecord::ToolCall {
+            records.push(ExternalRecord::ToolCall {
                 tool_call_id: id,
                 name,
                 arguments,
-            };
+            });
+            return;
         }
     }
     if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
-        if let Some(first) = calls.first().and_then(|c| c.as_object()) {
-            let function = first.get("function").and_then(Value::as_object);
-            let name = function
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
-            let id = first
-                .get("id")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| format!("ext-{name}"));
-            let arguments = function
-                .and_then(|f| f.get("arguments"))
-                .map(|v| v.to_string());
-            return ExternalRecord::ToolCall {
-                tool_call_id: id,
-                name,
-                arguments,
-            };
+        let mut calls = calls.iter().filter_map(Value::as_object).peekable();
+        if calls.peek().is_some() {
+            if let Some(text) = extract_text_value(msg).filter(|text| !text.is_empty()) {
+                records.push(ExternalRecord::AssistantMessage { text });
+            }
+            for call in calls {
+                let function = call.get("function").and_then(Value::as_object);
+                let name = function
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("ext-{name}"));
+                let arguments = function
+                    .and_then(|f| f.get("arguments"))
+                    .map(|v| v.to_string());
+                records.push(ExternalRecord::ToolCall {
+                    tool_call_id: id,
+                    name,
+                    arguments,
+                });
+            }
+            return;
         }
     }
     // tool_result / function output。
@@ -1226,16 +1235,20 @@ fn record_from_message(msg: &Value, role_key: &str) -> ExternalRecord {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| "ext-tool".to_string());
-        let content = extract_text_value(msg).unwrap_or_default();
+        let content = extract_text_value(msg)
+            .filter(|text| !text.is_empty())
+            .or_else(|| extract_output_text(msg))
+            .unwrap_or_default();
         let is_error = msg
             .get("is_error")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        return ExternalRecord::ToolResult {
+        records.push(ExternalRecord::ToolResult {
             tool_call_id: call_id,
             content,
             is_error,
-        };
+        });
+        return;
     }
     // 普通文本消息。
     let role = msg
@@ -1245,19 +1258,20 @@ fn record_from_message(msg: &Value, role_key: &str) -> ExternalRecord {
     let text = extract_text_value(msg).unwrap_or_default();
     // 既无角色又无文本：无法映射，进 raw（不猜测填充）。
     if role.is_none() && text.is_empty() {
-        return ExternalRecord::Raw {
+        records.push(ExternalRecord::Raw {
             kind: "message".into(),
             payload: msg.clone(),
-        };
+        });
+        return;
     }
-    match role {
+    records.push(match role {
         Some(MessageRole::Assistant) => ExternalRecord::AssistantMessage { text },
         Some(MessageRole::System) => ExternalRecord::Raw {
             kind: "system".into(),
             payload: msg.clone(),
         },
         _ => ExternalRecord::UserMessage { text },
-    }
+    });
 }
 
 fn parse_role_name(s: &str) -> Option<MessageRole> {
