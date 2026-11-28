@@ -1760,7 +1760,7 @@ impl AppView {
 
     pub(super) fn on_fork(&mut self, event_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session_id) = self.projection.active_session_id.clone() else {
-            self.status_hint = Some("Open a session before forking.".into());
+            self.status_hint = Some(t("timeline.fork_no_session").into());
             cx.notify();
             return;
         };
@@ -1768,7 +1768,7 @@ impl AppView {
             self.projection.connection,
             ConnectionState::Connected { .. }
         ) {
-            self.status_hint = Some("Fork needs a live connection.".into());
+            self.status_hint = Some(t("timeline.fork_offline").into());
             cx.notify();
             return;
         }
@@ -1776,10 +1776,7 @@ impl AppView {
         // 复核——connected + active session + run 终止边界缺一不可。
         let boundary = fork_target(&self.projection.timeline, event_id).map(str::to_owned);
         let Some(boundary) = boundary else {
-            self.status_hint = Some(
-                "Fork is only available on a finished run (completed, cancelled, or failed)."
-                    .into(),
-            );
+            self.status_hint = Some(t("timeline.fork_boundary").into());
             cx.notify();
             return;
         };

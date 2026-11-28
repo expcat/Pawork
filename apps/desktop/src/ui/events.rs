@@ -190,6 +190,15 @@ impl AppView {
             }
             ControllerEvent::Disconnected { reason } => {
                 self.close_composer_at(cx);
+                // 选择器可能已经把 composer_loading 置上。断线后通道消失，
+                // 控制器会丢掉尚未回执的读取请求，这里必须复位，否则发送
+                // 和附件动作一直禁用。
+                self.composer_loading = false;
+                self.session_create_inflight = false;
+                if self.pending_home_send.take().is_some() {
+                    self.composer_sending = false;
+                    self.composer_send_target = None;
+                }
                 self.projection.settings_providers.account_quotas.clear();
                 self.projection
                     .settings_providers
@@ -463,6 +472,7 @@ impl AppView {
                 self.finish_session_archive(session_id, archived, result, cx);
             }
             ControllerEvent::SessionCreated { session_id } => {
+                self.session_create_inflight = false;
                 if let Some(pending) = self.pending_home_send.take() {
                     self.composer_send_target = Some(session_id.clone());
                     self.composer_drafts
@@ -489,20 +499,28 @@ impl AppView {
                 create_task,
             } => {
                 self.scope_workspace_id = Some(workspace_id.clone());
+                let mut create_refused = false;
                 if create_task {
-                    if let Some(existing) = self
+                    if self.pending_home_send.is_some() || self.session_create_inflight {
+                        create_refused = true;
+                    } else if let Some(existing) = self
                         .projection
                         .unstarted_session_id(Some(workspace_id.as_str()))
                         .map(str::to_string)
                     {
                         self.open_session(existing, cx);
                     } else {
+                        self.session_create_inflight = true;
                         self.controller.create_session(Some(workspace_id));
                     }
                 }
                 self.reconcile_terminal_workspace(cx);
                 self.rail_scroll_to_active = true;
-                self.status_hint = Some(i18n::t("status.project_opened").replace("{}", &name));
+                self.status_hint = Some(if create_refused {
+                    i18n::t("composer.send_disabled_starting").into()
+                } else {
+                    i18n::t("status.project_opened").replace("{}", &name)
+                });
             }
             ControllerEvent::SessionForked { session_id } => {
                 let feedback = i18n::t("status.forked").replace("{}", &session_id);
@@ -997,66 +1015,69 @@ impl AppView {
                         .apply_failed(reason.as_str());
                 }
                 if action == "set provider use proxy" {
-                    let message = format!("Could not change provider proxy · {reason}");
+                    let message =
+                        i18n::t("settings.providers.proxy_write_error").replace("{}", &reason);
                     self.projection.settings_providers.apply_failed(&message);
                 }
                 if action == "set model enabled" || action == "set provider models enabled" {
                     // 写失败保旧：目录 / 角色默认不动；清在途标记并沿
                     // settings 错误行呈现原因。
                     self.projection.settings_providers.model_write_pending = None;
-                    let message = format!("Could not change model enablement · {reason}");
+                    let message =
+                        i18n::t("settings.providers.models_write_error").replace("{}", &reason);
                     self.projection.settings_providers.apply_failed(&message);
                 }
                 if action == "set model reasoning" {
                     // 写失败保旧（ADR-063 同口径）。
                     self.projection.settings_providers.model_write_pending = None;
-                    let message = format!("Could not change reasoning effort · {reason}");
+                    let message =
+                        i18n::t("settings.providers.reasoning_write_error").replace("{}", &reason);
                     self.projection.settings_providers.apply_failed(&message);
                 }
                 if action == "set default role model" {
                     // 写失败保旧：回执未到，角色键对不动；清在途标记并沿
                     // settings 错误行呈现原因。
                     self.settings_role_pending = None;
-                    let message = format!("Could not save default model · {reason}");
+                    let message = i18n::t("settings.roles.write_error").replace("{}", &reason);
                     self.projection.settings_providers.apply_failed(&message);
                 }
                 if action == "load general settings" || action == "set proxy url" {
-                    let message = if action == "set proxy url" {
-                        format!("Could not save proxy URL · {reason}")
+                    let key = if action == "set proxy url" {
+                        "settings.network.write_error"
                     } else {
-                        format!("Could not load general settings · {reason}")
+                        "settings.general.load_error"
                     };
+                    let message = i18n::t(key).replace("{}", &reason);
                     self.projection.settings_general.apply_failed(&message);
                 }
                 if action == "load permissions settings"
                     || action == "set approval mode"
                     || action == "set workspace trust"
                 {
-                    let message = match action {
-                        "set approval mode" => {
-                            format!("Could not switch approval mode · {reason}")
-                        }
-                        "set workspace trust" => {
-                            format!("Could not change workspace trust · {reason}")
-                        }
-                        _ => format!("Could not load permissions settings · {reason}"),
+                    let key = match action {
+                        "set approval mode" => "settings.permissions.mode_write_error",
+                        "set workspace trust" => "settings.permissions.trust_write_error",
+                        _ => "settings.permissions.load_error",
                     };
+                    let message = i18n::t(key).replace("{}", &reason);
                     self.projection.settings_permissions.apply_failed(&message);
                 }
                 if action == "load terminal settings" || action == "set terminal settings" {
-                    let message = if action == "set terminal settings" {
-                        format!("Could not save terminal settings · {reason}")
+                    let key = if action == "set terminal settings" {
+                        "settings.terminal.write_error"
                     } else {
-                        format!("Could not load terminal settings · {reason}")
+                        "settings.terminal.load_error"
                     };
+                    let message = i18n::t(key).replace("{}", &reason);
                     self.projection.settings_terminal.apply_failed(&message);
                 }
                 if action == "load subagent settings" || action == "set subagent settings" {
-                    let message = if action == "set subagent settings" {
-                        format!("Could not save subagent settings · {reason}")
+                    let key = if action == "set subagent settings" {
+                        "settings.subagents.write_error"
                     } else {
-                        format!("Could not load subagent settings · {reason}")
+                        "settings.subagents.load_error"
                     };
+                    let message = i18n::t(key).replace("{}", &reason);
                     if action == "set subagent settings" {
                         self.projection
                             .settings_subagents
@@ -1085,6 +1106,7 @@ impl AppView {
                     }
                 }
                 if action == "create session" {
+                    self.session_create_inflight = false;
                     self.pending_home_send = None;
                 }
                 if composer_failed {

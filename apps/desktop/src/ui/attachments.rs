@@ -71,33 +71,38 @@ impl AppView {
             options.attachment_error = None;
         }
         self.composer_loading = true;
+        let action = i18n::t(if folders {
+            "composer.add_folder"
+        } else if images_only {
+            "files.attach_image"
+        } else {
+            "composer.add_files"
+        });
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: !folders,
             directories: folders,
             multiple: true,
-            prompt: Some(
-                i18n::t(if folders {
-                    "composer.add_folder"
-                } else if images_only {
-                    "files.attach_image"
-                } else {
-                    "composer.add_files"
-                })
-                .into(),
-            ),
+            prompt: Some(action.into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = selection.await;
             this.update_in(cx, |view, window, cx| {
                 match result {
                     Ok(Ok(Some(paths))) => {
-                        view.controller
-                            .load_composer_attachments(draft, paths, images_only)
+                        view.begin_composer_attachment_load(draft, paths, images_only);
                     }
                     Ok(Ok(None)) => view.composer_loading = false,
-                    other => {
+                    // 选择器打开失败或结果被丢弃：给出可读原因，不把
+                    // Result 的 Debug 输出写进状态栏。
+                    Ok(Err(error)) => {
                         view.composer_loading = false;
-                        view.status_hint = Some(format!("{other:?}"));
+                        view.status_hint =
+                            Some(i18n::t2("status.action_failed", action, &error.to_string()));
+                    }
+                    Err(error) => {
+                        view.composer_loading = false;
+                        view.status_hint =
+                            Some(i18n::t2("status.action_failed", action, &error.to_string()));
                     }
                 }
                 view.focus_composer(window, cx);
@@ -107,6 +112,33 @@ impl AppView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// 选择器关闭时连接态可能已经变过。断线后不再读取；仍连接则重新
+    /// 置上 composer_loading，避免正文先于附件发出。
+    fn accept_picker_result(&mut self) -> bool {
+        if !matches!(
+            self.projection.connection,
+            ConnectionState::Connected { .. }
+        ) {
+            self.composer_loading = false;
+            self.status_hint = Some(i18n::t("composer.placeholder_disconnected").into());
+            return false;
+        }
+        self.composer_loading = true;
+        true
+    }
+
+    fn begin_composer_attachment_load(
+        &mut self,
+        draft: Option<String>,
+        paths: Vec<std::path::PathBuf>,
+        images_only: bool,
+    ) {
+        if self.accept_picker_result() {
+            self.controller
+                .load_composer_attachments(draft, paths, images_only);
+        }
     }
 
     pub(super) fn attach_external_browser(
@@ -734,6 +766,93 @@ mod tests {
         });
     }
 
+    /// 首次连接成功前控制器没有事件通道，附件读取请求会被直接丢弃，
+    /// composer_loading 随之永久挂起；读取入口须与连接同 gate。
+    #[gpui::test]
+    fn composer_attachment_sources_require_connection(cx: &mut gpui::TestAppContext) {
+        use input_area::ComposerAction;
+
+        let platform = Arc::new(Platform::new());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            AppView::new(
+                platform,
+                std::env::temp_dir().join("composer-connection-gate.sock"),
+                None,
+                cx,
+            )
+        });
+        let sources = [
+            ComposerAction::Files,
+            ComposerAction::Image,
+            ComposerAction::Folder,
+            ComposerAction::Chrome,
+            ComposerAction::Edge,
+        ];
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(!matches!(
+                    view.projection.connection,
+                    ConnectionState::Connected { .. }
+                ));
+                assert!(sources
+                    .iter()
+                    .all(|action| !view.composer_action_enabled(*action)));
+                // Drawing 的 PNG 直接写入草稿，不经事件通道。
+                assert!(view.composer_action_enabled(ComposerAction::Drawing));
+                view.activate_composer_action(ComposerAction::Chrome, window, cx);
+                assert!(!view.composer_loading);
+
+                view.projection.connection = ConnectionState::Connected {
+                    instance_id: "test".into(),
+                };
+                for action in sources {
+                    let platform_ready = match action {
+                        ComposerAction::Folder => {
+                            crate::controller::DesktopController::supports_folder_snapshots()
+                        }
+                        ComposerAction::Chrome | ComposerAction::Edge => cfg!(target_os = "macos"),
+                        _ => true,
+                    };
+                    assert_eq!(view.composer_action_enabled(action), platform_ready);
+                }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn picker_result_rearms_loading_only_while_connected(cx: &mut gpui::TestAppContext) {
+        let platform = Arc::new(Platform::new());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            AppView::new(
+                platform,
+                std::env::temp_dir().join("composer-picker-reconnect.sock"),
+                None,
+                cx,
+            )
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, _cx| {
+                view.composer_loading = true;
+                view.projection.connection = ConnectionState::Disconnected {
+                    reason: "lost".into(),
+                };
+                assert!(!view.accept_picker_result());
+                assert!(!view.composer_loading);
+                assert_eq!(
+                    view.status_hint.as_deref(),
+                    Some(i18n::t("composer.placeholder_disconnected"))
+                );
+
+                view.projection.connection = ConnectionState::Connected {
+                    instance_id: "reconnected".into(),
+                };
+                view.composer_loading = false;
+                assert!(view.accept_picker_result());
+                assert!(view.composer_loading);
+            });
+        });
+    }
+
     #[gpui::test]
     fn unassigned_attachment_draft_search_and_failure_preservation(cx: &mut gpui::TestAppContext) {
         let platform = Arc::new(Platform::new());
@@ -1163,6 +1282,9 @@ mod tests {
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.projection.active_session_id = draft.clone();
+                view.projection.connection = ConnectionState::Connected {
+                    instance_id: "rv03".into(),
+                };
                 view.text_input
                     .update(cx, |input, cx| input.set_text("草稿还在", cx));
                 view.focus_composer(window, cx);

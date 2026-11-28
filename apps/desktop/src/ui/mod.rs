@@ -547,7 +547,7 @@ pub struct AppView {
     model_search_query: String,
     /// Composer 模型菜单用途筛选（ADR-064）：默认 Conversation（全部
     /// 文本模型），chips 单选切换；图像生成不在 Composer 执行面。
-    pub(super) model_purpose_filter: input_area::ModelPurposeFilter,
+    model_purpose_filter: input_area::ModelPurposeFilter,
     model_menu_scroll: ScrollHandle,
     pending_model_menu_scroll: bool,
     /// Activity 浮层「子智能体」卡列表滚动（限高 + 溢出滚动，ADR-063 浮层
@@ -579,6 +579,9 @@ pub struct AppView {
     composer_at_scroll: ScrollHandle,
     /// 首页无任务发送：`session_create(None)` 在途时记下正文，回执后再发。
     pending_home_send: Option<PendingHomeSend>,
+    /// 任一 `session_create` 已发出且回执未到。回执不带请求标识，
+    /// 并发的第二次创建会让首页草稿进错会话。
+    session_create_inflight: bool,
     /// 切换 PTY 时清除未提交的输入法预编辑。
     terminal_input_key: Option<String>,
     /// Timeline 虚拟化状态（Bottom 对齐钉底；跟随语义见 ui/timeline.rs）。
@@ -992,6 +995,7 @@ impl AppView {
             composer_at: input_area::ComposerAtState::default(),
             composer_at_scroll: ScrollHandle::new(),
             pending_home_send: None,
+            session_create_inflight: false,
             terminal_action_layouts: ["terminal-output"]
                 .into_iter()
                 .map(|id| (id, ScrollHandle::new()))
@@ -1971,7 +1975,7 @@ impl AppView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Open Project".into()),
+            prompt: Some(i18n::t("status.open_project_prompt").into()),
         });
         cx.spawn_in(window, async move |this, cx| match selection.await {
             Ok(Ok(Some(mut paths))) => {
@@ -2028,6 +2032,13 @@ impl AppView {
             cx.notify();
             return;
         }
+        // 首页发送建会话在途时不再并发创建：SessionCreated 处理把先到的
+        // 回执当作首页草稿的去向，后到的项目会话可能抢走这份草稿。
+        if self.pending_home_send.is_some() || self.session_create_inflight {
+            self.status_hint = Some(i18n::t("composer.send_disabled_starting").into());
+            cx.notify();
+            return;
+        }
         if let Some(existing) = self
             .projection
             .unstarted_session_id(workspace_id.as_deref())
@@ -2040,6 +2051,7 @@ impl AppView {
             cx.notify();
             return;
         }
+        self.session_create_inflight = true;
         self.controller.create_session(workspace_id);
         self.focus_composer(window, cx);
         cx.notify();
@@ -3355,6 +3367,12 @@ impl AppView {
                     .send_message(session_id, text, model, effort, options);
             }
             HomeSendPlan::CreateUnassigned => {
+                if self.session_create_inflight {
+                    self.composer_sending = false;
+                    self.status_hint = Some(i18n::t("composer.send_disabled_starting").into());
+                    cx.notify();
+                    return;
+                }
                 self.composer_send_target = None;
                 self.pending_home_send = Some(PendingHomeSend {
                     text,
@@ -3362,6 +3380,7 @@ impl AppView {
                     effort,
                     options,
                 });
+                self.session_create_inflight = true;
                 self.controller.create_session(None);
                 cx.notify();
             }
@@ -4221,7 +4240,6 @@ mod tests {
                     .expect("empty list shape"),
                 );
                 view.computer.stop = Some(computer::ComputerStop {
-                    key: "k".into(),
                     run_id: "r1".into(),
                     action_id: 7,
                     phase: computer::ComputerStopPhase::Unknown,
@@ -4473,6 +4491,59 @@ mod tests {
             HomeSendPlan::ReuseUnstarted("s-open".into())
         );
         assert_eq!(home_send_plan(None, None), HomeSendPlan::CreateUnassigned);
+    }
+
+    #[gpui::test]
+    fn session_create_inflight_blocks_a_second_create(cx: &mut gpui::TestAppContext) {
+        let platform = std::sync::Arc::new(crate::platform::Platform::new());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            AppView::new(
+                platform,
+                std::env::temp_dir().join("session-create-inflight.sock"),
+                None,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.projection
+                    .set_connection(crate::projection::ConnectionState::Connected {
+                        instance_id: "t".into(),
+                    });
+                view.projection.models_loaded = true;
+                view.projection.models = vec![crate::projection::ModelEntry {
+                    provider_id: "test".into(),
+                    id: "m".into(),
+                    ..Default::default()
+                }];
+                view.session_create_inflight = true;
+                view.create_task(Some("ws".into()), window, cx);
+                assert_eq!(
+                    view.status_hint.as_deref(),
+                    Some(i18n::t("composer.send_disabled_starting"))
+                );
+                view.text_input
+                    .update(cx, |input, cx| input.reset_text("hello", cx));
+                view.send_current_message(cx);
+                assert!(view.pending_home_send.is_none());
+                assert!(!view.composer_sending);
+                view.handle_controller_event(
+                    crate::controller::ControllerEvent::WorkspaceOpened {
+                        workspace_id: "ws".into(),
+                        name: "P".into(),
+                        create_task: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |view, _cx| {
+                assert!(view.session_create_inflight);
+                assert!(view.pending_home_send.is_none());
+            });
+        });
     }
 
     /// GUI2-01：全局新建 → scope → grouping → 项目头 / 定向新建 → task 行；

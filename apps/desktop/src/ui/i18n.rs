@@ -293,6 +293,59 @@ fn localize(key: &'static str, lang: Language) -> &'static str {
         "settings.appearance.save_failed" => {
             ("Could not save appearance preferences", "无法保存外观设置")
         }
+        // ── Settings 读写失败（`ui/events.rs` 的 OperationFailed 回执）──
+        "settings.providers.proxy_write_error" => (
+            "Could not change provider proxy · {}",
+            "无法更改提供商代理 · {}",
+        ),
+        "settings.providers.models_write_error" => (
+            "Could not change model enablement · {}",
+            "无法更改模型启用状态 · {}",
+        ),
+        "settings.providers.reasoning_write_error" => (
+            "Could not change reasoning effort · {}",
+            "无法更改推理强度 · {}",
+        ),
+        "settings.roles.write_error" => (
+            "Could not save default model · {}",
+            "无法保存默认模型 · {}",
+        ),
+        "settings.network.write_error" => (
+            "Could not save proxy URL · {}",
+            "无法保存代理 URL · {}",
+        ),
+        "settings.general.load_error" => (
+            "Could not load general settings · {}",
+            "无法加载通用设置 · {}",
+        ),
+        "settings.permissions.mode_write_error" => (
+            "Could not switch approval mode · {}",
+            "无法切换审批模式 · {}",
+        ),
+        "settings.permissions.trust_write_error" => (
+            "Could not change workspace trust · {}",
+            "无法更改项目信任 · {}",
+        ),
+        "settings.permissions.load_error" => (
+            "Could not load permissions settings · {}",
+            "无法加载权限设置 · {}",
+        ),
+        "settings.terminal.write_error" => (
+            "Could not save terminal settings · {}",
+            "无法保存终端设置 · {}",
+        ),
+        "settings.terminal.load_error" => (
+            "Could not load terminal settings · {}",
+            "无法加载终端设置 · {}",
+        ),
+        "settings.subagents.write_error" => (
+            "Could not save subagent settings · {}",
+            "无法保存子代理设置 · {}",
+        ),
+        "settings.subagents.load_error" => (
+            "Could not load subagent settings · {}",
+            "无法加载子代理设置 · {}",
+        ),
         "settings.appearance.title" => ("Appearance", "外观"),
         "settings.appearance.subtitle" => ("Desktop presentation preferences", "桌面显示偏好"),
         "settings.appearance.theme" => ("Theme · Light", "主题 · 浅色"),
@@ -1209,6 +1262,11 @@ fn localize(key: &'static str, lang: Language) -> &'static str {
             "Send message (Enter). Shift+Enter for a new line.",
             "发送消息（Enter），Shift+Enter 换行。",
         ),
+        "composer.cancel_tooltip" => ("Cancel run (Cmd+.)", "取消运行（Cmd+.）"),
+        "composer.cancel_disabled_none" => ("No active run to cancel.", "没有可取消的运行。"),
+        "composer.cancel_disabled_disconnected" => {
+            ("Cancel needs a live connection.", "取消需要有效连接。")
+        }
         "composer.send_disabled_starting" => ("Starting conversation…", "正在开始对话…"),
         "composer.placeholder_waiting" => ("Waiting for connection…", "等待连接…"),
         "composer.placeholder_disconnected" => (
@@ -1720,6 +1778,7 @@ fn localize(key: &'static str, lang: Language) -> &'static str {
             "打开项目需要有效连接。",
         ),
         "status.choose_project_folder" => ("Choose a project folder…", "选择一个项目文件夹…"),
+        "status.open_project_prompt" => ("Open Project", "打开项目"),
         "status.opening_project" => ("Opening project…", "正在打开项目…"),
         "status.open_project_cancelled" => ("Open project cancelled.", "已取消打开项目。"),
         "status.open_project_failed" => ("Open project failed: {}", "打开项目失败：{}"),

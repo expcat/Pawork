@@ -115,8 +115,6 @@ pub(super) enum ComputerStopPhase {
 /// 一次停止任务的全部本地事实（面板单槽：同一时刻只追一个停止）。
 #[derive(Debug, Clone)]
 pub(super) struct ComputerStop {
-    /// 发起的目标卡 key（展示锚点；卡片消失后状态条仍在）。
-    pub key: String,
     pub run_id: String,
     /// 派出代次：迟到回执不收敛新停止。
     pub action_id: u64,
@@ -1464,7 +1462,6 @@ impl AppView {
             .computer_stop_run(session_id, action_id, run_id.clone());
         if dispatched {
             self.computer.stop = Some(ComputerStop {
-                key: key.to_string(),
                 run_id,
                 action_id,
                 phase: ComputerStopPhase::Dispatching,
@@ -3787,7 +3784,6 @@ mod tests {
         let request = state.begin_loading("s1");
         assert!(state.apply_loaded("s1", request, list_data("s1", "r1")));
         state.stop = Some(ComputerStop {
-            key: "k".into(),
             run_id: "r1".into(),
             action_id: 7,
             phase: ComputerStopPhase::Dispatching,
@@ -3842,7 +3838,6 @@ mod tests {
         );
         // 确认前断线 → 结果未知；run 终态事件到达 → 已停止。
         state.stop = Some(ComputerStop {
-            key: "k".into(),
             run_id: "r2".into(),
             action_id: 8,
             phase: ComputerStopPhase::Dispatching,
@@ -3859,7 +3854,6 @@ mod tests {
         );
         // 确认查询失败 → 派发后观测失败；终态事件仍会收敛为已停止。
         state.stop = Some(ComputerStop {
-            key: "k".into(),
             run_id: "r3".into(),
             action_id: 9,
             phase: ComputerStopPhase::Confirming { note: None },
@@ -3879,7 +3873,6 @@ mod tests {
         );
         // 取消被拒且仍被持有 → 回落为操作错误并允许重试（不冒充停止）。
         state.stop = Some(ComputerStop {
-            key: "k".into(),
             run_id: "r4".into(),
             action_id: 10,
             phase: ComputerStopPhase::Confirming {
@@ -3892,7 +3885,6 @@ mod tests {
         assert_eq!(state.action_error.as_deref(), Some("unknown_run"));
         // 已停止记录在新 run 接管面板时退役（不跨 run 残留）。
         state.stop = Some(ComputerStop {
-            key: "k".into(),
             run_id: "r5".into(),
             action_id: 11,
             phase: ComputerStopPhase::Stopped,

@@ -418,20 +418,31 @@ impl AppView {
     }
 
     pub(super) fn composer_action_enabled(&self, action: ComposerAction) -> bool {
+        // 文件 / 文件夹 / 外部浏览器快照的读取结果只经连接后建立的事件通道
+        // 回传；未连接时控制器直接丢弃请求，composer_loading 不会复位。
+        let attachment_source_connected = matches!(
+            self.projection.connection,
+            ConnectionState::Connected { .. }
+        );
         match action {
-            ComposerAction::Files | ComposerAction::Image | ComposerAction::Drawing => {
-                !self.composer_loading && !self.composer_sending
+            ComposerAction::Files | ComposerAction::Image => {
+                attachment_source_connected && !self.composer_loading && !self.composer_sending
             }
             ComposerAction::Folder => {
                 crate::controller::DesktopController::supports_folder_snapshots()
+                    && attachment_source_connected
                     && !self.composer_loading
                     && !self.composer_sending
             }
+            ComposerAction::Drawing => !self.composer_loading && !self.composer_sending,
             ComposerAction::Video => {
                 self.controller.supports_product_panels() && !self.composer_sending
             }
             ComposerAction::Chrome | ComposerAction::Edge => {
-                cfg!(target_os = "macos") && !self.composer_loading && !self.composer_sending
+                cfg!(target_os = "macos")
+                    && attachment_source_connected
+                    && !self.composer_loading
+                    && !self.composer_sending
             }
             ComposerAction::RecordSkill => {
                 self.can_attach_image() && self.controller.supports_product_panels()
@@ -1113,7 +1124,7 @@ impl AppView {
         let action_slot = if running {
             let action_focus = self.composer_action_focus.clone();
             let cancel_tooltip = if can_cancel {
-                SharedString::from("Cancel run (Cmd+.)")
+                SharedString::from(t("composer.cancel_tooltip"))
             } else {
                 SharedString::from(self.cancel_disabled_reason())
             };
@@ -2257,9 +2268,9 @@ impl AppView {
 
     fn cancel_disabled_reason(&self) -> String {
         if self.projection.active_run_id.is_none() {
-            "No active run to cancel.".into()
+            t("composer.cancel_disabled_none").into()
         } else {
-            "Cancel needs a live connection.".into()
+            t("composer.cancel_disabled_disconnected").into()
         }
     }
 }

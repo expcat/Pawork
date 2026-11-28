@@ -89,8 +89,6 @@ pub struct TextColors {
     pub tertiary: Rgba,
     /// 禁用态控件文字。
     pub disabled: Rgba,
-    /// 不可用 Fork 文字。
-    pub ghost: Rgba,
     /// 主色 / 危险按钮上的文字。
     pub on_accent: Rgba,
     /// 审批卡详情。
@@ -166,7 +164,6 @@ pub fn light() -> Theme {
             secondary: rgb(0x4b4b55),
             tertiary: rgb(0x5f5f6a),
             disabled: rgb(0x85858f),
-            ghost: rgb(0xa0a0a8),
             on_accent: rgb(0xffffff),
             detail: rgb(0x50505a),
             placeholder: rgb(0x61616b),
@@ -219,7 +216,6 @@ pub fn dark() -> Theme {
             secondary: rgb(0xaaaab2),
             tertiary: rgb(0x9b9ba4),
             disabled: rgb(0x8f8f8f),
-            ghost: rgb(0x5a5a5a),
             on_accent: rgb(0xffffff),
             detail: rgb(0xb8b8b8),
             placeholder: rgb(0x9b9ba4),
