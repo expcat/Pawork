@@ -75,30 +75,28 @@ impl AttachmentStore {
         self.prune();
         let key = (owner.to_owned(), session.as_str().to_owned(), id.to_owned());
         if offset == 0 {
-            self.entries.remove(&key);
-            if self
-                .entries
-                .keys()
-                .filter(|(o, s, _)| o == owner && s == session.as_str())
-                .count()
-                >= PER_SESSION_MAX
-            {
-                let oldest = self
+            let replaced = self.entries.get_key_value(&key).or_else(|| {
+                let in_session = self
                     .entries
                     .iter()
-                    .filter(|((o, s, _), _)| o == owner && s == session.as_str())
-                    .min_by_key(|(_, a)| a.touched)
-                    .map(|(k, _)| k.clone())
-                    .unwrap();
-                self.entries.remove(&oldest);
-            }
-            // Reserve against declared totals, including partially uploaded files.
-            if self.entries.values().map(|a| a.total).sum::<usize>() + total as usize
-                > 64 * 1024 * 1024
-            {
+                    .filter(|((o, s, _), _)| o == owner && s == session.as_str());
+                if in_session.clone().count() >= PER_SESSION_MAX {
+                    in_session.min_by_key(|(_, a)| a.touched)
+                } else {
+                    None
+                }
+            });
+            // Check the declared capacity after replacement before changing the staging store.
+            let reserved = self.entries.values().map(|a| a.total).sum::<usize>();
+            let replaced_bytes = replaced.map_or(0, |(_, a)| a.total);
+            if reserved - replaced_bytes + total as usize > 64 * 1024 * 1024 {
                 return Err(
                     "attachment staging is full; retry after pending uploads expire".into(),
                 );
+            }
+            if let Some((old_key, _)) = replaced {
+                let old_key = old_key.clone();
+                self.entries.remove(&old_key);
             }
             self.entries.insert(
                 key.clone(),
