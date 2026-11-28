@@ -222,14 +222,28 @@ fn search_inner(
                 continue;
             }
             if let Ok(text) = String::from_utf8(bytes) {
-                if let Some(emitted) =
-                    scan_file(rel, &text, &matcher, context_lines, &mut budget, cancel)?
-                {
-                    matches.push(emitted);
-                    if matches.len() >= max_results {
+                // matches.join("\n") 在匹配块之间插入一个字节。
+                let separator_bytes = usize::from(!matches.is_empty());
+                let mut file_budget = budget.saturating_sub(separator_bytes);
+                let (emitted, budget_exhausted) = scan_file(
+                    rel,
+                    &text,
+                    &matcher,
+                    context_lines,
+                    &mut file_budget,
+                    cancel,
+                )?;
+                if let Some(emitted) = emitted {
+                    if separator_bytes > budget {
                         truncated = true;
                         break;
                     }
+                    budget = file_budget;
+                    matches.push(emitted);
+                }
+                if budget_exhausted || matches.len() >= max_results {
+                    truncated = true;
+                    break;
                 }
             }
         }
@@ -260,16 +274,11 @@ fn search_inner(
 /// 构造正则或固定串匹配器（返回共享匹配器）。
 enum Matcher {
     Regex(Regex),
-    Fixed(String),
-}
-
-impl Matcher {
-    fn find_at(&self, line: &str) -> Option<usize> {
-        match self {
-            Matcher::Regex(re) => re.find(line).map(|m| m.start()),
-            Matcher::Fixed(needle) => line.find(needle),
-        }
-    }
+    Fixed {
+        needle: String,
+        /// 仅 `case_sensitive=false`：行与 needle 同折为小写后比较。
+        fold_case: bool,
+    },
 }
 
 fn build_matcher(
@@ -286,12 +295,14 @@ fn build_matcher(
                 .map_err(|e| SearchTextError::InvalidInput(format!("invalid regex: {e}")))?,
         )
     } else {
-        let needle = if case_sensitive {
-            pattern.to_string()
-        } else {
-            pattern.to_lowercase()
-        };
-        Matcher::Fixed(needle)
+        Matcher::Fixed {
+            needle: if case_sensitive {
+                pattern.to_string()
+            } else {
+                pattern.to_lowercase()
+            },
+            fold_case: !case_sensitive,
+        }
     };
     Ok(Arc::new(matcher))
 }
@@ -312,7 +323,8 @@ fn build_glob_set(pattern: &str) -> Result<GlobSet, SearchTextError> {
         .map_err(|e| SearchTextError::InvalidInput(format!("invalid glob: {e}")))
 }
 
-/// 扫描单个文件，返回格式化输出（路径:行号:内容 + 上下文）。
+/// 扫描单个文件，返回格式化输出（路径:行号:内容 + 上下文）及输出预算
+/// 是否中途耗尽；耗尽时该文件未扫完，调用方须标记 `truncated`。
 fn scan_file(
     rel: &Path,
     text: &str,
@@ -320,7 +332,7 @@ fn scan_file(
     context_lines: usize,
     budget: &mut usize,
     cancel: &CancellationToken,
-) -> Result<Option<String>, SearchTextError> {
+) -> Result<(Option<String>, bool), SearchTextError> {
     let lines: Vec<&str> = text.lines().collect();
     let rel_str = rel.display().to_string();
     let mut out = String::new();
@@ -329,38 +341,36 @@ fn scan_file(
         if idx % 256 == 0 && cancel.is_cancelled() {
             return Err(SearchTextError::Cancelled);
         }
-        let hay = match matcher {
-            Matcher::Fixed(needle) if !needle.is_empty() => line.to_lowercase(),
-            _ => line.to_string(),
-        };
-        // 固定串大小写不敏感时已转小写，比较用小写 needle。
         let hit = match matcher {
-            Matcher::Fixed(needle) => {
-                if needle.is_empty() {
-                    false
-                } else {
-                    hay.find(needle.as_str()).is_some()
-                }
-            }
-            Matcher::Regex(_) => matcher.find_at(line).is_some(),
+            Matcher::Fixed {
+                needle,
+                fold_case: true,
+            } => !needle.is_empty() && line.to_lowercase().contains(needle.as_str()),
+            Matcher::Fixed {
+                needle,
+                fold_case: false,
+            } => !needle.is_empty() && line.contains(needle.as_str()),
+            Matcher::Regex(re) => re.is_match(line),
         };
         if !hit {
             continue;
         }
         matched_any = true;
         let start = idx.saturating_sub(context_lines);
-        let end = (idx + context_lines).min(lines.len().saturating_sub(1));
+        let end = idx
+            .saturating_add(context_lines)
+            .min(lines.len().saturating_sub(1));
         for (c, line_text) in lines.iter().enumerate().take(end + 1).skip(start) {
             let marker = if c == idx { "" } else { "  > " };
             let entry = format!("{rel_str}:{}:{}{line}\n", c + 1, marker, line = line_text);
             if entry.len() > *budget {
-                return Ok(Some(out));
+                return Ok((Some(out), true));
             }
             *budget -= entry.len();
             out.push_str(&entry);
         }
     }
-    Ok(if matched_any { Some(out) } else { None })
+    Ok((matched_any.then_some(out), false))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -538,6 +548,88 @@ mod tests {
         assert!(!text.contains("big.log"), "{text}");
         assert!(res.truncated, "跳过文件必须标记结果不完整");
         assert_eq!(res.metadata["skipped_oversize"], json!(1));
+    }
+
+    #[test]
+    fn fixed_string_case_sensitivity_follows_the_flag() {
+        let (service, id, root, _ws_dir) = make_service();
+        fs::write(root.join("upper.txt"), "Needle here\n").unwrap();
+        fs::write(root.join("lower.txt"), "needle here\n").unwrap();
+
+        // 默认大小写敏感：只命中原样大小写；超大 context_lines 不得溢出。
+        let res = search(
+            &service,
+            &id,
+            &json!({"pattern": "Needle", "context_lines": u64::MAX}),
+            &CancellationToken::new(),
+        )
+        .expect("case-sensitive search");
+        assert_eq!(res.metadata["matches"], json!(1), "默认必须大小写敏感");
+        let text = match &res.content[0] {
+            ContentPart::Text(t) => t.text.as_str(),
+            _ => panic!("text"),
+        };
+        assert!(text.contains("upper.txt:1:Needle here"), "{text}");
+        assert!(!text.contains("lower.txt"), "{text}");
+
+        let res = search(
+            &service,
+            &id,
+            &json!({"pattern": "NEEDLE", "case_sensitive": false, "context_lines": 0}),
+            &CancellationToken::new(),
+        )
+        .expect("case-insensitive search");
+        assert_eq!(
+            res.metadata["matches"],
+            json!(2),
+            "显式不敏感应命中两个文件"
+        );
+    }
+
+    #[test]
+    fn output_budget_exhaustion_marks_truncated() {
+        let (service, id, root, _ws_dir) = make_service();
+        // 每行约 2 KiB，200 行命中远超 256 KiB 输出预算。
+        let line = format!("{}needle\n", "x".repeat(2000));
+        fs::write(root.join("big.log"), line.repeat(200)).unwrap();
+        let res = search(
+            &service,
+            &id,
+            &json!({"pattern": "needle", "context_lines": 0}),
+            &CancellationToken::new(),
+        )
+        .expect("search");
+        assert!(res.truncated, "输出预算耗尽必须标记结果不完整");
+        assert_eq!(res.metadata["truncated"], json!(true));
+        assert_eq!(res.metadata["matches"], json!(1));
+        let text = match &res.content[0] {
+            ContentPart::Text(t) => t.text.as_str(),
+            _ => panic!("text"),
+        };
+        assert!(text.len() <= MAX_OUTPUT_BYTES as usize);
+
+        // 两个匹配块各占一半预算，文件间换行使完整输出超限 1 字节。
+        let line = "x".repeat(MAX_OUTPUT_BYTES as usize / 2 - "a:1:\n".len());
+        for name in ["a", "b"] {
+            fs::write(root.join(name), &line).unwrap();
+        }
+        let res = search(
+            &service,
+            &id,
+            &json!({"pattern": "x", "glob": "a,b", "context_lines": 0}),
+            &CancellationToken::new(),
+        )
+        .expect("search across files");
+        let ContentPart::Text(text) = &res.content[0] else {
+            panic!("expected text");
+        };
+        assert!(
+            text.text.len() <= MAX_OUTPUT_BYTES as usize,
+            "cross-file output was {} bytes",
+            text.text.len()
+        );
+        assert!(res.truncated);
+        assert_eq!(res.metadata["truncated"], json!(true));
     }
 
     #[cfg(unix)]

@@ -348,7 +348,7 @@ impl McpPeer for ManagedMcpClient {
     ) -> Result<ToolResult, McpError> {
         let peer = self.peer_with_cancel(Some(&cancel)).await?;
         self.interruptible(
-            peer.call_tool(call, self.options.request_timeout, cancel.clone()),
+            peer.call_tool(call, self.options.request_timeout),
             Some(&cancel),
         )
         .await?
@@ -444,6 +444,7 @@ mod tests {
     #[tokio::test]
     async fn call_tool_is_cancellable() {
         let connector = InProcessConnector::slow(Duration::from_secs(10));
+        let server_cancelled = connector.cancellation_observed();
         let mut options = fast_options("cancel");
         options.request_timeout = Duration::from_secs(10);
         let client = client(connector, options);
@@ -460,6 +461,15 @@ mod tests {
             .await
             .expect_err("expected cancellation");
         assert!(matches!(error, McpError::Cancelled), "got {error:?}");
+
+        // 取消必须送达服务端，否则服务端继续执行已无人等待的工具调用。
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !server_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server must observe the cancellation notification");
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use pawork_domain::WorkspaceId;
 use pawork_domain::{ToolError, ToolErrorKind};
 use pawork_policy::{resolve_workspace_path, PathSafetyError};
-use pawork_workspace::{WorkspaceError, WorkspacePathError, WorkspaceService};
+use pawork_workspace::{WorkspaceError, WorkspaceService};
 use serde_json::Value;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -19,8 +19,6 @@ pub enum BuiltinToolError {
     MissingField(&'static str),
     #[error("field `{field}` has invalid type: {detail}")]
     InvalidField { field: &'static str, detail: String },
-    #[error(transparent)]
-    Path(#[from] WorkspacePathError),
     #[error(transparent)]
     PolicyPath(PathSafetyError),
     #[error(transparent)]
@@ -43,25 +41,6 @@ impl From<BuiltinToolError> for ToolError {
                 ToolErrorKind::InvalidInput,
                 format!("invalid `{field}`: {detail}"),
             ),
-            BuiltinToolError::Path(path) => match path {
-                WorkspacePathError::Empty => (ToolErrorKind::InvalidInput, path.to_string()),
-                WorkspacePathError::NoRoot => (ToolErrorKind::NotFound, path.to_string()),
-                WorkspacePathError::AbsolutePath
-                | WorkspacePathError::Traversal(_)
-                | WorkspacePathError::ReservedDeviceName(_)
-                | WorkspacePathError::SymlinkEscape
-                | WorkspacePathError::GitInternals
-                | WorkspacePathError::NonRegular => {
-                    (ToolErrorKind::PermissionDenied, path.to_string())
-                }
-                WorkspacePathError::Io(io) => {
-                    if io.kind() == std::io::ErrorKind::NotFound {
-                        (ToolErrorKind::NotFound, io.to_string())
-                    } else {
-                        (ToolErrorKind::ExecutionFailed, io.to_string())
-                    }
-                }
-            },
             BuiltinToolError::PolicyPath(path) => match path {
                 PathSafetyError::Empty => (ToolErrorKind::InvalidInput, path.to_string()),
                 PathSafetyError::NoRoot => (ToolErrorKind::NotFound, path.to_string()),

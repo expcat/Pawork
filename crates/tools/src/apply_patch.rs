@@ -40,7 +40,7 @@ impl ApplyPatchTool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum OpKind {
     Create,
@@ -288,13 +288,22 @@ fn parse_ops(input: &Value) -> Result<Vec<Op>, ApplyPatchError> {
                 }));
             }
         };
+        let path = require_str_in(item, "path")?;
+        let content = item
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        // `update` 缺 `content` 曾被当作空串写入、静默清空目标文件；
+        // 在任何写入之前整批拒绝。
+        if kind == OpKind::Update && content.is_none() {
+            return Err(ApplyPatchError::Common(BuiltinToolError::MissingField(
+                "content",
+            )));
+        }
         ops.push(Op {
             kind,
-            path: require_str_in(item, "path")?,
-            content: item
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(String::from),
+            path,
+            content,
             to: item.get("to").and_then(|v| v.as_str()).map(String::from),
         });
     }
@@ -535,6 +544,31 @@ mod tests {
         assert_existing_file_restored(
             json!({"op": "update", "path": "target.txt", "content": "replacement"}),
         );
+    }
+
+    #[test]
+    fn update_without_content_is_rejected_before_writing() {
+        // `update` 缺 `content` 曾被当作空串写入并静默清空文件；必须在任何
+        // 写入之前拒绝，同批的其它操作也不得落盘。
+        let (service, id, root, _ws_dir) = make_service();
+        fs::write(root.join("target.txt"), "original").unwrap();
+        let input = json!({"ops": [
+            {"op": "create", "path": "fresh.txt", "content": "FRESH"},
+            {"op": "update", "path": "target.txt"}
+        ]});
+        let err = apply(&service, &id, &input).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApplyPatchError::Common(BuiltinToolError::MissingField("content"))
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("target.txt")).unwrap(),
+            "original"
+        );
+        assert!(!root.join("fresh.txt").exists());
     }
 
     #[test]

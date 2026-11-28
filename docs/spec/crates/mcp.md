@@ -13,10 +13,10 @@
 | `src/lib.rs` | ~110 | MCP 边界类型：`McpError`（9 变体）、`McpServerCapabilities`、`McpToolInfo`、`McpToolCall`、`McpPeer` trait；re-export sandbox 三件套。 |
 | `src/tests.rs` | ~150 | 原根模块测试：公开源码 SDK 隔离、内置与 MCP 共用注册表 |
 | `src/capabilities.rs` | ~740（逻辑 ~300 + 测试） | 能力桥：`McpCapabilities::discover`、`McpToolAdapter`（MCP 工具 → `AgentTool`）、`register_server_tools` / `register_discovered_tools`、`namespaced_name`；workspace/工具白名单、非对象输入拒绝、输出预算、信任钳制。 |
-| `src/codec.rs` | ~700（逻辑 ~430 + 测试） | **rmcp SDK 唯一隔离点**（crate 私有 mod）：`RunningClient`/`ClientPeer` 包装、initialize 握手、`Tool → McpToolInfo`（read_only_hint）、`CallToolResult → ToolResult`（structured_content 进 metadata、is_error 转 error context）、`apply_tool_result_budget`（UTF-8 安全截断）、`timed`/`should_retry`、streamable-http 构建、`test_support::InProcessConnector`。 |
+| `src/codec.rs` | ~710（逻辑 ~440 + 测试） | **rmcp SDK 唯一隔离点**（crate 私有 mod）：`RunningClient`/`ClientPeer` 包装、initialize 握手、`Tool → McpToolInfo`（read_only_hint）、`CallToolResult → ToolResult`（structured_content 进 metadata、is_error 转 error context）、`apply_tool_result_budget`（UTF-8 安全截断）、`timed`/`should_retry`、在途 `call_tool` 的 future 被丢弃（取消 / shutdown）时补发 `notifications/cancelled`、streamable-http 构建、`test_support::InProcessConnector`。 |
 | `src/config.rs` | ~875（逻辑 ~485 + 测试） | `McpConfig`（读 `ResolvedConfig.extra["mcp"]` 已合并层）、`McpServerConfig{transport, auto_start, timeout_ms, restart, permissions, trusted}`、`TransportSpec::{Stdio, Http}` 校验、`RestartPolicy`、`McpPermissions`、`StdioSandboxRuntime`、`SecretResolvingConnector`、服务器名禁 `.`。 |
-| `src/manager.rs` | ~570（逻辑 ~370 + 测试） | `ManagedMcpClient`：惰性连接、指数退避有界重启（耗尽后冷却 4×max_delay）、请求超时、shutdown 取消在途、`HealthSnapshot`/`ConnectionState`；`should_retry` 触发单次强制重连重试；实现 `McpPeer`。请求前不刷新凭证，也不为 token 轮换重建 transport。 |
-| `src/sandbox.rs` | ~580（逻辑 ~390 + 测试） | stdio 托管：`StdioSpawner` trait / `SandboxedStdioSpawner`（唯一生产实现，走 `SandboxBackend::spawn_interactive`）/ `SpawnedStdio`（AsyncRead/AsyncWrite 适配，stdout 预算 8 MiB fail-closed 断连）；`apply_mcp_stdio_env_hygiene`（env_clear + untrusted allowlist + 追加 deny `PAWORK_API_KEY_*`，不改 network_mode）。 |
+| `src/manager.rs` | ~580（逻辑 ~370 + 测试） | `ManagedMcpClient`：惰性连接、指数退避有界重启（耗尽后冷却 4×max_delay）、请求超时、shutdown 取消在途、`HealthSnapshot`/`ConnectionState`；`should_retry` 触发单次强制重连重试；实现 `McpPeer`。请求前不刷新凭证，也不为 token 轮换重建 transport。 |
+| `src/sandbox.rs` | ~550（逻辑 ~320 + 测试） | stdio 托管：`StdioSpawner` trait / `SandboxedStdioSpawner`（唯一生产实现，走 `SandboxBackend::spawn_interactive`）/ `SpawnedStdio`（AsyncRead/AsyncWrite 适配，stdout 预算 8 MiB fail-closed 断连）；`apply_mcp_stdio_env_hygiene`（env_clear + untrusted allowlist + 追加 deny `PAWORK_API_KEY_*`，不改 network_mode）。 |
 | `src/security.rs` | ~205（逻辑 ~115 + 测试） | `SecretRef{service, account}`（只序列化 locator；`resolve` 强制 `pawork.mcp.*` 前缀，Provider/OAuth 域 fail-closed）；`ResolvedSecret`（Debug/Display 恒 `[REDACTED]`）。 |
 | `src/transport.rs` | ~400（逻辑 ~300 + 测试） | 传输配置（crate 私有 mod，类型 pub 但包外不可命名）：`StdioTransportConfig` / `HttpTransportConfig` / `TransportConfig`（携密字段 Debug 手写 redact、URL 打码 userinfo/query/fragment）、`McpConnector` trait（pub(crate)）、`DefaultConnector`。 |
 
@@ -55,7 +55,7 @@
 1. `McpConfig::from_resolved` 解析校验；每个 server `build_client`：stdio 必须携 `StdioSandboxRuntime{backend, policy, workspace_roots}`（缺失 fail-closed），构造 `SecretResolvingConnector`。
 2. 首次请求触发惰性 connect：`SecretRef` 逐项 `resolve`（仅 `pawork.mcp.*`）→ 组装 transport → HTTP 走 `DefaultConnector`，stdio 经 `SandboxedStdioSpawner.spawn`（`apply_mcp_stdio_env_hygiene`：env_clear + untrusted allowlist + 追加 deny `PAWORK_API_KEY_*`；`spawn_interactive` 进沙箱；stdout 预算 8 MiB 超限断连）→ codec initialize 握手。已连接且未死亡的 client 直接复用，没有请求前的凭证刷新或 transport 替换。
 3. `register_server_tools` 发现工具 → 白名单过滤 → `McpToolAdapter` 以清洗后的 `{server}_{tool}` 注册进同一 `ToolRegistry`（与内置工具同表同闸门）。
-4. 调用：scheduler 闸门（ExternalPlugin 走 descriptor 叠加审批）→ adapter 校验 workspace/tool 白名单（违规 → Authorization 失败结果而非异常）→ 非对象输入拒绝 → `ManagedMcpClient::call_tool`（超时/取消/`should_retry` 单次强制重连重试）→ codec 转换 → `apply_tool_result_budget` 按 `max_output_bytes` UTF-8 安全截断（structured_content 超预算整体丢弃并标记 truncated）。
+4. 调用：scheduler 闸门（ExternalPlugin 走 descriptor 叠加审批）→ adapter 校验 workspace/tool 白名单（违规 → Authorization 失败结果而非异常）→ 非对象输入拒绝 → `ManagedMcpClient::call_tool`（超时/取消/`should_retry` 单次强制重连重试；取消或 shutdown 丢弃在途调用时向服务端补发 `notifications/cancelled`）→ codec 转换 → `apply_tool_result_budget` 按 `max_output_bytes` UTF-8 安全截断（structured_content 超预算整体丢弃并标记 truncated）。
 5. 断连恢复：指数退避（base×2^n 封顶 max_delay）至 `max_attempts` 耗尽 → `Disconnected`；冷却 4×max_delay 后允许再试；crash 重启复用同一 spawner（沙箱保证不降级）。
 
 Policy 和审批闸门由 tools 的同一 scheduler 承担，MCP 不另设旁路。
@@ -71,7 +71,7 @@ stdio 经 SandboxBackend，环境清空并拒绝 Provider Secret 透传；HTTP �
 
 ## 7. 测试与 golden 资产
 
-原 MCP 内联测试随源码迁移，执行 `cargo test --offline --tests -p pawork-mcp -p pawork-tools`。包括配置拒绝、HTTP 安全、Secret 域、工具权限/预算、单注册表、超时/重连/取消及沙箱子进程。公开源码 SDK 隔离测试的路径随迁，不删除拒绝回归。
+原 MCP 内联测试随源码迁移，执行 `cargo test --offline --tests -p pawork-mcp -p pawork-tools`。包括配置拒绝、HTTP 安全、Secret 域、工具权限/预算、单注册表、超时/重连/取消（含取消通知送达服务端）及沙箱子进程。公开源码 SDK 隔离测试的路径随迁，不删除拒绝回归。
 
 B13 删除的四项测试只覆盖已退出的 OAuth API：未过期 bearer 不刷新、到期刷新并写回、PKCE 换码后元数据无明文、connector 注入 bearer 且 Debug 不泄漏。它们不能证明现行 SecretRef HTTP 路径。PKCE state 拒绝、刷新轮换、持久化与 Debug 脱敏的仍有效锚点在 `pawork-auth`，不是 MCP 产品验收。本包仍保留 HTTP/transport Debug 脱敏、明文 HTTP 携密拒绝和 OAuth 命名空间拒绝。
 

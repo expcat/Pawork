@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use async_trait::async_trait;
-use pawork_domain::CancellationToken;
 use pawork_exec::{
     CancellationToken as ExecCancellationToken, CommandSpec, ProcessError, ProcessEvent,
     ProcessHandle, ProcessInput, SandboxBackend, SandboxPolicy, SandboxProcessSpec,
@@ -82,23 +81,6 @@ fn is_provider_api_key_env(name: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PAWORK_API_KEY_"))
 }
 
-fn bridge_exec_cancel(
-    domain: &CancellationToken,
-) -> (ExecCancellationToken, Option<tokio::task::JoinHandle<()>>) {
-    let exec = ExecCancellationToken::new();
-    if domain.is_cancelled() {
-        exec.cancel();
-        return (exec, None);
-    }
-    let domain = domain.clone();
-    let exec_for_wait = exec.clone();
-    let handle = tokio::spawn(async move {
-        domain.cancelled().await;
-        exec_for_wait.cancel();
-    });
-    (exec, Some(handle))
-}
-
 #[async_trait]
 impl StdioSpawner for SandboxedStdioSpawner {
     async fn spawn(&self, cfg: &StdioTransportConfig) -> Result<SpawnedStdio, McpError> {
@@ -148,8 +130,8 @@ impl StdioSpawner for SandboxedStdioSpawner {
         command.env = env;
         command.max_output_bytes = STDIO_MAX_OUTPUT_BYTES + STDIO_CHUNK_SLACK_BYTES;
 
-        let domain_cancel = CancellationToken::new();
-        let (exec_cancel, bridge) = bridge_exec_cancel(&domain_cancel);
+        // 这里没有调用方的取消令牌可桥接：进程回收由 SandboxStdoutReader
+        // 持有的 ProcessHandle 负责（drop 即终止进程树）。
         let process = self
             .sandbox
             .spawn_interactive(
@@ -158,7 +140,7 @@ impl StdioSpawner for SandboxedStdioSpawner {
                     workspace_roots: self.workspace_roots.clone(),
                 },
                 policy,
-                exec_cancel,
+                ExecCancellationToken::new(),
             )
             .await
             .map_err(|error| {
@@ -166,13 +148,7 @@ impl StdioSpawner for SandboxedStdioSpawner {
             })?;
         let (events, input, handle) = process.into_parts();
         Ok(SpawnedStdio {
-            read: SandboxStdoutReader::new(
-                events,
-                handle,
-                STDIO_MAX_OUTPUT_BYTES,
-                domain_cancel,
-                bridge,
-            ),
+            read: SandboxStdoutReader::new(events, handle, STDIO_MAX_OUTPUT_BYTES),
             write: SandboxStdinWriter::new(input),
         })
     }
@@ -186,8 +162,6 @@ pub struct SandboxStdoutReader {
     failed: bool,
     budget_remaining: u64,
     _handle: ProcessHandle,
-    _domain_cancel: CancellationToken,
-    _bridge: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SandboxStdoutReader {
@@ -195,8 +169,6 @@ impl SandboxStdoutReader {
         events: mpsc::Receiver<ProcessEvent>,
         handle: ProcessHandle,
         budget: u64,
-        domain_cancel: CancellationToken,
-        bridge: Option<tokio::task::JoinHandle<()>>,
     ) -> Self {
         Self {
             events,
@@ -205,8 +177,6 @@ impl SandboxStdoutReader {
             failed: false,
             budget_remaining: budget,
             _handle: handle,
-            _domain_cancel: domain_cancel,
-            _bridge: bridge,
         }
     }
 }

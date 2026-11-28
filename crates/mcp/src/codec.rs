@@ -6,14 +6,16 @@ use std::time::Duration;
 
 use pawork_domain::ToolResult;
 use pawork_domain::{
-    CancellationToken, ContentPart, ErrorCategory, ErrorContext, ImageContent, ImageSource,
-    TextContent,
+    ContentPart, ErrorCategory, ErrorContext, ImageContent, ImageSource, TextContent,
 };
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, ContentBlock,
-    PingRequest, ServerResult, Tool,
+    CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotification,
+    CancelledNotificationParam, ClientRequest, ContentBlock, PingRequest, RequestId, ServerResult,
+    Tool,
 };
-use rmcp::service::{Peer, PeerRequestOptions, RoleClient, RunningService, ServiceError};
+use rmcp::service::{
+    Peer, PeerRequestOptions, RequestHandle, RoleClient, RunningService, ServiceError,
+};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::StreamableHttpClientTransport;
@@ -332,6 +334,50 @@ pub(crate) fn should_retry(error: &McpError) -> bool {
     matches!(error, McpError::Disconnected(_))
 }
 
+/// 在途请求的取消守卫：`call_tool` 的 future 在任何路径上被丢弃（调用方
+/// 取消、shutdown）时向服务端补发 `notifications/cancelled`，否则服务端会
+/// 继续执行已无人等待的工具调用。
+struct CancelOnDrop {
+    peer: Peer<RoleClient>,
+    id: RequestId,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(handle: &RequestHandle<RoleClient>) -> Self {
+        Self {
+            peer: handle.peer.clone(),
+            id: handle.id.clone(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // 丢弃也可能发生在执行器之外；没有 runtime 就无处发送。
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let peer = self.peer.clone();
+        let id = self.id.clone();
+        runtime.spawn(async move {
+            let notification = CancelledNotification::new(CancelledNotificationParam::new(
+                Some(id),
+                Some("client requested cancellation".to_string()),
+            ));
+            let _ = peer.send_notification(notification.into()).await;
+        });
+    }
+}
+
 impl ClientPeer {
     pub(crate) fn server_capabilities(&self) -> Result<McpServerCapabilities, McpError> {
         let info = self.inner.peer_info().ok_or_else(|| {
@@ -360,7 +406,6 @@ impl ClientPeer {
         &self,
         call: McpToolCall,
         timeout: Duration,
-        cancel: CancellationToken,
     ) -> Result<ToolResult, McpError> {
         let params = call_to_params(call);
         let handle = self
@@ -372,26 +417,11 @@ impl ClientPeer {
             .await
             .map_err(map_service_error)?;
 
-        let mut handle = Some(handle);
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                if let Some(h) = handle.take() {
-                    let _ = h
-                        .cancel(Some("client requested cancellation".to_string()))
-                        .await;
-                }
-                Err(McpError::Cancelled)
-            }
-            result = async {
-                let Some(h) = handle.take() else {
-                    return Err(McpError::Protocol(
-                        "MCP call handle was consumed before response".into(),
-                    ));
-                };
-                h.await_response().await.map_err(map_service_error)
-            } => server_result_to_tool_result(result?),
-        }
+        let mut cancel_on_drop = CancelOnDrop::new(&handle);
+        let response = handle.await_response().await;
+        // 超时由 rmcp 自行发送取消通知，正常返回后只需解除守卫。
+        cancel_on_drop.disarm();
+        server_result_to_tool_result(response.map_err(map_service_error)?)
     }
 }
 
@@ -407,7 +437,7 @@ where
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -433,6 +463,17 @@ pub(crate) mod test_support {
     #[derive(Clone)]
     struct EchoServer {
         behavior: ServerBehavior,
+        /// 服务端是否观察到在途请求被客户端取消（`notifications/cancelled`）。
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl EchoServer {
+        fn new(behavior: ServerBehavior) -> Self {
+            Self {
+                behavior,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }
+        }
     }
 
     impl ServerHandler for EchoServer {
@@ -459,6 +500,7 @@ pub(crate) mod test_support {
             context: RequestContext<RoleServer>,
         ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, ErrorData>> + Send {
             let behavior = self.behavior;
+            let cancelled = self.cancelled.clone();
             async move {
                 match behavior {
                     ServerBehavior::Echo => {
@@ -471,6 +513,7 @@ pub(crate) mod test_support {
                                 Ok(CallToolResult::success(vec![ContentBlock::text("slow-done")]).into())
                             }
                             _ = context.ct.cancelled() => {
+                                cancelled.store(true, Ordering::SeqCst);
                                 Ok(CallToolResult::success(vec![ContentBlock::text("cancelled")]).into())
                             }
                         }
@@ -490,9 +533,7 @@ pub(crate) mod test_support {
     impl InProcessConnector {
         pub(crate) fn echo() -> Self {
             Self {
-                server: EchoServer {
-                    behavior: ServerBehavior::Echo,
-                },
+                server: EchoServer::new(ServerBehavior::Echo),
                 fail_until: 0,
                 connect_delay: Duration::ZERO,
                 calls: Arc::new(AtomicU32::new(0)),
@@ -501,9 +542,7 @@ pub(crate) mod test_support {
 
         pub(crate) fn slow(delay: Duration) -> Self {
             Self {
-                server: EchoServer {
-                    behavior: ServerBehavior::Slow { delay },
-                },
+                server: EchoServer::new(ServerBehavior::Slow { delay }),
                 fail_until: 0,
                 connect_delay: Duration::ZERO,
                 calls: Arc::new(AtomicU32::new(0)),
@@ -512,7 +551,7 @@ pub(crate) mod test_support {
 
         pub(crate) fn failing(fail_until: u32, behavior: ServerBehavior) -> Self {
             Self {
-                server: EchoServer { behavior },
+                server: EchoServer::new(behavior),
                 fail_until,
                 connect_delay: Duration::ZERO,
                 calls: Arc::new(AtomicU32::new(0)),
@@ -521,13 +560,16 @@ pub(crate) mod test_support {
 
         pub(crate) fn delayed(delay: Duration) -> Self {
             Self {
-                server: EchoServer {
-                    behavior: ServerBehavior::Echo,
-                },
+                server: EchoServer::new(ServerBehavior::Echo),
                 fail_until: 0,
                 connect_delay: delay,
                 calls: Arc::new(AtomicU32::new(0)),
             }
+        }
+
+        /// 服务端是否已观察到某个在途请求被取消。
+        pub(crate) fn cancellation_observed(&self) -> Arc<AtomicBool> {
+            self.server.cancelled.clone()
         }
     }
 
