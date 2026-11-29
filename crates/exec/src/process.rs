@@ -828,8 +828,10 @@ mod tests {
     #[tokio::test]
     async fn pre_cancelled_process_is_not_spawned() {
         let runtime = ProcessRuntime::new();
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let spec = CommandSpec::new(tmp.path().join("missing-program").to_str().unwrap());
+        let spec = CommandSpec::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/Cargo.toml/missing-program"
+        ));
         let cancel = CancellationToken::new();
         cancel.cancel();
 

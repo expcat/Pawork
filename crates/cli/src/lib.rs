@@ -986,14 +986,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_approval_mode_kebab() {
-        let cli = Cli::try_parse_from(["pawork", "--approval-mode", "ask-for-writes", "run", "hi"])
-            .expect("parse");
-        assert_eq!(cli.approval_mode.as_deref(), Some("ask-for-writes"));
-        assert_eq!(
-            parse_approval_mode(cli.approval_mode.as_deref().expect("mode")).expect("known"),
-            pawork_app::ApprovalMode::AskForWrites
-        );
+    fn parses_approval_mode_spellings() {
+        for (mode, expected) in [
+            ("ask-for-writes", pawork_app::ApprovalMode::AskForWrites),
+            ("on-failure", pawork_app::ApprovalMode::NeverAsk),
+        ] {
+            let cli = Cli::try_parse_from(["pawork", "--approval-mode", mode, "run", "hi"])
+                .expect("parse");
+            assert_eq!(cli.approval_mode.as_deref(), Some(mode));
+            assert_eq!(
+                parse_approval_mode(cli.approval_mode.as_deref().expect("mode")).expect("known"),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1014,17 +1019,6 @@ mod tests {
                 command: GuiCommand::Serve { socket: None }
             }
         ));
-    }
-
-    #[test]
-    fn parses_on_failure_approval_mode() {
-        let cli = Cli::try_parse_from(["pawork", "--approval-mode", "on-failure", "run", "hi"])
-            .expect("parse");
-        assert_eq!(cli.approval_mode.as_deref(), Some("on-failure"));
-        assert_eq!(
-            parse_approval_mode(cli.approval_mode.as_deref().expect("mode")).expect("known"),
-            pawork_app::ApprovalMode::NeverAsk
-        );
     }
 
     #[test]

@@ -190,22 +190,16 @@ mod tests {
     }
 
     #[test]
-    fn both_missing_returns_none() {
+    fn missing_and_empty_credentials_return_none() {
         let backend = MemoryBackend::new();
-        let provider = "resolve-both-missing";
+        let provider = "resolve-missing-or-empty";
         let env_name = api_key_env_name(provider);
         remove_env(&env_name);
         assert!(matches!(
             resolve_provider_credential(&backend, provider).expect("resolve"),
             CredentialSource::None
         ));
-    }
 
-    #[test]
-    fn empty_env_value_counts_as_missing() {
-        let backend = MemoryBackend::new();
-        let provider = "resolve-env-empty";
-        let env_name = api_key_env_name(provider);
         set_env(&env_name, "");
         assert!(matches!(
             resolve_provider_credential(&backend, provider).expect("resolve"),

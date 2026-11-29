@@ -1254,97 +1254,71 @@ conflicts = ["a"]
     }
 
     #[test]
-    fn invalid_script_path_rejects_skill() {
-        let global = tempdir().unwrap();
-        let skills_dir = global_skills_dir(global.path());
-        write_skill(
-            &skills_dir,
-            "a",
-            r#"id = "a"
+    fn invalid_skill_manifests_fail_closed() {
+        let cases = [
+            (
+                "a",
+                r#"id = "a"
 version = "1.0.0"
 [[scripts]]
 name = "evil"
 path = "../escape.sh"
 "#,
-        );
-
-        let res = load_skills(
-            Some(global.path()),
-            &[],
-            ".pawork",
-            &selection(&["a"], &[]),
-            &limits(),
-        );
-
-        assert!(res.skills.is_empty());
-        assert!(has_issue(&res, "skill_script_path_invalid"));
-    }
-
-    #[test]
-    fn invalid_asset_path_rejects_skill() {
-        let global = tempdir().unwrap();
-        let skills_dir = global_skills_dir(global.path());
-        write_skill(
-            &skills_dir,
-            "a",
-            r#"id = "a"
+                "a",
+                "skill_script_path_invalid",
+            ),
+            (
+                "a",
+                r#"id = "a"
 version = "1.0.0"
 assets = ["/etc/passwd"]
 "#,
-        );
-
-        let res = load_skills(
-            Some(global.path()),
-            &[],
-            ".pawork",
-            &selection(&["a"], &[]),
-            &limits(),
-        );
-
-        assert!(res.skills.is_empty());
-        assert!(has_issue(&res, "skill_asset_path_invalid"));
-    }
-
-    #[test]
-    fn invalid_manifest_version_rejects_skill() {
-        let global = tempdir().unwrap();
-        let skills_dir = global_skills_dir(global.path());
-        write_skill(
-            &skills_dir,
-            "a",
-            r#"id = "a"
+                "a",
+                "skill_asset_path_invalid",
+            ),
+            (
+                "a",
+                r#"id = "a"
 version = "not-a-version"
 "#,
-        );
+                "a",
+                "skill_invalid_version",
+            ),
+            (
+                "bad",
+                "id = 'bad id'\nversion = '1.0.0'\n",
+                "bad id",
+                "skill_manifest_id_invalid",
+            ),
+            (
+                "a",
+                r#"id = "a"
+version = "1.0.0"
+[[dependencies]]
+id = "b"
+version = "not a req"
+"#,
+                "a",
+                "skill_dependency_invalid_version",
+            ),
+        ];
 
-        let res = load_skills(
-            Some(global.path()),
-            &[],
-            ".pawork",
-            &selection(&["a"], &[]),
-            &limits(),
-        );
+        for (directory, manifest, selected, expected_issue) in cases {
+            let global = tempdir().unwrap();
+            let skills_dir = global_skills_dir(global.path());
+            write_skill(&skills_dir, directory, manifest);
 
-        assert!(res.skills.is_empty());
-        assert!(has_issue(&res, "skill_invalid_version"));
-    }
+            let res = load_skills(
+                Some(global.path()),
+                &[],
+                ".pawork",
+                &selection(&[selected], &[]),
+                &limits(),
+            );
 
-    #[test]
-    fn unsafe_manifest_identifier_is_rejected() {
-        let global = tempdir().unwrap();
-        let skills_dir = global_skills_dir(global.path());
-        write_skill(&skills_dir, "bad", "id = 'bad id'\nversion = '1.0.0'\n");
-
-        let res = load_skills(
-            Some(global.path()),
-            &[],
-            ".pawork",
-            &selection(&["bad id"], &[]),
-            &limits(),
-        );
-
-        assert!(res.skills.is_empty());
-        assert!(has_issue(&res, "skill_manifest_id_invalid"));
+            assert!(res.skills.is_empty(), "{expected_issue}");
+            assert!(has_issue(&res, expected_issue), "{expected_issue}");
+        }
     }
 
     #[test]
@@ -1392,33 +1366,6 @@ version = "1.0.0"
         let serialized = serde_json::to_string(&res.diagnostics).expect("serialize diagnostics");
         assert!(!serialized.contains(&global.path().to_string_lossy().into_owned()));
         assert!(serialized.contains("global:skill:skills/a/manifest.toml"));
-    }
-
-    #[test]
-    fn invalid_dependency_requirement_rejects_skill() {
-        let global = tempdir().unwrap();
-        let skills_dir = global_skills_dir(global.path());
-        write_skill(
-            &skills_dir,
-            "a",
-            r#"id = "a"
-version = "1.0.0"
-[[dependencies]]
-id = "b"
-version = "not a req"
-"#,
-        );
-
-        let res = load_skills(
-            Some(global.path()),
-            &[],
-            ".pawork",
-            &selection(&["a"], &[]),
-            &limits(),
-        );
-
-        assert!(res.skills.is_empty());
-        assert!(has_issue(&res, "skill_dependency_invalid_version"));
     }
 
     #[test]

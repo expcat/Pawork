@@ -659,52 +659,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_includes_record_observed_exactly_at_now() {
-        let ledger: Arc<dyn UsageLedger> = Arc::new(InMemoryUsageLedger::new());
+    async fn fetch_applies_inclusive_now_boundary() {
         let now_ms = 10_000_000;
-        // `occurred_at_ms == clock.now()` is part of the local snapshot: the
-        // half-open query end is `now + 1`, not `now`.
-        seed_record(&ledger, now_ms, 1, 0, 0, "USD").await;
-
-        let adapter = LedgerQuotaAdapter::new(ledger, clock_at(now_ms));
-        let snap = adapter
-            .fetch(
-                &QuotaRequest {
-                    scope: scope(),
-                    window: QuotaWindow::Overall,
-                    unit: QuotaUnit::Count,
-                },
-                None,
-                &CancellationToken::new(),
-            )
-            .await
-            .expect("ok");
-
-        assert_eq!(snap.values.used, QuotaMeasure::exact(1));
-    }
-
-    #[tokio::test]
-    async fn fetch_excludes_record_observed_at_now_plus_one() {
-        let ledger: Arc<dyn UsageLedger> = Arc::new(InMemoryUsageLedger::new());
-        let now_ms = 10_000_000;
-        // `occurred_at_ms == now + 1` must stay outside the snapshot.
-        seed_record(&ledger, now_ms + 1, 1, 0, 0, "USD").await;
-
-        let adapter = LedgerQuotaAdapter::new(ledger, clock_at(now_ms));
-        let snap = adapter
-            .fetch(
-                &QuotaRequest {
-                    scope: scope(),
-                    window: QuotaWindow::Overall,
-                    unit: QuotaUnit::Count,
-                },
-                None,
-                &CancellationToken::new(),
-            )
-            .await
-            .expect("ok");
-
-        assert_eq!(snap.values.used, QuotaMeasure::exact(0));
+        let request = QuotaRequest {
+            scope: scope(),
+            window: QuotaWindow::Overall,
+            unit: QuotaUnit::Count,
+        };
+        for (occurred_at_ms, expected) in [(now_ms, 1), (now_ms + 1, 0)] {
+            let ledger: Arc<dyn UsageLedger> = Arc::new(InMemoryUsageLedger::new());
+            seed_record(&ledger, occurred_at_ms, 1, 0, 0, "USD").await;
+            let adapter = LedgerQuotaAdapter::new(ledger, clock_at(now_ms));
+            let snap = adapter
+                .fetch(&request, None, &CancellationToken::new())
+                .await
+                .expect("ok");
+            assert_eq!(
+                snap.values.used,
+                QuotaMeasure::exact(expected),
+                "{occurred_at_ms}"
+            );
+        }
     }
 
     #[tokio::test]

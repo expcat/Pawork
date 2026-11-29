@@ -82,46 +82,34 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn objects_merge_recursively() {
-        let mut lower = ConfigValue::new(json!({
-            "a": { "x": 1, "y": 2 },
-            "b": 1
-        }));
-        let higher = ConfigValue::new(json!({
-            "a": { "y": 20, "z": 30 },
-            "c": 3
-        }));
-        lower.merge(&higher);
-        assert_eq!(
-            lower.into_inner(),
-            json!({ "a": { "x": 1, "y": 20, "z": 30 }, "b": 1, "c": 3 })
-        );
-    }
+    fn merge_combines_objects_and_replaces_other_values() {
+        let cases = [
+            (
+                json!({ "a": { "x": 1, "y": 2 }, "b": 1 }),
+                json!({ "a": { "y": 20, "z": 30 }, "c": 3 }),
+                json!({ "a": { "x": 1, "y": 20, "z": 30 }, "b": 1, "c": 3 }),
+            ),
+            (
+                json!({ "items": [1, 2, 3] }),
+                json!({ "items": [9] }),
+                json!({ "items": [9] }),
+            ),
+            (
+                json!({ "n": 1, "s": "a", "flag": true }),
+                json!({ "n": 2, "s": "b", "flag": false }),
+                json!({ "n": 2, "s": "b", "flag": false }),
+            ),
+            (
+                json!({ "k": 5 }),
+                json!({ "k": { "nested": true } }),
+                json!({ "k": { "nested": true } }),
+            ),
+        ];
 
-    #[test]
-    fn arrays_are_replaced_not_concatenated() {
-        let mut lower = ConfigValue::new(json!({ "items": [1, 2, 3] }));
-        let higher = ConfigValue::new(json!({ "items": [9] }));
-        lower.merge(&higher);
-        assert_eq!(lower.into_inner(), json!({ "items": [9] }));
-    }
-
-    #[test]
-    fn scalars_are_replaced() {
-        let mut lower = ConfigValue::new(json!({ "n": 1, "s": "a", "flag": true }));
-        let higher = ConfigValue::new(json!({ "n": 2, "s": "b", "flag": false }));
-        lower.merge(&higher);
-        assert_eq!(
-            lower.into_inner(),
-            json!({ "n": 2, "s": "b", "flag": false })
-        );
-    }
-
-    #[test]
-    fn higher_object_replaces_lower_scalar() {
-        let mut lower = ConfigValue::new(json!({ "k": 5 }));
-        let higher = ConfigValue::new(json!({ "k": { "nested": true } }));
-        lower.merge(&higher);
-        assert_eq!(lower.into_inner(), json!({ "k": { "nested": true } }));
+        for (lower, higher, expected) in cases {
+            let mut actual = ConfigValue::new(lower);
+            actual.merge(&ConfigValue::new(higher));
+            assert_eq!(actual.into_inner(), expected);
+        }
     }
 }

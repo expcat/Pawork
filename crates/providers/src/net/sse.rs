@@ -353,14 +353,6 @@ mod tests {
     }
 
     #[test]
-    fn multiline_data_joined_with_newline() {
-        let mut parser = SseParser::new();
-        let events = feed_events(&mut parser, b"data: line1\ndata: line2\n\n");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data, "line1\nline2");
-    }
-
-    #[test]
     fn multibyte_char_split_across_feeds() {
         // "中" = E4 B8 AD
         let mut parser = SseParser::new();
@@ -417,14 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn leading_bom_is_stripped() {
-        let mut parser = SseParser::new();
-        let events = feed_events(&mut parser, b"\xef\xbb\xbfdata: bom\n\n");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data, "bom");
-    }
-
-    #[test]
     fn oversized_buffer_emits_error_resets_and_recovers() {
         let mut parser = SseParser::new();
         let items = parser.feed(&vec![b'x'; MAX_BUFFER_BYTES + 1]);
@@ -440,11 +424,17 @@ mod tests {
     }
 
     #[test]
-    fn invalid_utf8_is_removed_in_bulk() {
-        let mut parser = SseParser::new();
-        let events = feed_events(&mut parser, b"data: a\xff\xfe\xfdb\n\n");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data, "ab");
+    fn feed_decodes_multiline_bom_and_invalid_utf8() {
+        for (wire, expected) in [
+            (&b"data: line1\ndata: line2\n\n"[..], "line1\nline2"),
+            (&b"\xef\xbb\xbfdata: bom\n\n"[..], "bom"),
+            (&b"data: a\xff\xfe\xfdb\n\n"[..], "ab"),
+        ] {
+            let mut parser = SseParser::new();
+            let events = feed_events(&mut parser, wire);
+            assert_eq!(events.len(), 1, "{wire:?}");
+            assert_eq!(events[0].data, expected, "{wire:?}");
+        }
     }
 
     proptest! {

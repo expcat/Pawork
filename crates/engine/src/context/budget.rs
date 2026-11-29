@@ -63,15 +63,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reserves_output_and_thinking_from_input_ceiling() {
-        let budget = ContextBudget::from_context_window(10_000, 2_000, 1_000);
-        assert_eq!(budget.max_input_tokens, 7_000);
-    }
-
-    #[test]
-    fn saturates_when_reserves_exceed_window() {
-        let budget = ContextBudget::from_context_window(1_000, 2_000, 0);
-        assert_eq!(budget.max_input_tokens, 0);
+    fn input_ceiling_subtracts_reserves_with_saturation() {
+        for (window, output, thinking, expected) in
+            [(10_000, 2_000, 1_000, 7_000), (1_000, 2_000, 0, 0)]
+        {
+            let budget = ContextBudget::from_context_window(window, output, thinking);
+            assert_eq!(budget.max_input_tokens, expected);
+        }
     }
 
     #[test]

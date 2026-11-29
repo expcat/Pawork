@@ -3440,6 +3440,19 @@ fn ax_press_direct_grouping_and_menu_triggers_keep_focus_contract(cx: &mut gpui:
                 view.composer_focus_handle(cx).is_focused(window),
                 "{identifier}: direct create hands focus to the composer"
             );
+            assert!(view.session_create_inflight, "{identifier}");
+        });
+        // 无 client 的宿主没有事件泵，在下一次 AX Press 前投递创建失败回执。
+        cx.update(|_window, cx| {
+            view.update(cx, |view, cx| {
+                view.handle_controller_event(
+                    crate::controller::ControllerEvent::OperationFailed {
+                        action: "create session",
+                        reason: "not connected".into(),
+                    },
+                    cx,
+                );
+            });
         });
     }
     // UI-3：思考只读详情默认收起；AX 与鼠标/键盘共用展开状态。

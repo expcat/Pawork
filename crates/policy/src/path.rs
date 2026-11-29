@@ -319,17 +319,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_traversal_parent() {
+    fn rejects_traversal() {
         let tmp = TempDir::new();
-        let err = resolve_workspace_path(&roots(&tmp), "../secret").unwrap_err();
-        assert!(matches!(err, PathSafetyError::Traversal(_)), "{err:?}");
-    }
-
-    #[test]
-    fn rejects_deep_traversal() {
-        let tmp = TempDir::new();
-        let err = resolve_workspace_path(&roots(&tmp), "a/../../../b").unwrap_err();
-        assert!(matches!(err, PathSafetyError::Traversal(_)), "{err:?}");
+        for path in ["../secret", "a/../../../b"] {
+            let err = resolve_workspace_path(&roots(&tmp), path).unwrap_err();
+            assert!(
+                matches!(err, PathSafetyError::Traversal(_)),
+                "{path}: {err:?}"
+            );
+        }
     }
 
     #[test]

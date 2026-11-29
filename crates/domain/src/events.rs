@@ -378,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn parent_event_is_serialized_for_causal_replay() {
+    fn parent_event_serialization_preserves_causal_option() {
         let event = envelope(
             2,
             AgentEvent::RunCancelled {
@@ -390,10 +390,7 @@ mod tests {
         let value = serde_json::to_value(&event).expect("serialize event");
 
         assert_eq!(value["parent_event_id"], "event-1");
-    }
 
-    #[test]
-    fn parent_event_is_omitted_when_absent() {
         let event = envelope(
             1,
             AgentEvent::RunCancelled {

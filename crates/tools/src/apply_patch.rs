@@ -533,17 +533,14 @@ mod tests {
     }
 
     #[test]
-    fn create_over_existing_is_restored_after_partial_failure() {
-        assert_existing_file_restored(
+    fn existing_file_is_restored_after_partial_failure() {
+        for first_op in [
             json!({"op": "create", "path": "target.txt", "content": "replacement"}),
-        );
-    }
-
-    #[test]
-    fn update_is_restored_after_partial_failure() {
-        assert_existing_file_restored(
             json!({"op": "update", "path": "target.txt", "content": "replacement"}),
-        );
+            json!({"op": "delete", "path": "target.txt"}),
+        ] {
+            assert_existing_file_restored(first_op);
+        }
     }
 
     #[test]
@@ -569,11 +566,6 @@ mod tests {
             "original"
         );
         assert!(!root.join("fresh.txt").exists());
-    }
-
-    #[test]
-    fn delete_is_restored_after_partial_failure() {
-        assert_existing_file_restored(json!({"op": "delete", "path": "target.txt"}));
     }
 
     proptest! {

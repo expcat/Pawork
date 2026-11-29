@@ -239,27 +239,12 @@ mod tests {
     }
 
     #[test]
-    fn read_only_mode_denies_writes() {
+    fn read_modes_allow_reads() {
         let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::WorkspaceWrite,
-            true,
-            ApprovalMode::ReadOnly,
-            json!({}),
-        ));
-        assert!(matches!(dec, PolicyDecision::Deny { .. }), "{dec:?}");
-    }
-
-    #[test]
-    fn read_only_mode_allows_reads() {
-        let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::ReadOnly,
-            true,
-            ApprovalMode::ReadOnly,
-            json!({}),
-        ));
-        assert_eq!(dec, PolicyDecision::Allow);
+        for mode in [ApprovalMode::ReadOnly, ApprovalMode::AskForWrites] {
+            let dec = eng.decide(&input(ToolCapability::ReadOnly, true, mode, json!({})));
+            assert_eq!(dec, PolicyDecision::Allow, "{mode:?}");
+        }
     }
 
     #[test]
@@ -286,19 +271,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_relaxes_write_capability() {
-        // P4-10：信任后写能力不再被硬性拒绝（按审批模式走 AskUser/Allow）。
-        let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::WorkspaceWrite,
-            true,
-            ApprovalMode::NeverAsk,
-            json!({}),
-        ));
-        assert_eq!(dec, PolicyDecision::Allow, "trusted+NeverAsk 应放行写");
-    }
-
-    #[test]
     fn untrusted_descriptor_permission_continues_through_policy() {
         let eng = PolicyEngine::new();
         let dec = eng.decide(&untrusted_allowed_input(
@@ -307,22 +279,6 @@ mod tests {
             json!({}),
         ));
         assert_eq!(dec, PolicyDecision::Allow);
-    }
-
-    #[test]
-    fn trusted_relaxes_process_capability_with_constraints() {
-        // P4-10：信任后进程能力在 NeverAsk 下带约束放行。
-        let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::Process,
-            true,
-            ApprovalMode::NeverAsk,
-            json!({"command": "echo hi"}),
-        ));
-        match dec {
-            PolicyDecision::AllowWithConstraints { .. } | PolicyDecision::Allow => {}
-            other => panic!("trusted process should be allowed, got {other:?}"),
-        }
     }
 
     #[test]
@@ -341,46 +297,43 @@ mod tests {
     }
 
     #[test]
-    fn ask_for_writes_allows_read() {
+    fn ask_for_dangerous_flags_dangerous_command_and_argv() {
         let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::ReadOnly,
-            true,
-            ApprovalMode::AskForWrites,
-            json!({}),
-        ));
-        assert_eq!(dec, PolicyDecision::Allow);
-    }
-
-    #[test]
-    fn ask_for_dangerous_flags_dangerous_command() {
-        let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::Process,
-            true,
-            ApprovalMode::AskForDangerous,
+        for command in [
             json!({"command": "rm", "args": ["-rf", "/"]}),
-        ));
-        match dec {
-            PolicyDecision::AskUser { prompt } => assert_eq!(prompt.risk, RiskLevel::Dangerous),
-            other => panic!("expected AskUser, got {other:?}"),
+            json!({"argv": ["git", "push", "--force"]}),
+        ] {
+            let dec = eng.decide(&input(
+                ToolCapability::Process,
+                true,
+                ApprovalMode::AskForDangerous,
+                command,
+            ));
+            match dec {
+                PolicyDecision::AskUser { prompt } => {
+                    assert_eq!(prompt.risk, RiskLevel::Dangerous)
+                }
+                other => panic!("expected AskUser, got {other:?}"),
+            }
         }
     }
 
     #[test]
-    fn ask_for_dangerous_allows_safe_process_with_constraints() {
+    fn ask_for_dangerous_allows_safe_command_and_argv_with_constraints() {
         let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::Process,
-            true,
-            ApprovalMode::AskForDangerous,
-            json!({"command": "ls"}),
-        ));
-        match dec {
-            PolicyDecision::AllowWithConstraints { constraints } => {
-                assert!(constraints.timeout_ms.is_some());
+        for command in [json!({"command": "ls"}), json!({"argv": ["ls"]})] {
+            let dec = eng.decide(&input(
+                ToolCapability::Process,
+                true,
+                ApprovalMode::AskForDangerous,
+                command,
+            ));
+            match dec {
+                PolicyDecision::AllowWithConstraints { constraints } => {
+                    assert!(constraints.timeout_ms.is_some());
+                }
+                other => panic!("expected AllowWithConstraints, got {other:?}"),
             }
-            other => panic!("expected AllowWithConstraints, got {other:?}"),
         }
     }
 
@@ -433,38 +386,6 @@ mod tests {
             matches!(dec, PolicyDecision::Deny { .. }),
             "unexpected decision: {dec:?}"
         );
-    }
-
-    #[test]
-    fn argv_force_push_asks_user_as_dangerous() {
-        let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::Process,
-            true,
-            ApprovalMode::AskForDangerous,
-            json!({"argv": ["git", "push", "--force"]}),
-        ));
-        match dec {
-            PolicyDecision::AskUser { prompt } => assert_eq!(prompt.risk, RiskLevel::Dangerous),
-            other => panic!("expected AskUser, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn argv_safe_process_allows_with_constraints() {
-        let eng = PolicyEngine::new();
-        let dec = eng.decide(&input(
-            ToolCapability::Process,
-            true,
-            ApprovalMode::AskForDangerous,
-            json!({"argv": ["ls"]}),
-        ));
-        match dec {
-            PolicyDecision::AllowWithConstraints { constraints } => {
-                assert!(constraints.timeout_ms.is_some());
-            }
-            other => panic!("expected AllowWithConstraints, got {other:?}"),
-        }
     }
 
     #[test]

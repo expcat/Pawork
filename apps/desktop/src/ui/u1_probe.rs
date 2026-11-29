@@ -129,20 +129,14 @@ fn focus_assert_composer_after_explicit_focus(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn keystrokes_type_and_edit_text_input(cx: &mut TestAppContext) {
+fn keystrokes_edit_text_and_insert_newline(cx: &mut TestAppContext) {
     let (host, cx) = mount_probe(cx);
     focus_composer(&host, cx);
     cx.simulate_input("ab");
     cx.simulate_keystrokes("backspace");
     cx.run_until_parked();
     assert_eq!(composer_text(&host, cx), "a");
-}
-
-#[gpui::test]
-fn shift_enter_inserts_newline_via_keymap(cx: &mut TestAppContext) {
-    let (host, cx) = mount_probe(cx);
-    focus_composer(&host, cx);
-    cx.simulate_input("ab");
+    cx.simulate_input("b");
     cx.simulate_keystrokes("shift-enter");
     cx.run_until_parked();
     assert_eq!(composer_text(&host, cx), "ab\n");

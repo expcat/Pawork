@@ -112,7 +112,7 @@ async fn snapshot_contains_baseline_sections() {
 }
 
 #[tokio::test]
-async fn session_create_command_creates_session() {
+async fn session_create_binds_or_omits_workspace() {
     let (core, _dir, _session) = core_with_turn().await;
     let host: Arc<dyn GuiHost> = Arc::new(GuiHostAdapter::new(core));
     let response = host
@@ -143,13 +143,8 @@ async fn session_create_command_creates_session() {
         }),
         "SessionCreate must bind workspace_id in the next snapshot: {sessions:?}"
     );
-}
 
-/// ADR-054 D1：缺省 workspace_id 落盘 NULL，snapshot 不带归属字段。
-#[tokio::test]
-async fn session_create_without_workspace_lands_unassigned() {
-    let (core, _dir, _session) = core_with_turn().await;
-    let host: Arc<dyn GuiHost> = Arc::new(GuiHostAdapter::new(core));
+    // ADR-054 D1：缺省 workspace_id 落盘 NULL，snapshot 不带归属字段。
     let response = host
         .command(&command_envelope(AppCommand::SessionCreate {
             workspace_id: None,

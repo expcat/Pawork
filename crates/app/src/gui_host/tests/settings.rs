@@ -213,7 +213,7 @@ async fn set_default_model_updates_status_default_within_same_session() {
 }
 
 #[tokio::test]
-async fn set_proxy_url_updates_general_settings_within_same_session() {
+async fn set_and_clear_proxy_url_update_general_settings_within_same_session() {
     let _home_env = HOME_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -262,25 +262,6 @@ async fn set_proxy_url_updates_general_settings_within_same_session() {
         persisted.contains("proxy_url = \"http://127.0.0.1:7890\""),
         "persisted config misses proxy_url: {persisted}"
     );
-}
-
-#[tokio::test]
-async fn clear_proxy_url_updates_general_settings_to_null() {
-    let _home_env = HOME_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let home = tempfile::tempdir().expect("home tempdir");
-    let _restore_home = RestoreHome(std::env::var_os("HOME"));
-    crate::testsupport::set_env("HOME", home.path().to_str().expect("utf-8 home"));
-    let backend = Arc::new(pawork_auth::MemoryBackend::new());
-    let (adapter, _dir) = settings_adapter("http://127.0.0.1:1".into(), backend).await;
-
-    adapter
-        .command(&command_envelope(AppCommand::SetProxyUrl {
-            proxy_url: Some("http://127.0.0.1:7890".into()),
-        }))
-        .await
-        .expect("seed proxy url");
 
     let response = adapter
         .command(&command_envelope(AppCommand::SetProxyUrl {

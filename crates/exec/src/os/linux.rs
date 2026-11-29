@@ -1091,23 +1091,15 @@ mod tests {
     use crate::sandbox::FilesystemPolicy;
 
     #[test]
-    fn bwrap_argv_unshares_net_when_enforce() {
-        let policy = SandboxPolicy {
-            network_mode: NetworkMode::Enforce,
-            ..Default::default()
-        };
-        let argv = generate_bwrap_argv(&policy, &[]);
-        assert!(argv.contains(&"--unshare-net".to_string()));
-    }
-
-    #[test]
-    fn bwrap_argv_keeps_net_when_not_enforce() {
-        let policy = SandboxPolicy {
-            network_mode: NetworkMode::Hint,
-            ..Default::default()
-        };
-        let argv = generate_bwrap_argv(&policy, &[]);
-        assert!(!argv.contains(&"--unshare-net".to_string()));
+    fn bwrap_argv_network_isolation_follows_mode() {
+        for (network_mode, expected) in [(NetworkMode::Enforce, true), (NetworkMode::Hint, false)] {
+            let policy = SandboxPolicy {
+                network_mode,
+                ..Default::default()
+            };
+            let argv = generate_bwrap_argv(&policy, &[]);
+            assert_eq!(argv.contains(&"--unshare-net".to_string()), expected);
+        }
     }
 
     #[test]
@@ -1121,42 +1113,32 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_argv_binds_write_roots_rw() {
+    fn bwrap_argv_binds_read_and_write_roots() {
         let policy = SandboxPolicy {
             filesystem: FilesystemPolicy {
                 write_roots: vec![PathBuf::from("/tmp/ws")],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let argv = generate_bwrap_argv(&policy, &[]);
-        let triple = [
-            "--bind".to_string(),
-            "/tmp/ws".to_string(),
-            "/tmp/ws".to_string(),
-        ];
-        let found = argv.windows(3).any(|w| w == triple);
-        assert!(found, "expected --bind /tmp/ws /tmp/ws in argv: {argv:?}");
-    }
-
-    #[test]
-    fn bwrap_argv_binds_read_roots_ro() {
-        let policy = SandboxPolicy {
-            filesystem: FilesystemPolicy {
                 read_roots: vec![PathBuf::from("/opt/ro")],
                 ..Default::default()
             },
             ..Default::default()
         };
         let argv = generate_bwrap_argv(&policy, &[]);
-        let triple = [
+        let write = [
+            "--bind".to_string(),
+            "/tmp/ws".to_string(),
+            "/tmp/ws".to_string(),
+        ];
+        assert!(
+            argv.windows(3).any(|w| w == write),
+            "expected --bind /tmp/ws /tmp/ws in argv: {argv:?}"
+        );
+        let read = [
             "--ro-bind".to_string(),
             "/opt/ro".to_string(),
             "/opt/ro".to_string(),
         ];
-        let found = argv.windows(3).any(|w| w == triple);
         assert!(
-            found,
+            argv.windows(3).any(|w| w == read),
             "expected --ro-bind /opt/ro /opt/ro in argv: {argv:?}"
         );
     }

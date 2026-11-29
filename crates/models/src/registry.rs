@@ -1515,70 +1515,32 @@ mod tests {
     }
 
     #[test]
-    fn alias_conflict_is_reported() {
-        let mut registry = ModelRegistry::empty();
-        let first = CatalogEntry {
-            id: ModelId::new("a"),
-            provider: ProviderId::new("p"),
-            display_name: "A".into(),
-            context_window_tokens: 1000,
-            max_output_tokens: 100,
-            capabilities: caps(true, false, false, false, false, false, false),
-            pricing: None,
-            aliases: vec!["shared".into()],
-        };
-        registry.try_register(first).expect("首次注册成功");
+    fn alias_conflicts_are_rejected_case_insensitively() {
+        for (first_alias, conflicting_alias) in [("shared", "shared"), ("Shared", "SHARED")] {
+            let mut registry = ModelRegistry::empty();
+            let mut first = test_entry(
+                "a",
+                "p",
+                caps(true, false, false, false, false, false, false),
+            );
+            first.aliases = vec![first_alias.into()];
+            registry.try_register(first).expect("首次注册成功");
 
-        let conflicting = CatalogEntry {
-            id: ModelId::new("b"),
-            provider: ProviderId::new("p"),
-            display_name: "B".into(),
-            context_window_tokens: 1000,
-            max_output_tokens: 100,
-            capabilities: caps(true, false, false, false, false, false, false),
-            pricing: None,
-            aliases: vec!["shared".into()],
-        };
-        let err = registry
-            .try_register(conflicting)
-            .expect_err("重复别名必须报错");
-        assert!(matches!(err, RegistryError::DuplicateAlias { .. }));
-    }
-
-    #[test]
-    fn alias_conflict_is_ascii_case_insensitive() {
-        let mut registry = ModelRegistry::empty();
-        let first = CatalogEntry {
-            id: ModelId::new("a"),
-            provider: ProviderId::new("p"),
-            display_name: "A".into(),
-            context_window_tokens: 1000,
-            max_output_tokens: 100,
-            capabilities: caps(true, false, false, false, false, false, false),
-            pricing: None,
-            aliases: vec!["Shared".into()],
-        };
-        registry.try_register(first).expect("首次注册成功");
-
-        let conflicting = CatalogEntry {
-            id: ModelId::new("b"),
-            provider: ProviderId::new("p"),
-            display_name: "B".into(),
-            context_window_tokens: 1000,
-            max_output_tokens: 100,
-            capabilities: caps(true, false, false, false, false, false, false),
-            pricing: None,
-            aliases: vec!["SHARED".into()],
-        };
-
-        assert!(matches!(
-            registry.try_register(conflicting),
-            Err(RegistryError::DuplicateAlias { .. })
-        ));
-        assert_eq!(
-            registry.resolve("shared").map(|entry| &entry.id),
-            Some(&ModelId::new("a"))
-        );
+            let mut conflicting = test_entry(
+                "b",
+                "p",
+                caps(true, false, false, false, false, false, false),
+            );
+            conflicting.aliases = vec![conflicting_alias.into()];
+            assert!(matches!(
+                registry.try_register(conflicting),
+                Err(RegistryError::DuplicateAlias { .. })
+            ));
+            assert_eq!(
+                registry.resolve("shared").map(|entry| &entry.id),
+                Some(&ModelId::new("a"))
+            );
+        }
     }
 
     #[test]
