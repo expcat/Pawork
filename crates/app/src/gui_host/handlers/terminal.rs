@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use pawork_domain::{CoreInstanceId, ToolCapability, WorkspaceId};
 use pawork_exec::{
-    OwnerSessionId, PtyCreateSpec, PtyEvent, PtySessionState, PtyWindowSize, TerminalId,
+    OutputCursor, OwnerSessionId, PtyCreateSpec, PtyEvent, PtySessionState, PtyWindowSize,
+    TerminalId,
 };
 use pawork_policy::{ApprovalMode, PolicyDecision, PolicyEngine, PolicyInput};
 use pawork_protocol::{
@@ -162,67 +163,140 @@ pub(crate) fn unregister_terminal(
 
 /// 用户与 Agent 共用同一 PTY 广播：forwarder 是终态事件唯一广播点。
 pub(crate) fn spawn_terminal_output_forwarder(
-    pty: &pawork_exec::PtyService,
+    pty: &Arc<pawork_exec::PtyService>,
     bus: Arc<GuiEventBus>,
     instance: CoreInstanceId,
     terminal_id: TerminalId,
     owner: OwnerSessionId,
 ) {
-    let Ok(mut receiver) = pty.subscribe(&terminal_id, &owner) else {
+    let Ok(receiver) = pty.subscribe(&terminal_id, &owner) else {
         return;
     };
+    let pty = Arc::clone(pty);
     let terminal_session_id = terminal_id.as_str().to_string();
     tokio::spawn(async move {
-        loop {
-            match receiver.recv().await {
-                Ok(PtyEvent::Output { data, .. }) => {
-                    bus.publish_terminal(
-                        instance.clone(),
-                        &terminal_session_id,
-                        AppEvent::TerminalOutput {
-                            terminal_session_id: terminal_session_id.clone(),
-                            delta: String::from_utf8_lossy(&data).into_owned(),
-                        },
-                    );
-                }
-                Ok(PtyEvent::Exit {
-                    code,
-                    signal,
-                    state,
-                }) => {
-                    let reason = if state == PtySessionState::Killed {
-                        TerminalExitReason::Killed
-                    } else {
-                        TerminalExitReason::Exited
-                    };
-                    bus.publish_terminal(
-                        instance.clone(),
-                        &terminal_session_id,
-                        AppEvent::TerminalExited {
-                            terminal_session_id: terminal_session_id.clone(),
-                            exit_code: code,
-                            signal,
-                            reason,
-                        },
-                    );
-                    break;
-                }
-                Err(_) => {
-                    bus.publish_terminal(
-                        instance.clone(),
-                        &terminal_session_id,
-                        AppEvent::TerminalExited {
-                            terminal_session_id: terminal_session_id.clone(),
-                            exit_code: None,
-                            signal: None,
-                            reason: TerminalExitReason::Failed,
-                        },
-                    );
-                    break;
+        let publish_id = terminal_session_id.clone();
+        forward_terminal_events(
+            receiver,
+            &terminal_session_id,
+            || {
+                pty.snapshot(&terminal_id, &owner).ok().map(|snapshot| {
+                    (
+                        snapshot.buffer_start,
+                        snapshot.buffer_end,
+                        snapshot.buffered,
+                    )
+                })
+            },
+            |event| bus.publish_terminal(instance.clone(), &publish_id, event),
+        )
+        .await;
+    });
+}
+
+/// 把 PTY 广播转成 GUI 终端事件，直到会话给出终态。
+///
+/// 订阅滞后只说明本任务没跟上 PTY 读线程，shell 仍在运行：被广播覆写的
+/// 输出从 PTY 缓冲补齐后继续转发，不能当成终端失败收尾。`buffer` 返回
+/// `(起始游标, 结束游标, 字节)`；会话已不在时返回 `None`，此时继续读广播里
+/// 剩下的事件，由 Exit 或通道关闭给出终态。
+async fn forward_terminal_events(
+    mut receiver: tokio::sync::broadcast::Receiver<PtyEvent>,
+    terminal_session_id: &str,
+    buffer: impl Fn() -> Option<(OutputCursor, OutputCursor, Vec<u8>)>,
+    publish: impl Fn(AppEvent),
+) {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let publish_output = |data: Vec<u8>| {
+        publish(AppEvent::TerminalOutput {
+            terminal_session_id: terminal_session_id.to_string(),
+            delta: String::from_utf8_lossy(&data).into_owned(),
+        });
+    };
+    // 已转发输出的结束游标；首个事件之前未知。
+    let mut forwarded: Option<OutputCursor> = None;
+    loop {
+        match receiver.recv().await {
+            Ok(PtyEvent::Output { data, cursor_end }) => {
+                if let Some(data) = unforwarded_output(data, cursor_end, &mut forwarded) {
+                    publish_output(data);
                 }
             }
+            Ok(PtyEvent::Exit {
+                code,
+                signal,
+                state,
+            }) => {
+                let reason = if state == PtySessionState::Killed {
+                    TerminalExitReason::Killed
+                } else {
+                    TerminalExitReason::Exited
+                };
+                publish(AppEvent::TerminalExited {
+                    terminal_session_id: terminal_session_id.to_string(),
+                    exit_code: code,
+                    signal,
+                    reason,
+                });
+                break;
+            }
+            Err(RecvError::Lagged(_)) => {
+                if let Some((start, end, bytes)) = buffer() {
+                    if let Some(data) = buffered_output_after(start, end, bytes, &mut forwarded) {
+                        publish_output(data);
+                    }
+                }
+            }
+            Err(RecvError::Closed) => {
+                publish(AppEvent::TerminalExited {
+                    terminal_session_id: terminal_session_id.to_string(),
+                    exit_code: None,
+                    signal: None,
+                    reason: TerminalExitReason::Failed,
+                });
+                break;
+            }
         }
-    });
+    }
+}
+
+/// 一条输出事件里尚未转发的部分。滞后补齐之后，广播里仍留着已被补齐覆盖的
+/// 旧事件，必须按游标跳过，否则同一段输出会显示两次。
+fn unforwarded_output(
+    data: Vec<u8>,
+    cursor_end: OutputCursor,
+    forwarded: &mut Option<OutputCursor>,
+) -> Option<Vec<u8>> {
+    let start = cursor_end.saturating_sub(data.len() as OutputCursor);
+    let from = forwarded.map_or(start, |done| done.max(start));
+    if from >= cursor_end {
+        return None;
+    }
+    *forwarded = Some(cursor_end);
+    let skip = usize::try_from(from - start).unwrap_or(data.len());
+    Some(if skip == 0 {
+        data
+    } else {
+        data.get(skip..).unwrap_or_default().to_vec()
+    })
+}
+
+/// PTY 缓冲里位于已转发游标之后的字节。缓冲已经滚过的部分无法补回，
+/// 从缓冲起点接上。
+fn buffered_output_after(
+    buffer_start: OutputCursor,
+    buffer_end: OutputCursor,
+    buffered: Vec<u8>,
+    forwarded: &mut Option<OutputCursor>,
+) -> Option<Vec<u8>> {
+    let from = forwarded.map_or(buffer_start, |done| done.max(buffer_start));
+    if from >= buffer_end {
+        return None;
+    }
+    *forwarded = Some(buffer_end);
+    let skip = usize::try_from(from - buffer_start).unwrap_or(buffered.len());
+    Some(buffered.get(skip..).unwrap_or_default().to_vec())
 }
 
 /// 记账/快照的 cwd 标签口径：策略层把根目录归一为空串（`resolve "."` 的
@@ -495,6 +569,123 @@ pub(crate) async fn terminal_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn forwarded_events(
+        receiver: tokio::sync::broadcast::Receiver<PtyEvent>,
+        buffer: impl Fn() -> Option<(OutputCursor, OutputCursor, Vec<u8>)>,
+    ) -> Vec<AppEvent> {
+        let events = Mutex::new(Vec::new());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build runtime");
+        runtime.block_on(forward_terminal_events(
+            receiver,
+            "term-1",
+            buffer,
+            |event| events.lock().expect("collect events").push(event),
+        ));
+        events.into_inner().expect("collected events")
+    }
+
+    fn output_text(events: &[AppEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AppEvent::TerminalOutput { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn exit_reasons(events: &[AppEvent]) -> Vec<TerminalExitReason> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AppEvent::TerminalExited { reason, .. } => Some(*reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 订阅滞后时 shell 仍在运行：被覆写的输出从 PTY 缓冲补齐，每个字节
+    /// 只转发一次，终态仍取自 Exit，不得报成终端失败。
+    #[test]
+    fn lagged_terminal_subscription_backfills_output_and_keeps_running() {
+        let (sender, receiver) = tokio::sync::broadcast::channel(4);
+        for (index, byte) in b"0123456789".iter().enumerate() {
+            sender
+                .send(PtyEvent::Output {
+                    data: vec![*byte],
+                    cursor_end: index as OutputCursor + 1,
+                })
+                .expect("send output");
+        }
+        sender
+            .send(PtyEvent::Exit {
+                code: Some(0),
+                signal: None,
+                state: PtySessionState::Exited,
+            })
+            .expect("send exit");
+
+        let events = forwarded_events(receiver, || Some((0, 10, b"0123456789".to_vec())));
+
+        assert_eq!(output_text(&events), "0123456789");
+        assert_eq!(exit_reasons(&events), vec![TerminalExitReason::Exited]);
+    }
+
+    /// 缓冲已经滚过未转发的部分时从缓冲起点接上；会话已不在时不补齐，
+    /// 继续读广播里剩下的事件。
+    #[test]
+    fn lagged_terminal_subscription_resumes_from_what_the_buffer_still_holds() {
+        let (sender, receiver) = tokio::sync::broadcast::channel(2);
+        for (index, byte) in b"abcdef".iter().enumerate() {
+            sender
+                .send(PtyEvent::Output {
+                    data: vec![*byte],
+                    cursor_end: index as OutputCursor + 1,
+                })
+                .expect("send output");
+        }
+        drop(sender);
+        let rolled = forwarded_events(receiver, || Some((3, 6, b"def".to_vec())));
+        assert_eq!(output_text(&rolled), "def");
+        assert_eq!(exit_reasons(&rolled), vec![TerminalExitReason::Failed]);
+
+        let (sender, receiver) = tokio::sync::broadcast::channel(2);
+        for (index, byte) in b"abcdef".iter().enumerate() {
+            sender
+                .send(PtyEvent::Output {
+                    data: vec![*byte],
+                    cursor_end: index as OutputCursor + 1,
+                })
+                .expect("send output");
+        }
+        drop(sender);
+        let gone = forwarded_events(receiver, || None);
+        assert_eq!(output_text(&gone), "ef");
+        assert_eq!(exit_reasons(&gone), vec![TerminalExitReason::Failed]);
+    }
+
+    #[test]
+    fn output_already_covered_by_backfill_is_not_forwarded_twice() {
+        let mut forwarded = Some(10);
+        assert_eq!(unforwarded_output(b"89".to_vec(), 10, &mut forwarded), None);
+        assert_eq!(
+            unforwarded_output(b"9ab".to_vec(), 12, &mut forwarded),
+            Some(b"ab".to_vec())
+        );
+        assert_eq!(forwarded, Some(12));
+        assert_eq!(
+            unforwarded_output(b"cd".to_vec(), 14, &mut forwarded),
+            Some(b"cd".to_vec())
+        );
+        assert_eq!(
+            buffered_output_after(4, 14, vec![0; 10], &mut forwarded),
+            None
+        );
+        assert_eq!(forwarded, Some(14));
+    }
 
     /// 片 3 缺陷：`resolve "."` 经策略层归一为空串，cwd 标签必须回落
     /// `"."`（与未传 working_directory 同口径），子目录原样保留。
