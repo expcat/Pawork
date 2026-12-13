@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cocoa::base::{id, nil};
 use cocoa::foundation::{NSArray, NSAutoreleasePool, NSPoint, NSRect, NSSize, NSString};
@@ -51,6 +52,26 @@ struct ViewState {
 fn view_states() -> &'static Mutex<HashMap<usize, ViewState>> {
     static STATES: OnceLock<Mutex<HashMap<usize, ViewState>>> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 按 NSView 地址记住「有没有 AX 客户端查过」。
+/// 不放进 ViewState：update 每次发布都会换一份 ViewState，放进去会被清掉。
+fn ax_client_flags() -> &'static Mutex<HashMap<usize, Arc<AtomicBool>>> {
+    static FLAGS: OnceLock<Mutex<HashMap<usize, Arc<AtomicBool>>>> = OnceLock::new();
+    FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_ax_client_query(view: &Object) {
+    let flag = {
+        let Ok(flags) = ax_client_flags().lock() else {
+            return;
+        };
+        flags.get(&(view as *const Object as usize)).map(Arc::clone)
+    };
+    if let Some(flag) = flag {
+        // 只置位。回调可能重入 update，不能在这里调 GPUI 或重建树。
+        flag.store(true, Ordering::Relaxed);
+    }
 }
 
 struct ElementState {
@@ -278,6 +299,7 @@ unsafe fn visible_webviews(this: &Object) -> Vec<id> {
 }
 
 extern "C" fn view_children(this: &Object, _cmd: Sel) -> id {
+    note_ax_client_query(this);
     unsafe {
         let superclass = this.class().superclass().expect("GPUI superclass");
         let existing: id = msg_send![super(this, superclass), accessibilityChildren];
@@ -295,6 +317,7 @@ extern "C" fn view_children(this: &Object, _cmd: Sel) -> id {
 }
 
 extern "C" fn view_hit_test(this: &Object, _cmd: Sel, point: NSPoint) -> id {
+    note_ax_client_query(this);
     unsafe {
         for child in visible_webviews(this) {
             let window: id = msg_send![child, window];
@@ -382,6 +405,7 @@ extern "C" fn view_key_equivalent(this: &Object, _cmd: Sel, event: id) -> BOOL {
 }
 
 extern "C" fn view_focused_element(this: &Object, _cmd: Sel) -> id {
+    note_ax_client_query(this);
     unsafe {
         if let Some(child) = focused_webview(this) {
             return msg_send![child, accessibilityFocusedUIElement];
@@ -445,6 +469,8 @@ pub struct AxBridge {
     objects: Vec<id>,
     handler: Rc<dyn Fn(AxRequest)>,
     tree: Option<AxTree>,
+    /// 一旦有客户端查过就保持为真，不随空闲回落。
+    client_seen: Arc<AtomicBool>,
 }
 
 impl AxBridge {
@@ -471,6 +497,11 @@ impl AxBridge {
                 .lock()
                 .map_err(|_| "AX view state lock poisoned".to_string())?
                 .insert(view as usize, ViewState::default());
+            let client_seen = Arc::new(AtomicBool::new(false));
+            ax_client_flags()
+                .lock()
+                .map_err(|_| "AX client flag lock poisoned".to_string())?
+                .insert(view as usize, Arc::clone(&client_seen));
             // raw-window-handle only lends this pointer. Retain it while the bridge stores
             // the NSView across renders so Drop can restore the original Objective-C class.
             let _: id = msg_send![view, retain];
@@ -488,15 +519,24 @@ impl AxBridge {
                 objects: Vec::new(),
                 handler: Rc::new(handler),
                 tree: None,
+                client_seen,
             })
         }
     }
 
+    /// 是否有辅助功能客户端查过这扇窗口的子节点、命中或焦点。
+    /// 置位后保持，不按空闲时间回落。
+    pub fn client_seen(&self) -> bool {
+        self.client_seen.load(Ordering::Relaxed)
+    }
+
     pub fn update(&mut self, tree: AxTree) -> Result<bool, String> {
-        tree.validate()?;
+        // 上一棵树是校验通过并成功发布后才保存的。内容相等则新树同样合法，
+        // 不必再把每个 identifier clone 进集合。
         if self.tree.as_ref() == Some(&tree) {
             return Ok(false);
         }
+        tree.validate()?;
         let previous = self.tree.as_ref();
         let previous_focus = previous
             .and_then(AxTree::focused)
@@ -831,6 +871,10 @@ impl AxBridge {
 
 impl Drop for AxBridge {
     fn drop(&mut self) {
+        // 先摘掉查询标记再碰 AppKit。回调若在析构的 setter 里重入，不能正拿着这把锁。
+        if let Ok(mut flags) = ax_client_flags().lock() {
+            flags.remove(&(self.view as usize));
+        }
         unsafe {
             let empty = NSArray::array(nil);
             let _: () = msg_send![self.view, setAccessibilityChildren: empty];

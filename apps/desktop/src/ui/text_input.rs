@@ -6,15 +6,19 @@
 //! R5 Wave B：shift 选择、鼠标点选/拖选、Copy/Cut/SelectAll、Undo/Redo、overflow scroll。
 
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use super::theme::{font, light, metrics};
 use gpui::{
     actions, div, fill, point, prelude::*, px, relative, size, App, ClipboardItem, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, ShapedLine, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window,
+    Focusable, Font, GlobalElementId, Hsla, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, ShapedLine, SharedString,
+    StrikethroughStyle, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use unicode_segmentation::*;
 
@@ -67,13 +71,33 @@ pub struct TextInput {
     pending_caret_scroll: bool,
     last_line_height: Pixels,
     marked_range: Option<Range<usize>>,
-    last_layout: Option<Vec<ShapedLine>>,
-    last_line_starts: Vec<usize>,
+    /// 全文视觉行。命中、IME、光标与滚动共用；绘制裁剪不得缩短这份数据。
+    last_layout: Option<Rc<Vec<ShapedLine>>>,
+    last_line_starts: Rc<Vec<usize>>,
     last_bounds: Option<gpui::Bounds<Pixels>>,
+    /// 同一份正文的排版备忘，最近使用的在前，最多 `SHAPE_MEMO_SLOTS` 份。
+    /// 只改光标、选区或滚动时键不变，直接复用，不再逐行 shaping。
+    /// 放在 RefCell 里，是为了在布局测高的共享借用中写入，而不在布局途中 update 实体。
+    shape_memos: RefCell<Vec<ShapedMemo>>,
+    /// 代码编辑器 / 只读长行的最小内容宽。与视觉行备忘分开，避免挤掉 prepaint 槽。
+    editor_width_memo: RefCell<Option<EditorWidthMemo>>,
+    #[cfg(test)]
+    shape_calls: Cell<u64>,
+    #[cfg(test)]
+    lines_painted: u64,
 }
 
 /// secure 模式掩码字符（U+2022，3 字节 UTF-8）；每个 grapheme 一个。
 const SECURE_MASK: &str = "•";
+
+/// 撤销栈最多保留的快照数。每次替换、`set_text`、`clear` 都压入整份文本；
+/// 不封顶时逐字输入会按 O(n²) 把历史留到关窗。超出后丢弃最旧的快照。
+const UNDO_STACK_LIMIT: usize = 256;
+
+/// 排版备忘的份数。同一帧里布局引擎会按不同可用宽度多次测高（无宽度约束、
+/// 确定宽度），prepaint 在占位符颜色或 IME 组合下划线下又是另一个键。
+/// 少于这些键的个数时备忘会在一帧之内互相挤掉，等于没有缓存。
+const SHAPE_MEMO_SLOTS: usize = 4;
 
 /// SET-010：API key 单行语义。secure 输入剔除 CR/LF（粘贴 / AX set-value / IME 共用）。
 fn sanitize_secure<'a>(secure: bool, text: &'a str) -> Cow<'a, str> {
@@ -88,6 +112,69 @@ struct EditSnapshot {
     content: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
+}
+
+/// 影响视觉行断行与字形的全部输入。任一项不等就重算，宁可多排一次。
+#[derive(PartialEq)]
+struct ShapeKey {
+    text: SharedString,
+    font: Font,
+    color: Hsla,
+    background_color: Option<Hsla>,
+    underline: Option<UnderlineStyle>,
+    strikethrough: Option<StrikethroughStyle>,
+    font_size: Pixels,
+    line_height: Pixels,
+    wrap_width: Option<Pixels>,
+    wraps: bool,
+    marked: Option<Range<usize>>,
+    /// 组合区下划线。`marked` 为空时不参与绘制，厚度 / 颜色仍进入键。
+    mark_underline: UnderlineStyle,
+}
+
+impl ShapeKey {
+    fn new(
+        text: SharedString,
+        base: &TextRun,
+        marked: Option<Range<usize>>,
+        font_size: Pixels,
+        line_height: Pixels,
+        wrap_width: Option<Pixels>,
+        wraps: bool,
+    ) -> Self {
+        Self {
+            text,
+            font: base.font.clone(),
+            color: base.color,
+            background_color: base.background_color,
+            underline: base.underline,
+            strikethrough: base.strikethrough,
+            font_size,
+            line_height,
+            wrap_width,
+            wraps,
+            marked,
+            mark_underline: UnderlineStyle {
+                color: Some(base.color),
+                thickness: px(metrics::UNDERLINE_THICKNESS),
+                wavy: false,
+            },
+        }
+    }
+}
+
+struct ShapedMemo {
+    key: ShapeKey,
+    lines: Rc<Vec<ShapedLine>>,
+    starts: Rc<Vec<usize>>,
+}
+
+struct EditorWidthMemo {
+    text: SharedString,
+    font: Font,
+    color: Hsla,
+    font_size: Pixels,
+    width: Pixels,
 }
 
 impl TextInput {
@@ -116,8 +203,14 @@ impl TextInput {
             selection_reversed: false,
             marked_range: None,
             last_layout: None,
-            last_line_starts: Vec::new(),
+            last_line_starts: Rc::new(Vec::new()),
             last_bounds: None,
+            shape_memos: RefCell::new(Vec::new()),
+            editor_width_memo: RefCell::new(None),
+            #[cfg(test)]
+            shape_calls: Cell::new(0),
+            #[cfg(test)]
+            lines_painted: 0,
             is_selecting: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -180,7 +273,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.last_layout = None;
-        self.last_line_starts.clear();
+        self.last_line_starts = Rc::new(Vec::new());
         self.last_bounds = None;
         cx.notify();
     }
@@ -288,7 +381,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.last_layout = None;
-        self.last_line_starts.clear();
+        self.last_line_starts = Rc::new(Vec::new());
         self.last_bounds = None;
         self.pending_caret_scroll = true;
         cx.notify();
@@ -335,7 +428,7 @@ impl TextInput {
         self.selection_reversed = snap.selection_reversed;
         self.marked_range = None;
         self.last_layout = None;
-        self.last_line_starts.clear();
+        self.last_line_starts = Rc::new(Vec::new());
         self.last_bounds = None;
         self.is_selecting = false;
         self.pending_caret_scroll = true;
@@ -357,12 +450,158 @@ impl TextInput {
             self.snapshot()
         };
         self.undo_stack.push(snap);
+        // 每条编辑独立入栈，不与上一次（含 IME commit 之前的编辑）合并。
+        let overflow = self.undo_stack.len().saturating_sub(UNDO_STACK_LIMIT);
+        if overflow > 0 {
+            self.undo_stack.drain(..overflow);
+        }
         self.redo_stack.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn undo_len(&self) -> usize {
         self.undo_stack.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shape_calls(&self) -> u64 {
+        self.shape_calls.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lines_painted(&self) -> u64 {
+        self.lines_painted
+    }
+
+    fn record_shapes(&self, count: u64) {
+        #[cfg(test)]
+        {
+            self.shape_calls
+                .set(self.shape_calls.get().saturating_add(count));
+        }
+        #[cfg(not(test))]
+        {
+            let _ = count;
+        }
+    }
+
+    fn record_painted(&mut self, count: u64) {
+        #[cfg(test)]
+        {
+            self.lines_painted = self.lines_painted.saturating_add(count);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = count;
+        }
+    }
+
+    fn recall_shape(&self, key: &ShapeKey) -> Option<(Rc<Vec<ShapedLine>>, Rc<Vec<usize>>)> {
+        let mut memos = self.shape_memos.borrow_mut();
+        let hit = memos.iter().position(|memo| memo.key.eq(key))?;
+        // 命中的换到最前，未命中时挤掉的是最久未用的那份。
+        if hit > 0 {
+            let memo = memos.remove(hit);
+            memos.insert(0, memo);
+        }
+        let memo = memos.first()?;
+        Some((Rc::clone(&memo.lines), Rc::clone(&memo.starts)))
+    }
+
+    fn remember_shape(&self, key: ShapeKey, lines: Rc<Vec<ShapedLine>>, starts: Rc<Vec<usize>>) {
+        let mut memos = self.shape_memos.borrow_mut();
+        // 正文已变的备忘不会再命中，立刻放掉，大文件不必多留几份旧排版。
+        memos.retain(|memo| memo.key.text == key.text);
+        memos.insert(0, ShapedMemo { key, lines, starts });
+        memos.truncate(SHAPE_MEMO_SLOTS);
+    }
+
+    /// 命中时复用上一份全文视觉行与 byte 起点。`ShapedLine` 的字形是 `Arc`，
+    /// 这里再用 `Rc` 包住整份 `Vec`，测高与 prepaint 不用各克隆一遍行。
+    fn cached_visual_lines(
+        &self,
+        key: ShapeKey,
+        base: &TextRun,
+        window: &Window,
+    ) -> (Rc<Vec<ShapedLine>>, Rc<Vec<usize>>) {
+        if let Some(hit) = self.recall_shape(&key) {
+            return hit;
+        }
+        let (lines, starts, shapes) = shape_visual_lines(
+            &key.text,
+            base,
+            key.marked.as_ref(),
+            key.font_size,
+            key.wrap_width,
+            window,
+        );
+        self.record_shapes(shapes);
+        let lines = Rc::new(lines);
+        let starts = Rc::new(starts);
+        self.remember_shape(key, Rc::clone(&lines), Rc::clone(&starts));
+        (lines, starts)
+    }
+
+    /// 与 `content.lines()` + 无下划线的 `shape_line` 同口径。键不含选区。
+    fn cached_unwrapped_content_width(
+        &self,
+        font: &Font,
+        color: Hsla,
+        font_size: Pixels,
+        window: &Window,
+    ) -> Pixels {
+        // 先取出键再比较，避免 RefCell 借用与 content 借用叠在一起。
+        let cached = self.editor_width_memo.borrow().as_ref().map(|memo| {
+            (
+                memo.text.clone(),
+                memo.font.clone(),
+                memo.color,
+                memo.font_size,
+                memo.width,
+            )
+        });
+        if let Some((text, memo_font, memo_color, memo_size, width)) = cached {
+            if text == self.content
+                && memo_font.eq(font)
+                && memo_color == color
+                && memo_size == font_size
+            {
+                return width;
+            }
+        }
+        let mut shapes = 0u64;
+        let width = self
+            .content
+            .lines()
+            .map(|line| {
+                shapes += 1;
+                window
+                    .text_system()
+                    .shape_line(
+                        line.to_string().into(),
+                        font_size,
+                        &[TextRun {
+                            len: line.len(),
+                            font: font.clone(),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    )
+                    .width
+            })
+            .fold(px(0.), |width, next| width.max(next));
+        self.record_shapes(shapes);
+        *self.editor_width_memo.borrow_mut() = Some(EditorWidthMemo {
+            text: self.content.clone(),
+            font: font.clone(),
+            color,
+            font_size,
+            width,
+        });
+        width
     }
 
     pub(crate) fn selected_range(&self) -> Range<usize> {
@@ -391,7 +630,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.last_layout = None;
-        self.last_line_starts.clear();
+        self.last_line_starts = Rc::new(Vec::new());
         self.last_bounds = None;
         self.is_selecting = false;
         self.undo_stack.clear();
@@ -915,8 +1154,8 @@ struct TextElement {
 }
 
 struct PrepaintState {
-    lines: Vec<ShapedLine>,
-    line_starts: Vec<usize>,
+    lines: Rc<Vec<ShapedLine>>,
+    line_starts: Rc<Vec<usize>>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
     /// 去掉滚动平移的布局原点 bounds（origin − element_offset）。GPUI 0.2.2
@@ -947,13 +1186,15 @@ fn shape_visual_lines(
     font_size: Pixels,
     wrap_width: Option<Pixels>,
     window: &Window,
-) -> (Vec<ShapedLine>, Vec<usize>) {
+) -> (Vec<ShapedLine>, Vec<usize>, u64) {
     let mut lines = Vec::new();
     let mut starts = Vec::new();
+    let mut shapes = 0u64;
     for (start, end) in line_byte_ranges(text) {
         let mut boundaries = vec![start];
         if let Some(width) = wrap_width {
             let runs = runs_for_span(start, end, base, marked);
+            shapes += 1;
             let wrapped = window
                 .text_system()
                 .shape_text(
@@ -986,11 +1227,12 @@ fn shape_visual_lines(
         while index + 1 < boundaries.len() {
             let start = boundaries[index];
             let mut end = boundaries[index + 1];
-            let shape = |end| {
+            let mut shape = |line_end| {
+                shapes += 1;
                 window.text_system().shape_line(
-                    text[start..end].to_string().into(),
+                    text[start..line_end].to_string().into(),
                     font_size,
-                    &runs_for_span(start, end, base, marked),
+                    &runs_for_span(start, line_end, base, marked),
                     None,
                 )
             };
@@ -1025,7 +1267,32 @@ fn shape_visual_lines(
             index += 1;
         }
     }
-    (lines, starts)
+    (lines, starts, shapes)
+}
+
+/// 与 `Bounds::intersects` 的纵向条件一致：边相贴不算相交。
+fn vertically_intersects(top: Pixels, bottom: Pixels, mask: &gpui::Bounds<Pixels>) -> bool {
+    top < mask.bottom() && bottom > mask.top()
+}
+
+/// 均匀行高下的候选下标。两侧各多留一行，最终仍用纵向相交判定，避免浮点误差漏行。
+fn visible_line_span(
+    origin_y: Pixels,
+    line_height: Pixels,
+    len: usize,
+    mask: &gpui::Bounds<Pixels>,
+) -> Range<usize> {
+    if len == 0 || !(line_height > px(metrics::ZERO)) {
+        return 0..0;
+    }
+    let lh = f32::from(line_height);
+    let rel_top = f32::from(mask.top() - origin_y);
+    let rel_bottom = f32::from(mask.bottom() - origin_y);
+    let first = ((rel_top / lh).floor() as isize).saturating_sub(1).max(0) as usize;
+    let last = ((rel_bottom / lh).ceil() as isize).saturating_add(1).max(0) as usize;
+    let first = first.min(len);
+    let last = last.min(len).max(first);
+    first..last
 }
 
 fn line_index_for_offset(starts: &[usize], offset: usize) -> Option<(usize, usize)> {
@@ -1135,54 +1402,45 @@ impl Element for TextElement {
         style.align_self = Some(gpui::AlignSelf::FlexStart);
         style.size.width = relative(1.).into();
         // 只读字段和文件编辑器保留长行，通过横滚查看和选择。
-        let input = self.input.read(cx);
-        if (input.read_only || input.code_editor) && !input.secure {
-            let text_style = window.text_style();
-            let font_size = text_style.font_size.to_pixels(window.rem_size());
-            let width = input
-                .content
-                .lines()
-                .map(|line| {
-                    window
-                        .text_system()
-                        .shape_line(
-                            line.to_string().into(),
-                            font_size,
-                            &[TextRun {
-                                len: line.len(),
-                                font: text_style.font(),
-                                color: text_style.color,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            }],
-                            None,
-                        )
-                        .width
-                })
-                .fold(px(0.), |width, next| width.max(next));
-            style.min_size.width = (width + px(metrics::COMPOSER_TEXT_INSET)).into();
-            style.flex_shrink = 0.;
-        }
-        let display_text = input.display_text();
-        let wrap = input.wraps();
-        let min_height = input.min_height;
         let text_style = window.text_style();
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
         let base = text_style.to_run(0);
+        let entity = self.input.clone();
+        let (display_text, wrap, min_height) = {
+            let input = entity.read(cx);
+            if (input.read_only || input.code_editor) && !input.secure {
+                let font = text_style.font();
+                let width = input.cached_unwrapped_content_width(
+                    &font,
+                    text_style.color,
+                    font_size,
+                    window,
+                );
+                style.min_size.width = (width + px(metrics::COMPOSER_TEXT_INSET)).into();
+                style.flex_shrink = 0.;
+            }
+            (input.display_text(), input.wraps(), input.min_height)
+        };
         style.flex_shrink = 0.;
-        let layout = window.request_measured_layout(style, move |known, available, window, _cx| {
+        let layout = window.request_measured_layout(style, move |known, available, window, cx| {
             let width = known.width.or(match available.width {
                 gpui::AvailableSpace::Definite(width) => Some(width),
                 _ => None,
             });
-            let (lines, _) = shape_visual_lines(
-                &display_text,
+            let wrap_width = width.filter(|_| wrap);
+            // 测高不带 marked：组合下划线不改变行数口径，与 prepaint 分槽缓存。
+            let (lines, _) = entity.read(cx).cached_visual_lines(
+                ShapeKey::new(
+                    display_text.clone(),
+                    &base,
+                    None,
+                    font_size,
+                    line_height,
+                    wrap_width,
+                    wrap,
+                ),
                 &base,
-                None,
-                font_size,
-                width.filter(|_| wrap),
                 window,
             );
             let content_width = lines
@@ -1212,24 +1470,31 @@ impl Element for TextElement {
             origin: bounds.origin - self.input.read(cx).scroll.offset(),
             size: bounds.size,
         };
-        let input = self.input.read(cx);
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
         // SET-010 secure：布局/光标/选择一律在显示文本（掩码）空间进行，
         // 偏移经 grapheme 映射换算；content 明文不进任何布局产物。
-        let display_text = input.display_text();
-        let selected_range = input.to_display_offset(input.selected_range.start)
-            ..input.to_display_offset(input.selected_range.end);
-        let cursor = input.to_display_offset(input.cursor_offset());
-        let style = window.text_style();
-
-        let text_color = if input.content.is_empty() {
-            light().text.placeholder.into()
-        } else {
-            style.color
+        let (display_text, selected_range, cursor, text_color, marked, wraps) = {
+            let input = self.input.read(cx);
+            let text_color = if input.content.is_empty() {
+                light().text.placeholder.into()
+            } else {
+                style.color
+            };
+            let marked = input.marked_range.as_ref().map(|range| {
+                input.to_display_offset(range.start)..input.to_display_offset(range.end)
+            });
+            (
+                input.display_text(),
+                input.to_display_offset(input.selected_range.start)
+                    ..input.to_display_offset(input.selected_range.end),
+                input.to_display_offset(input.cursor_offset()),
+                text_color,
+                marked,
+                input.wraps(),
+            )
         };
-        let marked = input
-            .marked_range
-            .as_ref()
-            .map(|range| input.to_display_offset(range.start)..input.to_display_offset(range.end));
         let base = TextRun {
             len: 0,
             font: style.font(),
@@ -1238,14 +1503,17 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line_height = window.line_height();
-        let (lines, line_starts) = shape_visual_lines(
-            &display_text,
+        let (lines, line_starts) = self.input.read(cx).cached_visual_lines(
+            ShapeKey::new(
+                display_text.clone(),
+                &base,
+                marked,
+                font_size,
+                line_height,
+                wraps.then_some(bounds.size.width),
+                wraps,
+            ),
             &base,
-            marked.as_ref(),
-            font_size,
-            input.wraps().then_some(bounds.size.width),
             window,
         );
 
@@ -1315,34 +1583,50 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+        // content_mask 已与祖先裁剪相交，和 bounds 同为窗口坐标。
+        // Composer 与代码编辑器都在 TextInput 自身 overflow 上滚动（文件外层
+        // 只 track_scroll、不滚动）；prepaint 已把该 offset 加进 bounds.origin。
+        // 祖先若再滚动，mask 与 element offset 仍覆盖。只按纵向相交跳过绘制，
+        // 横向长行继续画，由 mask 裁字形。last_layout 仍写入全文。
+        let mask = window.content_mask().bounds;
         for quad in prepaint.selection.drain(..) {
-            window.paint_quad(quad);
+            if vertically_intersects(quad.bounds.top(), quad.bounds.bottom(), &mask) {
+                window.paint_quad(quad);
+            }
         }
         let line_height = window.line_height();
-        for (index, line) in prepaint.lines.iter().enumerate() {
-            let origin = point(
-                bounds.origin.x,
-                bounds.origin.y + line_height * index as f32,
-            );
-            line.paint(origin, line_height, window, cx).unwrap();
+        let mut painted = 0u64;
+        let visible = visible_line_span(bounds.origin.y, line_height, prepaint.lines.len(), &mask);
+        for index in visible {
+            let top = bounds.origin.y + line_height * index as f32;
+            if !vertically_intersects(top, top + line_height, &mask) {
+                continue;
+            }
+            prepaint.lines[index]
+                .paint(point(bounds.origin.x, top), line_height, window, cx)
+                .unwrap();
+            painted += 1;
         }
 
         if focus_handle.is_focused(window) {
             if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+                if vertically_intersects(cursor.bounds.top(), cursor.bounds.bottom(), &mask) {
+                    window.paint_quad(cursor);
+                }
             }
         }
 
         let scroll_pending = self.input.update(cx, |input, _cx| {
-            if input.last_line_starts != prepaint.line_starts
+            if input.last_line_starts.as_ref() != prepaint.line_starts.as_ref()
                 || input.last_line_height != line_height
             {
                 input.pending_caret_scroll = true;
             }
-            input.last_layout = Some(prepaint.lines.clone());
-            input.last_line_starts = prepaint.line_starts.clone();
+            input.last_layout = Some(Rc::clone(&prepaint.lines));
+            input.last_line_starts = Rc::clone(&prepaint.line_starts);
             input.last_bounds = Some(prepaint.content_bounds);
             input.last_line_height = line_height;
+            input.record_painted(painted);
             input.pending_caret_scroll
         });
         if scroll_pending {
@@ -2153,6 +2437,326 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         assert!(input.read_with(cx, |i, _| i.scroll.offset().x) < px(0.));
+    }
+
+    #[gpui::test]
+    fn undo_stack_drops_oldest_and_keeps_recent_edits(cx: &mut TestAppContext) {
+        let (input, cx) = mount_input(cx);
+        let limit = super::UNDO_STACK_LIMIT;
+        let extra = 5usize;
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                for i in 0..limit + extra {
+                    input.set_text(format!("rev-{i}"), cx);
+                }
+                assert_eq!(input.undo_len(), limit);
+                assert_eq!(input.text(), format!("rev-{}", limit + extra - 1));
+                for step in 1..=3 {
+                    input.undo(&super::Undo, window, cx);
+                    assert_eq!(input.text(), format!("rev-{}", limit + extra - 1 - step));
+                    assert_eq!(input.undo_len(), limit - step);
+                }
+                input.redo(&super::Redo, window, cx);
+                assert_eq!(input.text(), format!("rev-{}", limit + extra - 3));
+                assert_eq!(input.undo_len(), limit - 2);
+                while input.undo_len() > 0 {
+                    input.undo(&super::Undo, window, cx);
+                }
+                // 被丢掉的是更早的 rev-0..rev-{extra-2} 与最初空文本，不是最近一条。
+                assert_eq!(input.text(), format!("rev-{}", extra - 1));
+                assert_eq!(input.undo_len(), 0);
+                input.undo(&super::Undo, window, cx);
+                assert_eq!(input.text(), format!("rev-{}", extra - 1));
+                input.redo(&super::Redo, window, cx);
+                assert_eq!(input.text(), format!("rev-{extra}"));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn cursor_move_reuses_layout_until_text_or_font_size_changes(cx: &mut TestAppContext) {
+        let (input, cx) = mount_input(cx);
+        focus_input(&input, cx);
+        // 空内容走占位符。只移动光标不得再 shaping。
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let placeholder_calls = input.read_with(cx, |i, _| i.shape_calls());
+        assert!(placeholder_calls > 0);
+        input.update(cx, |input, cx| input.move_to(0, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            input.read_with(cx, |i, _| i.shape_calls()),
+            placeholder_calls
+        );
+
+        let text = "中文长草稿需要自然换行，所有内容都可以完整编辑。".repeat(20);
+        input.update(cx, |input, cx| input.reset_text(text.clone(), cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        input.update(cx, |input, cx| input.move_to(0, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let (starts, calls, hit_point) = input.read_with(cx, |input, _| {
+            let bounds = input.last_bounds.unwrap();
+            (
+                input.last_line_starts.clone(),
+                input.shape_calls(),
+                point(
+                    bounds.left() + px(8.),
+                    bounds.top() + input.scroll.offset().y + input.last_line_height * 0.5,
+                ),
+            )
+        });
+        assert!(starts.len() > 1, "软换行必须产生多条视觉行");
+        let hit = cx.update(|window, cx| {
+            input.update(cx, |input, _| {
+                input.index_for_mouse_position(hit_point, window)
+            })
+        });
+        assert!(hit < starts[1]);
+
+        input.update(cx, |input, cx| input.move_to(3, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let hit_after_move = cx.update(|window, cx| {
+            input.update(cx, |input, _| {
+                input.index_for_mouse_position(hit_point, window)
+            })
+        });
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.last_line_starts.as_ref(), starts.as_ref());
+            assert_eq!(input.shape_calls(), calls);
+            assert_eq!(input.selected_range(), 3..3);
+        });
+        assert_eq!(hit_after_move, hit);
+
+        input.update(cx, |input, cx| input.select_to(6, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let hit_after_select = cx.update(|window, cx| {
+            input.update(cx, |input, _| {
+                input.index_for_mouse_position(hit_point, window)
+            })
+        });
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.last_line_starts.as_ref(), starts.as_ref());
+            assert_eq!(input.shape_calls(), calls);
+            assert_eq!(input.selected_range(), 3..6);
+        });
+        assert_eq!(hit_after_select, hit);
+
+        // 125%（rem 20 / 16）。字号与行高进入备忘键，必须重排一次，之后再命中。
+        // 在同一次 update 里标脏：`cx.refresh()` 只登记 effect，要等下一次 update 才重绘。
+        cx.update(|window, _| {
+            window.set_rem_size(px(20.));
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let resized = input.read_with(cx, |input, _| input.shape_calls());
+        assert!(resized > calls, "字号变化必须重排");
+        input.update(cx, |input, cx| input.move_to(0, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let (resized_starts, resized_calls) = input.read_with(cx, |input, _| {
+            (input.last_line_starts.clone(), input.shape_calls())
+        });
+        assert_eq!(resized_calls, resized);
+
+        let edited = format!("改\n{text}");
+        input.update(cx, |input, cx| input.set_text(edited.clone(), cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert!(input.shape_calls() > resized_calls);
+            assert_ne!(input.last_line_starts.as_ref(), resized_starts.as_ref());
+            assert_eq!(
+                input
+                    .last_layout
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|line| line.text.as_ref())
+                    .collect::<String>(),
+                edited.replace('\n', "")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn code_editor_reuses_layout_and_paints_only_visible_lines(cx: &mut TestAppContext) {
+        let (input, cx) =
+            cx.add_window_view(|_, cx| TextInput::with_placeholder("", cx).code_editor());
+        cx.simulate_resize(PROBE_WINDOW);
+        let line_count = 300;
+        let text = (0..line_count)
+            .map(|i| format!("L{i:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        input.update(cx, |input, cx| input.reset_text(text, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let (starts, calls, painted_before, hit_point) = input.read_with(cx, |input, _| {
+            let bounds = input.last_bounds.unwrap();
+            (
+                input.last_line_starts.clone(),
+                input.shape_calls(),
+                input.lines_painted(),
+                point(
+                    bounds.left() + px(4.),
+                    bounds.top() + input.scroll.offset().y + input.last_line_height * 0.5,
+                ),
+            )
+        });
+        assert_eq!(starts.len(), line_count);
+        assert!(input.read_with(cx, |i, _| i.scroll.max_offset().height > px(0.)));
+        let hit = cx.update(|window, cx| {
+            input.update(cx, |input, _| {
+                input.index_for_mouse_position(hit_point, window)
+            })
+        });
+
+        input.update(cx, |input, cx| {
+            input.move_to(1, cx);
+            input.select_to(3, cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let hit_after = cx.update(|window, cx| {
+            input.update(cx, |input, _| {
+                input.index_for_mouse_position(hit_point, window)
+            })
+        });
+        let (painted_after, calls_after) = input.read_with(cx, |input, _| {
+            assert_eq!(input.last_line_starts.as_ref(), starts.as_ref());
+            assert_eq!(input.selected_range(), 1..3);
+            assert_eq!(input.last_layout.as_ref().unwrap().len(), line_count);
+            (input.lines_painted(), input.shape_calls())
+        });
+        assert_eq!(hit_after, hit);
+        assert_eq!(calls_after, calls, "移动光标与选区不得重新 shaping");
+        let painted = painted_after - painted_before;
+        assert!(painted > 0, "可见行必须绘制");
+        assert!(
+            painted < line_count as u64,
+            "视口外的行不得逐行 paint：painted={painted} lines={line_count}"
+        );
+
+        input.update(cx, |input, cx| input.set_text("only\n", cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert!(input.shape_calls() > calls_after);
+            assert_eq!(input.last_line_starts.len(), 2);
+            assert_ne!(input.last_line_starts.as_ref(), starts.as_ref());
+        });
+    }
+
+    #[gpui::test]
+    fn composer_paints_only_visible_lines_and_keeps_full_layout(cx: &mut TestAppContext) {
+        let (input, cx) = mount_input(cx);
+        let text = (0..160)
+            .map(|i| format!("cull-{i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        input.update(cx, |input, cx| input.reset_text(text, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let (lines, painted_before) = input.read_with(cx, |input, _| {
+            assert!(input.scroll.max_offset().height > px(0.));
+            (input.last_line_starts.len(), input.lines_painted())
+        });
+        assert!(lines >= 160);
+        input.update(cx, |input, cx| input.move_to(0, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let (painted, kept) = input.read_with(cx, |input, _| {
+            (
+                input.lines_painted() - painted_before,
+                input.last_line_starts.len(),
+            )
+        });
+        assert_eq!(kept, lines, "裁剪绘制不得缩短全文行边界");
+        assert!(painted > 0);
+        assert!(
+            painted < lines as u64,
+            "Composer 内部滚动后仍只绘制可见行：painted={painted} lines={lines}"
+        );
+    }
+
+    #[gpui::test]
+    fn unchanged_ime_composition_reuses_layout(cx: &mut TestAppContext) {
+        let (input, cx) = mount_input(cx);
+        focus_input(&input, cx);
+        input.update(cx, |input, cx| input.reset_text("已有", cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let (before_calls, before_undo) =
+            input.read_with(cx, |i, _| (i.shape_calls(), i.undo_len()));
+
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let (mid_calls, mid_starts, mid_text) = input.read_with(cx, |input, _| {
+            assert!(input.is_composing());
+            assert_eq!(input.undo_len(), before_undo, "组合中间态不得入撤销栈");
+            assert!(input.shape_calls() > before_calls);
+            (
+                input.shape_calls(),
+                input.last_line_starts.clone(),
+                input
+                    .last_layout
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|line| line.text.as_ref())
+                    .collect::<String>(),
+            )
+        });
+        assert_eq!(mid_text, "已有ni");
+
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert_eq!(
+                input.shape_calls(),
+                mid_calls,
+                "组合文本未变时测高与 prepaint 都应命中"
+            );
+            assert_eq!(input.last_line_starts.as_ref(), mid_starts.as_ref());
+            assert!(input.is_composing());
+        });
+
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "你", window, cx);
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.text(), "已有你");
+            assert!(!input.is_composing());
+            assert_eq!(input.undo_len(), before_undo + 1, "commit 恰好入栈一次");
+            assert!(input.shape_calls() > mid_calls);
+            let shown = input
+                .last_layout
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|line| line.text.as_ref())
+                .collect::<String>();
+            assert_eq!(shown, "已有你");
+        });
+        cx.dispatch_action(super::Undo);
+        cx.run_until_parked();
+        assert_eq!(input.read_with(cx, |i, _| i.text().to_string()), "已有");
     }
 }
 

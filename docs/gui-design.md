@@ -41,7 +41,7 @@ Composer 附件、模型用途、子代理、面板与 Settings 的交互见下�
 
 <a id="ui-1-工作台视觉更新2026-09-07"></a>
 
-2026-11-08 起默认使用中性浅色板：canvas `#fafafa`、panel `#f4f4f5`、menu / raised `#ffffff`、hover `#e9e9ed`；正文 `#1b1b1f`、次要文字 `#4b4b55`、辅助文字 `#5f5f6a`，主动作 / 焦点蓝 `#245cca`。原深色 palette 保留在 `theme.rs`，当前没有主题切换入口。普通结构通过留白与细分隔线组织；Composer 使用 16px 圆角与轻阴影，浮层保留 elevation。hover / pressed / focus 即时；Switch 切换 120ms ease-out；Inspector 开合 180ms；流式 caret 为静态 2×14 条，不循环闪动。
+2026-11-08 起默认使用中性浅色板：canvas `#fafafa`、panel `#f4f4f5`、menu / raised `#ffffff`、hover `#e9e9ed`；正文 `#1b1b1f`、次要文字 `#4b4b55`、辅助文字 `#5f5f6a`，主动作 / 焦点蓝 `#245cca`。原深色 palette 保留在 `theme.rs`，当前没有主题切换入口。普通结构通过留白与细分隔线组织；Composer 使用 16px 圆角与轻阴影，浮层保留 elevation。hover / pressed / focus 即时；Switch 切换 120ms ease-out；Inspector 开合 180ms；流式 caret 为静态 2×14 条，不循环闪动；流式正文末块是代码围栏时，caret 落在最后一行代码末尾（表格末块不画）。
 
 | 项目 | 当前有效值 |
 | --- | --- |
@@ -61,7 +61,7 @@ Composer 附件、模型用途、子代理、面板与 Settings 的交互见下�
 
 字体沿用 GPUI 系统字体与中文 fallback，代码沿用 Menlo；字号继续通过 rem 随 100% / 125% / 150% 变化。
 
-UI-01：`Label::line_height` 供说明和分区标题明确行高；普通单行 Label / Button 保留 6px leading。MenuRow 最小高仍为 34px，禁用文字改用可读的 `text.disabled`；Switch 区分禁用轨道 / 滑块并补 pressed 反馈，已有鼠标 / Enter / Space / AX 分派入口保留。`Icon` 已提供 Plan 清单、Goal 目标、Recording 录制、Drawing 画笔、Video 摄像、Computer 显示器与 Browser 窗口七项 SVG；页面在所属批次接入。任务行、菜单动作与 AX 的业务 gate 不变。
+UI-01：`Label::line_height` 供说明和分区标题明确行高；普通单行 Label / Button 保留 6px leading。MenuRow 最小高仍为 34px，禁用文字改用可读的 `text.disabled`；键盘高亮行（含同时已选中的行）使用 `surface.hover`，仅选中的行为 raised + 勾，模型 / 强度 / 添加 / @ 引用等自绘菜单行同色（2026-12-13，此前高亮与菜单底同为白色，无法分辨）；Switch 区分禁用轨道 / 滑块并补 pressed 反馈，已有鼠标 / Enter / Space / AX 分派入口保留。`Icon` 已提供 Plan 清单、Goal 目标、Recording 录制、Drawing 画笔、Video 摄像、Computer 显示器与 Browser 窗口七项 SVG；页面在所属批次接入。任务行、菜单动作与 AX 的业务 gate 不变。
 
 UI-01 状态：14 项定向回归与正式 build 通过；新产物已抽查默认 / 1080×720·150% 与原生字号切换 / 焦点，用户人工待验。Changes / Resources 刷新在 UI-01 尚未覆盖的 AX 估算框与键盘 handler，已由 UI-05 接续改为实测布局和同源激活；日志、截图与实施对话见 [方案 §9](plan/ui-2026-10-22.md#9-进度记录)。
 
@@ -91,7 +91,7 @@ UI-02：TaskRail 筛选与底部重试为 14/20px，时间、计数和连接辅�
 
 <a id="ui-2-会话行更新2026-09-07"></a>
 
-**保留的 TaskRail 行合同**（2026-10-02 左侧栏优化）：默认按项目分组，保留时间分组切换。顶部筛选为无描边 Ghost 文字行，标题 / 筛选间距 4px、列表上方间距 8px。三档字号的项目 / 任务行均为 36px，8px 圆角，14px 标题、12px 时间；项目头用文件夹图标、名称和折叠箭头，项目块间距 12px。任务标题缩进 24px，与项目名称对齐，状态点位于缩进内；跳过项目头的空闲任务不缩进。时间使用 48px 覆盖槽，两个 32px 动作使用 64px 覆盖槽，均带与行底同色的渐隐，不参与标题 flex 布局。悬停预览完整标题、项目及相对更新时间；AX 发布完整标题并将可见标题框裁到覆盖槽前。选中 / 悬停 / 焦点底色拉满侧栏内容宽，盖住时间槽与改名 / 归档；项目头「+」收进同一高亮行，点击仍只建任务、不折叠。同一项目（含 Unassigned）最多一条未开始任务（`session_tree.branches[].head_sequence` 全为 0）；再点新建跳到该条并钉在该项目组顶，已开始任务即使 `updated_at_ms` 更新也排在它下面。状态点只在 Needs input / Running / Blocked 时出现，空闲不画点、不另占状态点槽，未读只用字重；日期桶头 24px；桶内单一 Unassigned / 当前筛选项目不重复项目头；标题截断右侧渐隐。当前、悬停、键盘聚焦行露出改名 / 归档且不挤动标题；行操作不误开任务。改名 Enter 提交、Esc 取消，空白不提交。分组与项目范围正交，全局新建在 All projects 下创建无项目任务，项目头新建绑定该项目。
+**保留的 TaskRail 行合同**（2026-10-02 左侧栏优化）：默认按项目分组，保留时间分组切换。顶部筛选为无描边 Ghost 文字行，标题 / 筛选间距 4px、列表上方间距 8px。三档字号的项目 / 任务行均为 36px，8px 圆角，14px 标题、12px 时间；项目头用文件夹图标、名称和折叠箭头，项目块间距 12px。任务标题缩进 24px，与项目名称对齐，状态点位于缩进内；跳过项目头的空闲任务不缩进。时间使用 48px 覆盖槽，两个 32px 动作使用 64px 覆盖槽，均带与行底同色的渐隐，不参与标题 flex 布局。悬停预览完整标题、项目及相对更新时间；AX 发布完整标题并将可见标题框裁到覆盖槽前。选中 / 悬停 / 焦点底色拉满侧栏内容宽，盖住时间槽与改名 / 归档；项目头「+」收进同一高亮行，点击仍只建任务、不折叠。同一项目（含 Unassigned）最多一条未开始任务（`session_tree.branches[].head_sequence` 全为 0）；再点新建跳到该条并钉在该项目组顶，已开始任务即使 `updated_at_ms` 更新也排在它下面。状态点只在 Needs input / Running / Blocked 时出现，空闲不画点、不另占状态点槽，未读只用字重；日期桶头 24px（会话列表溢出滚动时同样保持，不随 flex 收缩）；桶内单一 Unassigned / 当前筛选项目不重复项目头；标题截断右侧渐隐。当前、悬停、键盘聚焦行露出改名 / 归档且不挤动标题；行操作不误开任务。改名 Enter 提交、Esc 取消，空白不提交。分组与项目范围正交，全局新建在 All projects 下创建无项目任务，项目头新建绑定该项目。
 
 长任务标题在鼠标悬停或任务行 / 行操作取得键盘焦点时使用走马灯，实际溢出才启动：开头停留 0.8 秒，40px/s 匀速左移，完整末尾停留 1.2 秒后循环；末尾避开动作渐隐区，左侧裁剪保护状态点。短标题、仅业务选中和改名编辑态保持静止，离开悬停及焦点立即复位。完整标题 tooltip 与 AX 语义保留。
 

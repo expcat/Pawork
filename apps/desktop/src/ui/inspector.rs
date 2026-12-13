@@ -18,7 +18,7 @@ use crate::ui::theme::{font, light, metrics};
 
 use super::{terminal_can_close, terminal_can_operate, AppView, MenuKind};
 
-pub(crate) use super::terminal_view::{render_terminal_lines, terminal_text_size};
+pub(crate) use super::terminal_view::terminal_text_size;
 
 pub(crate) const PANEL_TAB_WIDTH: f32 = 144.0;
 
@@ -748,23 +748,65 @@ impl AppView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let terminal = self.projection.terminal.clone();
+        self.terminal_screen_cache
+            .sync(&self.projection.terminal, window);
         let notice = self.terminal_notice_text();
-        let screen = super::terminal_view::terminal_screen(
-            &terminal.output,
-            terminal.columns,
-            terminal.rows,
-            window,
-        );
         let input = self.terminal_input.clone();
         let focus = input.read(cx).focus_handle(cx);
         let preedit = input.read(cx).preedit().to_owned();
-        let caret =
-            terminal_can_operate(&self.projection.connection, &terminal) && screen.cursor_visible;
-        let lines = render_terminal_lines(&screen, &preedit, caret);
-        let (cursor_row, cursor_col) = screen.cursor();
+        let preedit_chars = preedit.chars().count();
+        let caret = terminal_can_operate(&self.projection.connection, &self.projection.terminal)
+            && self.terminal_screen_cache.cursor_visible();
+        let (cursor_row, cursor_col) = self.terminal_screen_cache.cursor();
         let scale = f32::from(window.rem_size()) / font::BASE_REM_PIXELS;
         let scroll = self.terminal_scroll.handle().clone();
+        let line_height_px = super::terminal_view::TERMINAL_LINE_HEIGHT * scale;
+        // 提示块高度不固定，不能用行高占位换算可见行，否则滚动位置对不上。
+        let viewport_height_px = if notice.is_some() || self.terminal_screen_cache.force_all_lines()
+        {
+            0.0
+        } else {
+            f32::from(self.terminal_scroll.handle().bounds().size.height)
+        };
+        let segments = super::terminal_view::terminal_row_segments(
+            self.terminal_screen_cache.line_count(),
+            line_height_px,
+            pawork_terminal::TERMINAL_OUTPUT_PAD_Y * scale,
+            viewport_height_px,
+            f32::from(self.terminal_scroll.handle().offset().y),
+            self.terminal_scroll.is_following(),
+        );
+        #[cfg(test)]
+        self.terminal_screen_cache.note_rendered(&segments);
+        let mut row_elements = Vec::new();
+        for segment in segments {
+            match segment {
+                super::terminal_view::TerminalRowSegment::Gap { height_px } => {
+                    row_elements.push(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .h(px(height_px))
+                            .into_any_element(),
+                    );
+                }
+                super::terminal_view::TerminalRowSegment::Lines { start, end } => {
+                    for row in start..end {
+                        row_elements.push(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .w_full()
+                                .flex_none()
+                                .h(px(line_height_px))
+                                .whitespace_nowrap()
+                                .child(self.terminal_screen_cache.styled_row(row, &preedit, caret))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+        }
         div().flex().flex_col().flex_1().min_h_0().child(
             div()
                 .id("terminal-output-area")
@@ -807,7 +849,7 @@ impl AppView {
                                     + scroll.offset()
                                     + gpui::point(
                                         px((8.0
-                                            + (cursor_col + preedit.chars().count()) as f32
+                                            + (cursor_col + preedit_chars) as f32
                                                 * pawork_terminal::TERMINAL_CELL_WIDTH)
                                             * scale),
                                         px((4.0
@@ -857,16 +899,7 @@ impl AppView {
                         .when(notice.is_some(), |area| {
                             area.child(self.terminal_notice_element(cx))
                         })
-                        .children(lines.into_iter().map(|(_, styled)| {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .w_full()
-                                .flex_none()
-                                .h(px(super::terminal_view::TERMINAL_LINE_HEIGHT * scale))
-                                .whitespace_nowrap()
-                                .child(styled)
-                        })),
+                        .children(row_elements),
                 )
                 .when(!self.terminal_scroll.is_following(), |area| {
                     area.child(BackToBottom::new(

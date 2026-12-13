@@ -14,6 +14,59 @@ use super::{
     INSPECTOR_TAB_INDEX,
 };
 
+/// 单次前台 `update` 最多应用的事件条数。
+///
+/// 流式输出每秒几十到上百条。每条单独 `update` 都会在结束时 flush effects；
+/// 一批只 flush 一次（同一次 update 里多次 `cx.notify()` 按实体合并）。
+/// 64 把单次前台占用限制住：积压超过一批时先让出，显示与输入才有机会运行。
+const EVENT_BATCH_LIMIT: usize = 64;
+
+struct EventBatch<T> {
+    events: Vec<T>,
+    /// 本批因为达到 `limit` 停下，且返回时通道里还有未取事件。
+    more_queued: bool,
+    /// `try_recv` 已看到通道空且关闭。刚好取满时保持 false：
+    /// `is_empty` 与 `is_closed` 之间发送端仍可能放入最后一条，
+    /// 调用方必须再 `recv` 一次，不能据此把通道里的事件丢掉。
+    closed: bool,
+}
+
+/// 从已经 `recv` 到的首条开始，把通道里已经排队的事件按到达顺序收成一批。
+/// 达到 `limit` 即停，其余留在通道里。`limit` 小于 1 时按 1 处理，避免丢掉首条。
+fn drain_queued_events<T>(
+    first: T,
+    receiver: &smol::channel::Receiver<T>,
+    limit: usize,
+) -> EventBatch<T> {
+    let limit = limit.max(1);
+    let mut events = Vec::with_capacity(limit);
+    events.push(first);
+    while events.len() < limit {
+        match receiver.try_recv() {
+            Ok(event) => events.push(event),
+            Err(smol::channel::TryRecvError::Empty) => {
+                return EventBatch {
+                    events,
+                    more_queued: false,
+                    closed: false,
+                };
+            }
+            Err(smol::channel::TryRecvError::Closed) => {
+                return EventBatch {
+                    events,
+                    more_queued: false,
+                    closed: true,
+                };
+            }
+        }
+    }
+    EventBatch {
+        events,
+        more_queued: !receiver.is_empty(),
+        closed: false,
+    }
+}
+
 impl AppView {
     pub(super) fn on_connected(
         &mut self,
@@ -120,14 +173,35 @@ impl AppView {
         events: smol::channel::Receiver<ControllerEvent>,
         cx: &mut Context<Self>,
     ) {
+        // 丢弃即取消上一连接的消费任务。`on_connected` 不会从
+        // `handle_controller_event` 重入；让出时若本任务已被新连接替换，
+        // gpui 在 future 挂起处丢弃 Task 即取消它，不会再读旧通道。
         self.event_task = None;
         let task = cx.spawn(async move |this, cx| {
-            while let Ok(event) = events.recv().await {
+            while let Ok(first) = events.recv().await {
+                let batch = drain_queued_events(first, &events, EVENT_BATCH_LIMIT);
+                let closed = batch.closed;
+                let hit_limit = batch.events.len() == EVENT_BATCH_LIMIT;
+                // 处理这批时通道里可能又进来事件；让出条件要同时看取批快照。
+                let more_queued = batch.more_queued;
                 if this
-                    .update(cx, |view, cx| view.handle_controller_event(event, cx))
+                    .update(cx, |view, cx| {
+                        for event in batch.events {
+                            view.handle_controller_event(event, cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
+                }
+                if closed {
+                    break;
+                }
+                // 一批已顶满且通道里仍有事件才让出。`more_queued` 是取批时的
+                // 快照；`is_empty` 再看处理期间新进入的事件。不绑
+                // `on_next_frame`：窗口被遮挡时显示链路会停，事件仍必须继续消费。
+                if hit_limit && (more_queued || !events.is_empty()) {
+                    smol::future::yield_now().await;
                 }
             }
         });
@@ -1325,5 +1399,106 @@ impl AppView {
         }
         self.arm_run_clock(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_queued_events;
+
+    /// 按 `consume_events` 的节奏取批：先拿一条，再排空已排队的，
+    /// 关闭后用下一次 `try_recv` 接着取。用来和逐条 `try_recv` 对照。
+    fn batched(values: &[u32], limit: usize) -> Vec<u32> {
+        let (sender, receiver) = smol::channel::bounded(values.len().max(1));
+        for value in values {
+            sender.try_send(*value).expect("enqueue");
+        }
+        drop(sender);
+        let mut got = Vec::new();
+        let mut next = match receiver.try_recv() {
+            Ok(value) => Some(value),
+            Err(smol::channel::TryRecvError::Closed) => None,
+            Err(smol::channel::TryRecvError::Empty) => panic!("empty channel still open"),
+        };
+        while let Some(first) = next.take() {
+            let batch = drain_queued_events(first, &receiver, limit);
+            assert!(batch.events.len() <= limit.max(1));
+            if batch.events.len() == limit.max(1) {
+                assert_eq!(batch.more_queued, !receiver.is_empty());
+                assert!(!batch.closed);
+            }
+            got.extend(batch.events);
+            if batch.closed {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(smol::channel::TryRecvError::Closed)
+                ));
+                break;
+            }
+            next = match receiver.try_recv() {
+                Ok(value) => Some(value),
+                Err(smol::channel::TryRecvError::Closed) => None,
+                Err(smol::channel::TryRecvError::Empty) => panic!("sender still open"),
+            };
+        }
+        got
+    }
+
+    #[test]
+    fn drain_queued_events_stops_at_limit_and_leaves_the_rest() {
+        let (sender, receiver) = smol::channel::bounded(8);
+        for value in 0..5u32 {
+            sender.try_send(value).expect("enqueue");
+        }
+        let first = receiver.try_recv().expect("first queued event");
+        let batch = drain_queued_events(first, &receiver, 3);
+        assert_eq!(batch.events, vec![0, 1, 2]);
+        assert!(batch.more_queued);
+        assert!(!batch.closed);
+        assert_eq!(receiver.try_recv().expect("still queued"), 3);
+        assert_eq!(receiver.try_recv().expect("still queued"), 4);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(smol::channel::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn drain_queued_events_preserves_arrival_order() {
+        let values: Vec<u32> = (0..10).collect();
+        let (sender, receiver) = smol::channel::bounded(values.len());
+        for value in &values {
+            sender.try_send(*value).expect("enqueue");
+        }
+        drop(sender);
+        let mut one_by_one = Vec::new();
+        while let Ok(value) = receiver.try_recv() {
+            one_by_one.push(value);
+        }
+        assert_eq!(one_by_one, values);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(smol::channel::TryRecvError::Closed)
+        ));
+        assert_eq!(batched(&values, 1), values);
+        assert_eq!(batched(&values, 4), values);
+        assert_eq!(batched(&values, values.len()), values);
+    }
+
+    #[test]
+    fn drain_queued_events_ends_when_channel_closes() {
+        let (sender, receiver) = smol::channel::bounded(4);
+        sender.try_send(1u32).expect("enqueue");
+        sender.try_send(2).expect("enqueue");
+        drop(sender);
+        let first = receiver.try_recv().expect("first queued event");
+        let batch = drain_queued_events(first, &receiver, 64);
+        assert_eq!(batch.events, vec![1, 2]);
+        assert!(!batch.more_queued);
+        assert!(batch.closed);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(smol::channel::TryRecvError::Closed)
+        ));
     }
 }

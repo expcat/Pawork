@@ -877,22 +877,17 @@ impl AppView {
         // 脱钩且内容溢出时才浮出回底；无滚动条不画。
         let navigation = self.navigation_panel(window, cx);
         let back_to_bottom_focus = self.timeline_back_to_bottom_focus.clone();
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            // 高度链（P0 同族）：列内视口高度是约束，空态欢迎页 / 列表
-            // 的最小内容高不得把 Composer 挤出视口（150% 字号 + 长草稿
-            // 实测会溢出 workspace 底边）。
-            .min_h_0()
-            .when(offline && !empty_hint_visible, |area| {
-                area.child(self.connection_notice_element(cx))
-            })
-            .when_some(navigation, |area, panel| area.child(panel))
-            .child(content)
-            .when(show_back_to_bottom, |area| {
-                area.child(BackToBottom::new(
+        // 句柄放在 settings_element_layouts。Settings 与工作台互斥渲染，
+        // 该表的 retain 只在 Settings 页跑，不会在按钮仍可见时清掉这个 id。
+        // 本帧不画按钮时立刻删除，避免 AX 读到上一帧的矩形。
+        let back_to_bottom = if show_back_to_bottom {
+            let layout = self
+                .settings_element_layouts
+                .entry("timeline-back-to-bottom".to_string())
+                .or_default()
+                .clone();
+            Some(
+                BackToBottom::new(
                     Button::new("timeline-back-to-bottom")
                         .variant(ButtonVariant::Raised)
                         .child(
@@ -917,8 +912,29 @@ impl AppView {
                             cx.notify();
                             cx.stop_propagation();
                         })),
-                ))
+                )
+                .track_bounds(&layout),
+            )
+        } else {
+            self.settings_element_layouts
+                .remove("timeline-back-to-bottom");
+            None
+        };
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            // 高度链（P0 同族）：列内视口高度是约束，空态欢迎页 / 列表
+            // 的最小内容高不得把 Composer 挤出视口（150% 字号 + 长草稿
+            // 实测会溢出 workspace 底边）。
+            .min_h_0()
+            .when(offline && !empty_hint_visible, |area| {
+                area.child(self.connection_notice_element(cx))
             })
+            .when_some(navigation, |area, panel| area.child(panel))
+            .child(content)
+            .when_some(back_to_bottom, |area, button| area.child(button))
     }
 
     /// 无任务首页才显示「从侧栏选择或新建」提示；空任务不再重复 Composer placeholder。

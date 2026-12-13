@@ -82,18 +82,37 @@ impl FollowScroll {
 #[derive(IntoElement)]
 pub struct BackToBottom {
     child: AnyElement,
+    /// 绝对定位容器自身的实测外框。`None` 时不跟踪，几何与未传句柄时相同。
+    bounds: Option<ScrollHandle>,
 }
 
 impl BackToBottom {
     pub fn new(child: impl IntoElement) -> Self {
         Self {
             child: child.into_any_element(),
+            bounds: None,
         }
+    }
+
+    /// 记录容器实测外框。不调用时布局与 `new` 相同，终端与子代理不受影响。
+    /// 句柄挂在已有的绝对定位容器上，避免再包一层把按钮撑成列宽。
+    pub fn track_bounds(mut self, bounds: &ScrollHandle) -> Self {
+        self.bounds = Some(bounds.clone());
+        self
     }
 }
 
 impl RenderOnce for BackToBottom {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        div().absolute().bottom_2().right_2().child(self.child)
+        let container = div().absolute().bottom_2().right_2();
+        // track_scroll 只在带 id 的元素上可用；不跟踪时保持无 id 的原结构。
+        match self.bounds {
+            Some(bounds) => container
+                .id("back-to-bottom-bounds")
+                .track_scroll(&bounds)
+                .child(self.child)
+                .into_any_element(),
+            None => container.child(self.child).into_any_element(),
+        }
     }
 }

@@ -164,6 +164,31 @@ pub(super) enum DiffFetch {
     Failed(String),
 }
 
+/// 渲染用的一行。与 `DiffFetch::Ready` 里需要画行的回执同时写入，文本用
+/// `SharedString`，之后每帧只增加引用计数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffRowModel {
+    rows: Vec<DiffRow>,
+    /// 与 `diff_longest_line` 同一口径，供内容列宽度使用。
+    longest_chars: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffRowKind {
+    HunkHeader,
+    Addition,
+    Deletion,
+    Context,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffRow {
+    kind: DiffRowKind,
+    left: Option<u32>,
+    right: Option<u32>,
+    text: SharedString,
+}
+
 /// Changes 面状态（含滚动句柄；Files / Summary 共用 list_scroll，
 /// DiffView 独立，页签切换不丢滚动位置）。
 pub(super) struct ChangesPanelState {
@@ -176,6 +201,8 @@ pub(super) struct ChangesPanelState {
     pub git: Option<GitDiffInfo>,
     pub selected: Option<String>,
     pub diff: DiffFetch,
+    /// 仅当 `diff` 是带 hunk 的 Ready 时为 Some，并与那份回执同时失效。
+    diff_rows: Option<DiffRowModel>,
     /// 断线/重连期间保留最后一次成功数据，但必须显式标成 stale；epoch 同时
     /// 失效，旧响应不能在新连接上把 stale 静默抹掉。
     pub stale_reason: Option<String>,
@@ -196,6 +223,7 @@ impl Default for ChangesPanelState {
             git: None,
             selected: None,
             diff: DiffFetch::Idle,
+            diff_rows: None,
             stale_reason: None,
             list_scroll: ScrollHandle::new(),
             diff_scroll: ScrollHandle::new(),
@@ -237,7 +265,7 @@ impl ChangesPanelState {
             };
         }
         if self.diff == DiffFetch::Fetching {
-            self.diff = DiffFetch::Failed(reason.into());
+            self.set_diff(DiffFetch::Failed(reason.into()));
         }
         self.stale_reason = Some(reason.into());
     }
@@ -258,7 +286,7 @@ impl ChangesPanelState {
             .any(|file| Some(&file.path) == self.selected.as_ref())
         {
             self.selected = None;
-            self.diff = DiffFetch::Idle;
+            self.set_diff(DiffFetch::Idle);
             self.diff_scroll = ScrollHandle::new();
         }
         self.session_id = session_id;
@@ -273,14 +301,14 @@ impl ChangesPanelState {
     pub(super) fn begin_diff_fetch(&mut self, path: &str) -> u64 {
         self.selected = Some(path.to_string());
         self.diff_epoch += 1;
-        self.diff = DiffFetch::Fetching;
+        self.set_diff(DiffFetch::Fetching);
         self.diff_scroll = ScrollHandle::new();
         self.diff_epoch
     }
 
     pub(super) fn mark_diff_failed(&mut self, reason: &str) {
         if self.selected.is_some() {
-            self.diff = DiffFetch::Failed(reason.into());
+            self.set_diff(DiffFetch::Failed(reason.into()));
         }
     }
 
@@ -313,14 +341,25 @@ impl ChangesPanelState {
         if session_id.is_some() && session_id != self.session_id
             || file.is_some() && session_id != self.session_id
         {
-            self.diff = DiffFetch::Failed("diff scope changed; refresh Changes".into());
+            self.set_diff(DiffFetch::Failed(
+                "diff scope changed; refresh Changes".into(),
+            ));
             return true;
         }
-        self.diff = match file {
+        self.set_diff(match file {
             Some(file) => DiffFetch::Ready(file),
             None => DiffFetch::Failed("file is no longer part of the diff".into()),
-        };
+        });
         true
+    }
+
+    /// 写入 diff 的唯一入口：行模型与 diff 同时换掉，避免渲染读到上一份回执。
+    fn set_diff(&mut self, diff: DiffFetch) {
+        self.diff_rows = match &diff {
+            DiffFetch::Ready(file) => diff_row_model(file),
+            _ => None,
+        };
+        self.diff = diff;
     }
 
     /// 会话切换：清空旧会话数据（新清单由随后的刷新拉取）。
@@ -332,7 +371,7 @@ impl ChangesPanelState {
         self.files.clear();
         self.git = None;
         self.selected = None;
-        self.diff = DiffFetch::Idle;
+        self.set_diff(DiffFetch::Idle);
         self.diff_scroll = ScrollHandle::new();
         self.stale_reason = None;
     }
@@ -346,13 +385,10 @@ impl ChangesPanelState {
 
     /// 按渲染列宽度估算是否会超出 440px Inspector。未布局时 max_offset 仍为 0。
     pub(super) fn diff_needs_horizontal_browse_at(&self, rem_px: f32) -> bool {
-        let DiffFetch::Ready(file) = &self.diff else {
+        let Some(model) = &self.diff_rows else {
             return false;
         };
-        if file.binary || file.hunks.is_empty() {
-            return false;
-        }
-        let content_width = (diff_longest_line(file) as f32 + 12.0) * font::BASE.0 * rem_px;
+        let content_width = (model.longest_chars as f32 + 12.0) * font::BASE.0 * rem_px;
         content_width > metrics::INSPECTOR_WIDTH
     }
 
@@ -586,7 +622,9 @@ impl AppView {
                 )
             })
             .child(match tab {
-                ChangesTab::Files => self.changes_files_element(cx).into_any_element(),
+                ChangesTab::Files => self
+                    .changes_files_element(window.rem_size(), cx)
+                    .into_any_element(),
                 ChangesTab::Summary => self.changes_summary_element().into_any_element(),
             })
     }
@@ -600,7 +638,11 @@ impl AppView {
         .map(str::to_string)
     }
 
-    fn changes_files_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn changes_files_element(
+        &self,
+        rem_size: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let body = match &self.changes.fetch {
             _ if self.inspector_workspace_id().is_none() => {
                 changes_placeholder("changes.no_workspace").into_any_element()
@@ -623,14 +665,19 @@ impl AppView {
                     );
                     changes_placeholder(key).into_any_element()
                 } else {
-                    self.changes_file_list_element(cx).into_any_element()
+                    self.changes_file_list_element(rem_size, cx)
+                        .into_any_element()
                 }
             }
         };
         div().flex().flex_col().flex_1().min_h_0().child(body)
     }
 
-    fn changes_file_list_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn changes_file_list_element(
+        &self,
+        rem_size: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut list = div()
             .id("changes-file-list")
             .flex()
@@ -712,12 +759,16 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .child(list)
-            .child(self.diff_view_element(cx))
+            .child(self.diff_view_element(rem_size, cx))
     }
 
     /// DiffView：hunk 头 raised 底 + secondary 字；行级语义着色（§8.5），
     /// 等宽字体、长行横向滚动。
-    fn diff_view_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn diff_view_element(
+        &self,
+        rem_size: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         match &self.changes.diff {
             DiffFetch::Idle => changes_placeholder("changes.diff_select_file").into_any_element(),
             DiffFetch::Fetching => changes_placeholder("changes.diff_loading").into_any_element(),
@@ -726,6 +777,12 @@ impl AppView {
                     .into_any_element()
             }
             DiffFetch::Ready(file) => {
+                let path = file.path.clone();
+                let status = file.status.clone();
+                let additions = file.additions;
+                let deletions = file.deletions;
+                let binary = file.binary;
+                let empty_hunks = file.hunks.is_empty();
                 let header = div()
                     .w_full()
                     .min_h(px(metrics::DIFF_HEADER_HEIGHT))
@@ -744,40 +801,28 @@ impl AppView {
                             .min_w_0()
                             .truncate()
                             .text_color(light().text.primary)
-                            .child(file.path.clone()),
+                            .child(path),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_color(light().text.secondary)
-                            .child(file.status.clone()),
+                            .child(status),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_color(light().semantic.success_fg)
-                            .child(format!("+{}", file.additions)),
+                            .child(format!("+{additions}")),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_color(light().semantic.danger_text)
-                            .child(format!("−{}", file.deletions)),
+                            .child(format!("−{deletions}")),
                     );
-                let mut body = div()
-                    .id("diff-view")
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .flex_1()
-                    .min_h_0()
-                    .track_scroll(&self.changes.diff_scroll)
-                    .overflow_y_scroll()
-                    .overflow_x_scroll()
-                    .font_family(font::MONO)
-                    .text_size(font::BASE)
-                    .line_height(font::DESCRIPTION_LINE_HEIGHT);
-                if file.binary {
+                let mut body = diff_scroll_frame(&self.changes.diff_scroll);
+                if binary {
                     body = body.child(
                         div()
                             .px_2()
@@ -785,7 +830,7 @@ impl AppView {
                             .text_color(light().text.secondary)
                             .child(t("changes.diff_binary")),
                     );
-                } else if file.hunks.is_empty() {
+                } else if empty_hunks {
                     body = body.child(
                         div()
                             .px_2()
@@ -793,82 +838,12 @@ impl AppView {
                             .text_color(light().text.secondary)
                             .child(t("changes.diff_no_hunks")),
                     );
-                } else {
-                    // GPUI 的 ScrollHandle 只以直接 child bounds 计算 content
-                    // width；nowrap 文字的 paint overflow 不会扩大它。给单一
-                    // 内容列一个按最长行估算的明确宽度（1em/字符保守覆盖
-                    // CJK），短内容仍由 min_w_full 铺满 Inspector。
-                    let longest_line = diff_longest_line(file);
-                    let mut content = div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .min_w_full()
-                        .w(gpui::Rems((longest_line as f32 + 12.0) * font::BASE.0));
-                    for hunk in &file.hunks {
-                        let numbers = diff_hunk_line_numbers(&hunk.header, &hunk.lines);
-                        content = content.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .bg(light().surface.raised)
-                                .text_color(light().text.secondary)
-                                .child(diff_number_gutter(None, light().surface.raised))
-                                .child(diff_number_gutter(None, light().surface.raised))
-                                .child(
-                                    div()
-                                        .w(px(metrics::DIFF_SIGN_WIDTH))
-                                        .flex_none()
-                                        .bg(light().surface.raised),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .px_2()
-                                        .py_1()
-                                        .whitespace_nowrap()
-                                        .child(hunk.header.clone()),
-                                ),
-                        );
-                        for (line, nums) in hunk.lines.iter().zip(numbers) {
-                            let (prefix, row_bg) = match line.kind {
-                                DiffLineKind::Addition => ('+', light().diff.addition_bg),
-                                DiffLineKind::Deletion => ('-', light().diff.deletion_bg),
-                                DiffLineKind::Context => (' ', light().bg.panel),
-                            };
-                            content = content.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .bg(row_bg)
-                                    .child(diff_number_gutter(nums.left, row_bg))
-                                    .child(diff_number_gutter(nums.right, row_bg))
-                                    .child(
-                                        div()
-                                            .w(px(metrics::DIFF_SIGN_WIDTH))
-                                            .flex_none()
-                                            .flex()
-                                            .justify_center()
-                                            .py_1()
-                                            .bg(row_bg)
-                                            .text_color(light().diff.gutter_fg)
-                                            .child(prefix.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .px_2()
-                                            .py_1()
-                                            .text_color(light().text.primary)
-                                            .whitespace_nowrap()
-                                            .child(line.text.clone()),
-                                    ),
-                            );
-                        }
-                    }
-                    body = body.child(content);
+                } else if let Some(model) = self.changes.diff_rows.as_ref() {
+                    body = body.child(diff_virtual_column(
+                        model,
+                        &self.changes.diff_scroll,
+                        rem_size,
+                    ));
                 }
                 div()
                     .flex()
@@ -1323,6 +1298,20 @@ fn session_mismatch<'a>(data: Option<&'a str>, active: Option<&str>) -> Option<&
 }
 
 const DIFF_HORIZONTAL_STEP: f32 = 120.0;
+/// `py_1` 的 rem。行盒 = 行高 token + 上下各这一档。
+const DIFF_ROW_PAD_REMS: f32 = 0.25;
+/// 视口上下各多建的行，盖住滚动后一帧的边界。
+const DIFF_ROW_OVERSCAN: usize = 8;
+/// 滚动容器还没有高度时只建开头这些行，不退回全量。
+const DIFF_UNMEASURED_ROWS: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// 测试观测点：最近一帧实际建出的行区间。gpui 的 debug_bounds 不随帧清空，
+    /// 早先帧建过的行会一直留在表里，不能用「查不到」证明这一帧没建。
+    static DIFF_LAST_BUILT_ROWS: std::cell::RefCell<std::ops::Range<usize>> =
+        const { std::cell::RefCell::new(0..0) };
+}
 
 fn diff_longest_line(file: &DiffFileDetail) -> usize {
     file.hunks
@@ -1333,6 +1322,254 @@ fn diff_longest_line(file: &DiffFileDetail) -> usize {
         })
         .max()
         .unwrap_or_default()
+}
+
+/// 有可渲染 hunk 时展开行模型；二进制或空 hunk 没有行，返回 None。
+fn diff_row_model(file: &DiffFileDetail) -> Option<DiffRowModel> {
+    if file.binary || file.hunks.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for hunk in &file.hunks {
+        rows.push(DiffRow {
+            kind: DiffRowKind::HunkHeader,
+            left: None,
+            right: None,
+            text: SharedString::from(hunk.header.clone()),
+        });
+        let numbers = diff_hunk_line_numbers(&hunk.header, &hunk.lines);
+        for (line, nums) in hunk.lines.iter().zip(numbers) {
+            rows.push(DiffRow {
+                kind: match line.kind {
+                    DiffLineKind::Addition => DiffRowKind::Addition,
+                    DiffLineKind::Deletion => DiffRowKind::Deletion,
+                    DiffLineKind::Context => DiffRowKind::Context,
+                },
+                left: nums.left,
+                right: nums.right,
+                text: SharedString::from(line.text.clone()),
+            });
+        }
+    }
+    Some(DiffRowModel {
+        longest_chars: diff_longest_line(file),
+        rows,
+    })
+}
+
+/// 行盒高度：`DESCRIPTION_LINE_HEIGHT` + 上下 `py_1`（各 0.25rem）。
+/// 100% / 125% / 150% 分别是 30 / 37.5 / 45 逻辑像素，与正文块自然高度同一 rem 换算。
+fn diff_row_height_rems() -> gpui::Rems {
+    gpui::Rems(font::DESCRIPTION_LINE_HEIGHT.0 + DIFF_ROW_PAD_REMS * 2.0)
+}
+
+fn diff_row_height_px(rem_size: gpui::Pixels) -> gpui::Pixels {
+    diff_row_height_rems().to_pixels(rem_size)
+}
+
+/// 视口内行的半开下标，含上下 `overscan`。
+/// `scroll_offset_y` 与 ScrollHandle 一致，向下为负；超出内容时夹到可滚动范围。
+/// 视口高度为 0 时只覆盖偏移所在的那一行。
+fn diff_visible_row_range(
+    row_count: usize,
+    row_height: f32,
+    viewport_height: f32,
+    scroll_offset_y: f32,
+    overscan: usize,
+) -> std::ops::Range<usize> {
+    if row_count == 0 || !(row_height > 0.0) {
+        return 0..0;
+    }
+    let content_height = row_count as f32 * row_height;
+    let viewport = if viewport_height.is_finite() {
+        viewport_height.max(0.0)
+    } else {
+        0.0
+    };
+    let max_scroll = (content_height - viewport).max(0.0);
+    let scrolled = if scroll_offset_y.is_finite() {
+        (-scroll_offset_y).max(0.0)
+    } else {
+        0.0
+    };
+    let visible_top = scrolled.min(max_scroll);
+    let mut start = (visible_top / row_height).floor() as usize;
+    if start >= row_count {
+        start = row_count - 1;
+    }
+    let end = if viewport <= f32::EPSILON {
+        start + 1
+    } else {
+        let visible_bottom = (visible_top + viewport).min(content_height);
+        // 底边落在行界上时 ceil 等于该下标，不含从边界开始的下一行。
+        let end = (visible_bottom / row_height).ceil() as usize;
+        end.max(start + 1)
+    };
+    let end = end.min(row_count);
+    let start = start.saturating_sub(overscan);
+    let end = end.saturating_add(overscan).min(row_count);
+    start..end
+}
+
+/// 首帧 `bounds` 仍为 0 时只取开头若干行；测到视口后按可见窗口裁。
+fn diff_row_render_range(
+    row_count: usize,
+    row_height: f32,
+    viewport_height: f32,
+    scroll_offset_y: f32,
+) -> std::ops::Range<usize> {
+    if row_count == 0 {
+        return 0..0;
+    }
+    if !(viewport_height > 0.0) {
+        return 0..row_count.min(DIFF_UNMEASURED_ROWS);
+    }
+    diff_visible_row_range(
+        row_count,
+        row_height,
+        viewport_height,
+        scroll_offset_y,
+        DIFF_ROW_OVERSCAN,
+    )
+}
+
+fn diff_scroll_frame(scroll: &ScrollHandle) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("diff-view")
+        .flex()
+        .flex_col()
+        .items_start()
+        .flex_1()
+        .min_h_0()
+        .track_scroll(scroll)
+        .overflow_y_scroll()
+        .overflow_x_scroll()
+        .font_family(font::MONO)
+        .text_size(font::BASE)
+        .line_height(font::DESCRIPTION_LINE_HEIGHT)
+}
+
+fn diff_row_spacer(rows: usize, row_height: gpui::Rems) -> gpui::Div {
+    div()
+        .w_full()
+        .flex_none()
+        .h(gpui::Rems(rows as f32 * row_height.0))
+}
+
+fn diff_model_row(row: &DiffRow, height: gpui::Rems, index: usize) -> gpui::Div {
+    // 显式行高等于自然行盒，flex_none 避免占位与行在确定高度下被压扁后错位。
+    match row.kind {
+        DiffRowKind::HunkHeader => div()
+            .w_full()
+            .flex_none()
+            .h(height)
+            .flex()
+            .flex_row()
+            .bg(light().surface.raised)
+            .text_color(light().text.secondary)
+            .debug_selector(|| format!("diff-row-{index}"))
+            .child(diff_number_gutter(None, light().surface.raised))
+            .child(diff_number_gutter(None, light().surface.raised))
+            .child(
+                div()
+                    .w(px(metrics::DIFF_SIGN_WIDTH))
+                    .flex_none()
+                    .bg(light().surface.raised),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .px_2()
+                    .py_1()
+                    .whitespace_nowrap()
+                    .child(row.text.clone()),
+            ),
+        DiffRowKind::Addition | DiffRowKind::Deletion | DiffRowKind::Context => {
+            let prefix = if row.kind == DiffRowKind::Addition {
+                '+'
+            } else if row.kind == DiffRowKind::Deletion {
+                '-'
+            } else {
+                ' '
+            };
+            let row_bg = if row.kind == DiffRowKind::Addition {
+                light().diff.addition_bg
+            } else if row.kind == DiffRowKind::Deletion {
+                light().diff.deletion_bg
+            } else {
+                light().bg.panel
+            };
+            div()
+                .w_full()
+                .flex_none()
+                .h(height)
+                .flex()
+                .flex_row()
+                .bg(row_bg)
+                .debug_selector(|| format!("diff-row-{index}"))
+                .child(diff_number_gutter(row.left, row_bg))
+                .child(diff_number_gutter(row.right, row_bg))
+                .child(
+                    div()
+                        .w(px(metrics::DIFF_SIGN_WIDTH))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .py_1()
+                        .bg(row_bg)
+                        .text_color(light().diff.gutter_fg)
+                        .child(prefix.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px_2()
+                        .py_1()
+                        .text_color(light().text.primary)
+                        .whitespace_nowrap()
+                        .child(row.text.clone()),
+                )
+        }
+    }
+}
+
+/// 内容列宽度仍按最长行估算。ScrollHandle 只以直接 child bounds 计算
+/// content width，nowrap 文字的 paint overflow 不会扩大它；短内容仍由
+/// `min_w_full` 铺满。上下占位撑出未建行的高度，总高与全量渲染一致。
+fn diff_virtual_column(
+    model: &DiffRowModel,
+    scroll: &ScrollHandle,
+    rem_size: gpui::Pixels,
+) -> gpui::Div {
+    let row_height = diff_row_height_rems();
+    let row_px = f32::from(diff_row_height_px(rem_size));
+    let range = diff_row_render_range(
+        model.rows.len(),
+        row_px,
+        f32::from(scroll.bounds().size.height),
+        f32::from(scroll.offset().y),
+    );
+    #[cfg(test)]
+    DIFF_LAST_BUILT_ROWS.with(|built| *built.borrow_mut() = range.clone());
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .min_w_full()
+        .w(gpui::Rems(
+            (model.longest_chars as f32 + 12.0) * font::BASE.0,
+        ));
+    if range.start > 0 {
+        content = content.child(diff_row_spacer(range.start, row_height));
+    }
+    for index in range.start..range.end {
+        content = content.child(diff_model_row(&model.rows[index], row_height, index));
+    }
+    let below = model.rows.len() - range.end;
+    if below > 0 {
+        content = content.child(diff_row_spacer(below, row_height));
+    }
+    content
 }
 
 /// 任务已打开但 Host 没有 latest session 时，不能说成没有活动会话。
@@ -1609,32 +1846,27 @@ mod tests {
         );
         i18n::set_language(previous);
 
-        let long = DiffFileDetail {
+        let line_file = |text: String, binary: bool| DiffFileDetail {
             path: "a.rs".into(),
             previous_path: None,
             status: "modified".into(),
-            binary: false,
+            binary,
             additions: 1,
             deletions: 0,
             hunks: vec![crate::controller::DiffHunkDetail {
                 header: "@@ -1 +1 @@".into(),
                 lines: vec![DiffLineDetail {
                     kind: DiffLineKind::Addition,
-                    text: "x".repeat(80),
+                    text,
                 }],
             }],
         };
         let mut state = ChangesPanelState::default();
-        state.diff = DiffFetch::Ready(long);
+        state.set_diff(DiffFetch::Ready(line_file("x".repeat(80), false)));
         assert!(state.diff_needs_horizontal_browse_at(font::BASE_REM_PIXELS));
-        if let DiffFetch::Ready(file) = &mut state.diff {
-            file.hunks[0].lines[0].text = "short".into();
-        }
+        state.set_diff(DiffFetch::Ready(line_file("short".into(), false)));
         assert!(!state.diff_needs_horizontal_browse_at(font::BASE_REM_PIXELS));
-        if let DiffFetch::Ready(file) = &mut state.diff {
-            file.binary = true;
-            file.hunks[0].lines[0].text = "x".repeat(80);
-        }
+        state.set_diff(DiffFetch::Ready(line_file("x".repeat(80), true)));
         assert!(!state.diff_needs_horizontal_browse_at(font::BASE_REM_PIXELS));
 
         assert_eq!(diff_horizontal_ends_at(0.0, 0.0), (false, false));
@@ -1751,5 +1983,399 @@ mod tests {
             binary: false,
         }])
         .has_reviewable_files_for(Some("s-1")));
+    }
+
+    fn mixed_file() -> DiffFileDetail {
+        DiffFileDetail {
+            path: "a.rs".into(),
+            previous_path: None,
+            status: "modified".into(),
+            binary: false,
+            additions: 2,
+            deletions: 1,
+            hunks: vec![
+                crate::controller::DiffHunkDetail {
+                    header: "@@ -10,3 +12,4 @@ fn a".into(),
+                    lines: vec![
+                        DiffLineDetail {
+                            kind: DiffLineKind::Context,
+                            text: "fn a() {".into(),
+                        },
+                        DiffLineDetail {
+                            kind: DiffLineKind::Deletion,
+                            text: "    old".into(),
+                        },
+                        DiffLineDetail {
+                            kind: DiffLineKind::Addition,
+                            text: "    new".into(),
+                        },
+                        DiffLineDetail {
+                            kind: DiffLineKind::Context,
+                            text: "}".into(),
+                        },
+                    ],
+                },
+                crate::controller::DiffHunkDetail {
+                    header: "@@ -40 +41 @@".into(),
+                    lines: vec![DiffLineDetail {
+                        kind: DiffLineKind::Context,
+                        text: "keep".into(),
+                    }],
+                },
+                crate::controller::DiffHunkDetail {
+                    header: "@@ garbage @@".into(),
+                    lines: vec![DiffLineDetail {
+                        kind: DiffLineKind::Addition,
+                        text: "no numbers".into(),
+                    }],
+                },
+            ],
+        }
+    }
+
+    fn assert_rows_follow_hunk_numbers(file: &DiffFileDetail, model: &DiffRowModel) {
+        let line_count: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+        assert_eq!(model.rows.len(), file.hunks.len() + line_count);
+        assert_eq!(model.longest_chars, diff_longest_line(file));
+        let mut index = 0;
+        for hunk in &file.hunks {
+            let header = &model.rows[index];
+            assert_eq!(header.kind, DiffRowKind::HunkHeader);
+            assert_eq!((header.left, header.right), (None, None));
+            assert_eq!(header.text.as_str(), hunk.header.as_str());
+            index += 1;
+            let numbers = diff_hunk_line_numbers(&hunk.header, &hunk.lines);
+            assert_eq!(numbers.len(), hunk.lines.len());
+            for (line, nums) in hunk.lines.iter().zip(numbers) {
+                let row = &model.rows[index];
+                let kind = match line.kind {
+                    DiffLineKind::Addition => DiffRowKind::Addition,
+                    DiffLineKind::Deletion => DiffRowKind::Deletion,
+                    DiffLineKind::Context => DiffRowKind::Context,
+                };
+                assert_eq!(row.kind, kind);
+                assert_eq!((row.left, row.right), (nums.left, nums.right));
+                assert_eq!(row.text.as_str(), line.text.as_str());
+                index += 1;
+            }
+        }
+        assert_eq!(index, model.rows.len());
+    }
+
+    fn session_ready(file: DiffFileDetail) -> ChangesPanelState {
+        let mut state = ChangesPanelState::default();
+        state.session_id = Some("s-1".into());
+        let path = file.path.clone();
+        let epoch = state.begin_diff_fetch(&path);
+        assert!(state.diff_rows.is_none());
+        assert!(state.apply_diff(epoch, &path, Some("s-1".into()), Some(file)));
+        state
+    }
+
+    #[test]
+    fn diff_row_model_matches_hunk_line_numbers() {
+        let file = mixed_file();
+        let mut state = session_ready(file.clone());
+        let model = state.diff_rows.as_ref().expect("hunks produce a row model");
+        assert_rows_follow_hunk_numbers(&file, model);
+        // 带行数、不带行数、畸形头三种 hunk 都在模型里。
+        assert_eq!(model.rows[0].text.as_str(), "@@ -10,3 +12,4 @@ fn a");
+        assert!(model
+            .rows
+            .iter()
+            .any(|row| row.text.as_str() == "@@ -40 +41 @@"));
+        assert!(model.rows.iter().any(|row| {
+            row.kind != DiffRowKind::HunkHeader && row.left.is_none() && row.right.is_none()
+        }));
+
+        let mut binary = file.clone();
+        binary.binary = true;
+        state.set_diff(DiffFetch::Ready(binary));
+        assert!(matches!(state.diff, DiffFetch::Ready(_)));
+        assert!(state.diff_rows.is_none());
+
+        let mut empty = file;
+        empty.binary = false;
+        empty.hunks.clear();
+        state.set_diff(DiffFetch::Ready(empty));
+        assert!(state.diff_rows.is_none());
+    }
+
+    #[test]
+    fn diff_row_model_tracks_diff_fetch_and_rejects_stale_receipts() {
+        let file = mixed_file();
+        let mut rejected = file.clone();
+        rejected.hunks[0].header = "@@ REJECTED @@".into();
+        rejected.hunks[0].lines[0].text = "REJECTED-LINE".into();
+        let path = file.path.clone();
+
+        let mut state = session_ready(file.clone());
+        assert_rows_follow_hunk_numbers(&file, state.diff_rows.as_ref().unwrap());
+        // 迟到代次不写入模型。
+        assert!(!state.apply_diff(99, &path, Some("s-1".into()), Some(rejected.clone())));
+        assert_rows_follow_hunk_numbers(&file, state.diff_rows.as_ref().unwrap());
+        assert!(state
+            .diff_rows
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .all(|row| !row.text.contains("REJECTED")));
+
+        let epoch = state.begin_diff_fetch(&path);
+        assert!(matches!(state.diff, DiffFetch::Fetching));
+        assert!(state.diff_rows.is_none());
+        assert!(!state.apply_diff(epoch + 1, &path, Some("s-1".into()), Some(rejected.clone())));
+        assert!(state.diff_rows.is_none());
+
+        assert!(state.apply_diff(epoch, &path, Some("s-1".into()), Some(file.clone())));
+        assert_rows_follow_hunk_numbers(&file, state.diff_rows.as_ref().unwrap());
+        // 同代次但会话已变：失败并清掉行模型，不留下旧行。
+        assert!(state.apply_diff(epoch, &path, Some("s-2".into()), Some(rejected.clone())));
+        assert!(matches!(state.diff, DiffFetch::Failed(_)));
+        assert!(state.diff_rows.is_none());
+
+        let epoch = state.begin_diff_fetch(&path);
+        assert!(state.apply_diff(epoch, &path, Some("s-1".into()), Some(file.clone())));
+        state.mark_diff_failed("boom");
+        assert!(matches!(state.diff, DiffFetch::Failed(_)));
+        assert!(state.diff_rows.is_none());
+
+        let epoch = state.begin_diff_fetch(&path);
+        assert!(state.apply_diff(epoch, &path, Some("s-1".into()), Some(file.clone())));
+        state.reset_for_session();
+        assert!(matches!(state.diff, DiffFetch::Idle));
+        assert!(state.diff_rows.is_none());
+        assert!(!state.apply_diff(epoch, &path, Some("s-1".into()), Some(rejected.clone())));
+        assert!(state.diff_rows.is_none());
+
+        // 断线保留最后一次 Ready，行模型跟着留；Fetching 则改失败并清空。
+        state.session_id = Some("s-1".into());
+        let epoch = state.begin_diff_fetch(&path);
+        assert!(state.apply_diff(epoch, &path, Some("s-1".into()), Some(file.clone())));
+        state.mark_stale("connection lost");
+        assert!(matches!(state.diff, DiffFetch::Ready(_)));
+        assert_rows_follow_hunk_numbers(&file, state.diff_rows.as_ref().unwrap());
+        assert!(!state.apply_diff(epoch, &path, Some("s-1".into()), Some(rejected.clone())));
+        assert_rows_follow_hunk_numbers(&file, state.diff_rows.as_ref().unwrap());
+
+        let epoch = state.begin_diff_fetch(&path);
+        assert!(state.diff_rows.is_none());
+        state.mark_stale("connection lost");
+        assert!(matches!(state.diff, DiffFetch::Failed(_)));
+        assert!(state.diff_rows.is_none());
+        assert!(!state.apply_diff(epoch, &path, Some("s-1".into()), Some(file.clone())));
+        assert!(state.diff_rows.is_none());
+
+        let mut listed = ready_state(vec![DiffFileSummary {
+            path: path.clone(),
+            status: "modified".into(),
+            additions: 1,
+            deletions: 0,
+            binary: false,
+        }]);
+        let epoch = listed.begin_diff_fetch(&path);
+        assert!(listed.apply_diff(epoch, &path, Some("s-1".into()), Some(file.clone())));
+        assert!(listed.diff_rows.is_some());
+        let refresh = listed.begin_refresh();
+        assert!(listed.apply_files(refresh, Some("s-1".into()), Vec::new(), None));
+        assert_eq!(listed.selected, None);
+        assert!(matches!(listed.diff, DiffFetch::Idle));
+        assert!(listed.diff_rows.is_none());
+
+        let epoch = state.begin_diff_fetch(&path);
+        assert!(state.apply_diff(epoch, &path, Some("s-1".into()), None));
+        assert!(matches!(state.diff, DiffFetch::Failed(_)));
+        assert!(state.diff_rows.is_none());
+    }
+
+    #[test]
+    fn diff_visible_row_range_covers_viewport_and_clamps() {
+        // 行盒 = 22px 行高 + 上下 py_1。三档字号分别是 16 / 20 / 24 px rem。
+        assert_eq!(f32::from(diff_row_height_px(px(16.0))), 30.0);
+        assert_eq!(f32::from(diff_row_height_px(px(20.0))), 37.5);
+        assert_eq!(f32::from(diff_row_height_px(px(24.0))), 45.0);
+
+        let height = 20.0;
+        let count = 10;
+        // [0, 50) 盖住行 0..3，余量 1 再加一行。
+        assert_eq!(diff_visible_row_range(count, height, 50.0, 0.0, 1), 0..4);
+        // 底边正好在行界上，不含从该边界开始的下一行。
+        assert_eq!(diff_visible_row_range(count, height, 40.0, 0.0, 0), 0..2);
+        // 内容高 200，视口 50，滚到底的偏移是 -150，最后三行。
+        assert_eq!(
+            diff_visible_row_range(count, height, 50.0, -150.0, 0),
+            7..10
+        );
+        assert_eq!(
+            diff_visible_row_range(count, height, 50.0, -150.0, 1),
+            6..10
+        );
+        assert_eq!(
+            diff_visible_row_range(count, height, 50.0, -10_000.0, 0),
+            7..10
+        );
+        assert_eq!(diff_visible_row_range(count, height, 50.0, 30.0, 0), 0..3);
+        assert_eq!(diff_visible_row_range(count, height, 0.0, 0.0, 0), 0..1);
+        assert_eq!(diff_visible_row_range(count, height, 0.0, -45.0, 0), 2..3);
+        assert_eq!(diff_visible_row_range(0, height, 50.0, 0.0, 4), 0..0);
+        assert_eq!(diff_visible_row_range(count, 0.0, 50.0, -20.0, 2), 0..0);
+        assert_eq!(diff_visible_row_range(3, height, 100.0, 0.0, 5), 0..3);
+        assert_eq!(
+            diff_visible_row_range(count, height, 500.0, -40.0, 2),
+            0..10
+        );
+
+        let unmeasured = diff_row_render_range(4_000, 30.0, 0.0, -500.0);
+        assert_eq!(unmeasured.start, 0);
+        assert_eq!(unmeasured.end, DIFF_UNMEASURED_ROWS);
+        assert!(unmeasured.end < 4_000);
+        let measured = diff_row_render_range(4_000, 30.0, 600.0, 0.0);
+        assert_eq!(measured.start, 0);
+        assert!(measured.contains(&19));
+        assert!(measured.end < 100);
+        assert!(!measured.contains(&3_999));
+    }
+
+    struct DiffScrollProbe {
+        scroll: ScrollHandle,
+        model: DiffRowModel,
+    }
+
+    impl Render for DiffScrollProbe {
+        fn render(&mut self, window: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(diff_scroll_frame(&self.scroll).child(diff_virtual_column(
+                    &self.model,
+                    &self.scroll,
+                    window.rem_size(),
+                )))
+        }
+    }
+
+    fn redraw(cx: &mut gpui::VisualTestContext) {
+        // 可见窗口读的是上一帧的 bounds；refresh 只在这次 update 结束后才画。
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn row_key(index: usize) -> &'static str {
+        Box::leak(format!("diff-row-{index}").into_boxed_str())
+    }
+
+    #[gpui::test]
+    fn virtualized_diff_builds_only_visible_rows(cx: &mut gpui::TestAppContext) {
+        const LINES: usize = 4_000;
+        let file = DiffFileDetail {
+            path: "big.rs".into(),
+            previous_path: None,
+            status: "modified".into(),
+            binary: false,
+            additions: LINES as u64,
+            deletions: 0,
+            hunks: vec![crate::controller::DiffHunkDetail {
+                header: "@@ -1,1 +1,1 @@".into(),
+                lines: (0..LINES)
+                    .map(|index| DiffLineDetail {
+                        kind: DiffLineKind::Addition,
+                        text: format!("line-{index}"),
+                    })
+                    .collect(),
+            }],
+        };
+        let model = diff_row_model(&file).expect("rows");
+        let row_count = model.rows.len();
+        assert_eq!(row_count, LINES + 1);
+        let (view, cx) = cx.add_window_view(|_, _| DiffScrollProbe {
+            scroll: ScrollHandle::new(),
+            model,
+        });
+        cx.simulate_resize(gpui::size(px(900.0), px(600.0)));
+        redraw(cx);
+        redraw(cx);
+
+        for rem in [16.0_f32, 20.0, 24.0] {
+            cx.update(|window, cx| {
+                window.set_rem_size(px(rem));
+                view.update(cx, |probe, cx| {
+                    probe.scroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                });
+                window.refresh();
+            });
+            cx.run_until_parked();
+            redraw(cx);
+            assert_virtual_window(&view, cx, false);
+
+            cx.update(|window, cx| {
+                let row_h = f32::from(diff_row_height_px(window.rem_size()));
+                view.update(cx, |probe, cx| {
+                    let viewport = f32::from(probe.scroll.bounds().size.height);
+                    let content = probe.model.rows.len() as f32 * row_h;
+                    let max = (content - viewport).max(0.0);
+                    probe.scroll.set_offset(point(px(0.0), px(-max / 2.0)));
+                    cx.notify();
+                });
+                window.refresh();
+            });
+            cx.run_until_parked();
+            redraw(cx);
+            assert_virtual_window(&view, cx, true);
+        }
+    }
+
+    fn assert_virtual_window(
+        view: &gpui::Entity<DiffScrollProbe>,
+        cx: &mut gpui::VisualTestContext,
+        scrolled: bool,
+    ) {
+        let (viewport, offset_y, max_y, row_h, row_count, origin_y) = cx.update(|window, cx| {
+            let probe = view.read(cx);
+            (
+                f32::from(probe.scroll.bounds().size.height),
+                f32::from(probe.scroll.offset().y),
+                f32::from(probe.scroll.max_offset().height),
+                f32::from(diff_row_height_px(window.rem_size())),
+                probe.model.rows.len(),
+                f32::from(probe.scroll.bounds().origin.y),
+            )
+        });
+        assert!(viewport > 200.0, "viewport {viewport}");
+        let expected_max = (row_count as f32 * row_h - viewport).max(0.0);
+        assert!(
+            (max_y - expected_max).abs() < 1.0,
+            "max_offset {max_y} vs {expected_max} (viewport {viewport}, row {row_h})"
+        );
+        let range = diff_visible_row_range(row_count, row_h, viewport, offset_y, DIFF_ROW_OVERSCAN);
+        assert!(!range.is_empty());
+        assert!(
+            range.len() * 8 < row_count,
+            "built {} of {row_count}",
+            range.len()
+        );
+        if scrolled {
+            assert!(range.start > 0, "middle scroll still at {range:?}");
+        } else {
+            assert_eq!(range.start, 0);
+        }
+        for index in range.clone() {
+            assert!(
+                cx.debug_bounds(row_key(index)).is_some(),
+                "missing built row {index}"
+            );
+        }
+        let built = DIFF_LAST_BUILT_ROWS.with(|built| built.borrow().clone());
+        assert_eq!(built, range, "这一帧实际建出的行区间");
+        let index = range.start + range.len() / 2;
+        let row = cx.debug_bounds(row_key(index)).expect("mid row");
+        let content_y = f32::from(row.origin.y) - origin_y - offset_y;
+        assert!(
+            (content_y - index as f32 * row_h).abs() < 1.0,
+            "row {index} content y {content_y}, offset {offset_y}"
+        );
+        assert!((f32::from(row.size.height) - row_h).abs() < 1.0);
     }
 }

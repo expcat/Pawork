@@ -28,8 +28,9 @@ impl crate::ui::AppView {
 /// 底部 30px 状态行：bg.panel + 顶描边 + 12/18 辅助文字（GUI4 三栏）。
 ///
 /// 左：项目 / 分支；中：有 Run 时的用量（AX 仍只发这一串）；右：持久错误 / 瞬态反馈。
-/// 左右栏不发布 AX，避免与 TaskRail / Composer 同源节点重复。R6 Wave A
-/// 起不再承载 Inspector/Activity 动作。
+/// 有中栏时左右槽等分剩余宽度，空槽也占位，用量才保持居中。无中栏时不渲染空槽，
+/// 有内容的一侧独占可用宽度；两侧都有内容时仍等分。左右栏不发布 AX，避免与
+/// TaskRail / Composer 同源节点重复。R6 Wave A 起不再承载 Inspector/Activity 动作。
 #[derive(IntoElement)]
 pub struct StatusBar {
     leading: Option<AnyElement>,
@@ -72,6 +73,13 @@ impl Default for StatusBar {
 impl RenderOnce for StatusBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = theme(cx);
+        // 有中栏时左右槽始终参与 flex（空槽也占位）。无中栏时跳过空槽。
+        let balance = self.centered.is_some();
+        let show_leading = balance || self.leading.is_some();
+        let show_trailing = balance || self.trailing.is_some();
+        let leading = self.leading;
+        let centered = self.centered;
+        let trailing = self.trailing;
         div()
             .id("shell-status-bar")
             .debug_selector(|| "shell-status-bar".into())
@@ -87,8 +95,8 @@ impl RenderOnce for StatusBar {
             .text_size(font::META)
             .line_height(font::META_LINE_HEIGHT)
             .text_color(theme.text.secondary)
-            .child(status_slot(self.leading, true))
-            .when_some(self.centered, |bar, centered| {
+            .when(show_leading, |bar| bar.child(status_slot(leading, true)))
+            .when_some(centered, |bar, centered| {
                 bar.child(
                     div()
                         .debug_selector(|| "status-bar-center-slot".into())
@@ -103,7 +111,7 @@ impl RenderOnce for StatusBar {
                         .child(centered),
                 )
             })
-            .child(status_slot(self.trailing, false))
+            .when(show_trailing, |bar| bar.child(status_slot(trailing, false)))
     }
 }
 

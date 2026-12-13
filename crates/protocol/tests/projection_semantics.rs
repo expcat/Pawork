@@ -7,7 +7,7 @@ use pawork_domain::{
     AgentEvent, AgentEventEnvelope, Citation, EventSequence, RunId, ServerToolEvent, ToolCallId,
 };
 use pawork_protocol::projection::{
-    project_event, project_server_tool_event, TimelineEntryKind, TimelineProjection,
+    project_event, project_server_tool_event, TimelineEntry, TimelineEntryKind, TimelineProjection,
 };
 use pawork_protocol::{
     AppEventEnvelope, GlobalSequence, ResumeDisposition, TimelineItem, TimelineItemKind,
@@ -40,6 +40,16 @@ fn assistant_delta(sequence: u64, message_id: &str, delta: &str) -> AppEventEnve
         sequence,
         serde_json::json!({
             "type": "assistant_delta",
+            "data": { "run_id": "r-1", "message_id": message_id, "delta": delta }
+        }),
+    )
+}
+
+fn thinking_delta(sequence: u64, message_id: &str, delta: &str) -> AppEventEnvelope {
+    event(
+        sequence,
+        serde_json::json!({
+            "type": "thinking_delta",
             "data": { "run_id": "r-1", "message_id": message_id, "delta": delta }
         }),
     )
@@ -929,4 +939,248 @@ fn fifty_thousand_timeline_entries_iter_without_clone() {
         elapsed.as_millis() < 100,
         "borrowed timeline iter should stay cheap, took {elapsed:?}"
     );
+}
+
+const STREAM_PARTS: [&str; 6] = ["你", "好", "，\n", "世界", "。", "\n结束"];
+
+fn project_ordered_parts(order: &[u64], thinking: bool) -> TimelineProjection {
+    let mut projection = TimelineProjection::default();
+    for &sequence in order {
+        let delta = STREAM_PARTS[(sequence - 1) as usize];
+        let applied = if thinking {
+            projection.apply_event(&thinking_delta(sequence, "m-1", delta))
+        } else {
+            projection.apply_event(&assistant_delta(sequence, "m-1", delta))
+        };
+        assert!(applied, "sequence {sequence} thinking={thinking}");
+    }
+    projection
+}
+
+#[test]
+fn ordered_deltas_match_reordered_deltas() {
+    let expected: String = STREAM_PARTS.concat();
+    for thinking in [false, true] {
+        let ordered = project_ordered_parts(&[1, 2, 3, 4, 5, 6], thinking);
+        // 倒序时每一片都不大于当前最大序号，只能整段重拼。
+        let reversed = project_ordered_parts(&[6, 5, 4, 3, 2, 1], thinking);
+        assert_eq!(ordered.entries, reversed.entries, "thinking={thinking}");
+        assert_eq!(ordered.entries.len(), 1);
+        assert_eq!(ordered.entries[0].sequence, 1);
+        assert_eq!(ordered.entries[0].run_id.as_deref(), Some("r-1"));
+        assert_eq!(
+            ordered.entries[0].event_id,
+            if thinking {
+                "thinking:r-1:m-1"
+            } else {
+                "app-1"
+            }
+        );
+        let text = match &ordered.entries[0].kind {
+            TimelineEntryKind::AssistantMessage { text } | TimelineEntryKind::Thinking { text } => {
+                text.as_str()
+            }
+            other => panic!("stream row, got {other:?}"),
+        };
+        assert_eq!(text, expected);
+
+        // 递增追加之后再补中间缺片，正文仍按序号拼回，说明分片没有丢。
+        let mut late = project_ordered_parts(&[1, 2, 4, 5, 6], thinking);
+        let applied = if thinking {
+            late.apply_event(&thinking_delta(3, "m-1", STREAM_PARTS[2]))
+        } else {
+            late.apply_event(&assistant_delta(3, "m-1", STREAM_PARTS[2]))
+        };
+        assert!(applied);
+        assert_eq!(
+            late.entries, ordered.entries,
+            "late middle thinking={thinking}"
+        );
+    }
+}
+
+#[test]
+fn sequential_live_deltas_are_replaced_by_committed_text() {
+    let mut projection = TimelineProjection::default();
+    assert!(projection.apply_event(&thinking_delta(1, "m-1", "思")));
+    assert!(projection.apply_event(&thinking_delta(2, "m-1", "考")));
+    assert!(projection.apply_event(&assistant_delta(3, "m-1", "你")));
+    assert!(projection.apply_event(&assistant_delta(4, "m-1", "好")));
+
+    let mut committed = item_with(
+        history_item(8, TimelineItemKind::AssistantMessage),
+        Some("正文"),
+        None,
+        None,
+        None,
+    );
+    committed.message_id = Some("m-1".into());
+    committed.thinking_text = Some("思考全文".into());
+    projection.apply_item(&committed);
+
+    assert_eq!(projection.entries.len(), 2);
+    assert_eq!(projection.entries[0].sequence, 1);
+    assert_eq!(projection.entries[0].event_id, "thinking:r-1:m-1");
+    assert_eq!(projection.entries[0].run_id.as_deref(), Some("r-1"));
+    assert!(matches!(
+        &projection.entries[0].kind,
+        TimelineEntryKind::Thinking { text } if text == "思考全文"
+    ));
+    assert_eq!(projection.entries[1].sequence, 8);
+    assert_eq!(projection.entries[1].event_id, "hist-8");
+    assert_eq!(projection.entries[1].run_id.as_deref(), Some("r-1"));
+    assert!(matches!(
+        &projection.entries[1].kind,
+        TimelineEntryKind::AssistantMessage { text } if text == "正文"
+    ));
+
+    assert!(!projection.apply_event(&thinking_delta(9, "m-1", "再")));
+    assert!(!projection.apply_event(&assistant_delta(10, "m-1", "再")));
+    assert_eq!(projection.entries.len(), 2);
+    assert!(matches!(
+        &projection.entries[0].kind,
+        TimelineEntryKind::Thinking { text } if text == "思考全文"
+    ));
+    assert!(matches!(
+        &projection.entries[1].kind,
+        TimelineEntryKind::AssistantMessage { text } if text == "正文"
+    ));
+}
+
+#[test]
+fn sequential_deltas_keep_place_among_other_runs_and_messages() {
+    let mut projection = TimelineProjection::default();
+    assert!(projection.apply_event(&assistant_delta(10, "m-1", "Hello")));
+    // 与 Desktop 乐观回显相同：借用当前最后一条的 sequence，追加在流式行之后。
+    let sequence = projection.entries.last().unwrap().sequence;
+    projection.entries.push(TimelineEntry {
+        sequence,
+        event_id: "local-echo-r-2".into(),
+        kind: TimelineEntryKind::UserMessage {
+            text: "echo".into(),
+        },
+        fork_boundary: None,
+        timestamp: "5000".into(),
+        run_id: Some("r-2".into()),
+    });
+    projection.apply_item(&item_with(
+        history_item(5, TimelineItemKind::UserMessage),
+        Some("hi"),
+        None,
+        None,
+        None,
+    ));
+    assert!(projection.apply_event(&assistant_delta(12, "m-1", " ")));
+    let mut other_run = item_with(
+        history_item(11, TimelineItemKind::RunStarted),
+        None,
+        None,
+        None,
+        None,
+    );
+    other_run.run_id = Some("r-2".into());
+    projection.apply_item(&other_run);
+    assert!(projection.apply_event(&assistant_delta(13, "m-2", "other")));
+    assert!(projection.apply_event(&assistant_delta(14, "m-1", "world")));
+
+    let rows: Vec<_> = projection
+        .entries
+        .iter()
+        .map(|entry| {
+            let text = match &entry.kind {
+                TimelineEntryKind::UserMessage { text }
+                | TimelineEntryKind::AssistantMessage { text }
+                | TimelineEntryKind::Thinking { text } => text.as_str(),
+                TimelineEntryKind::RunState(text) => text.as_str(),
+                _ => "",
+            };
+            (
+                entry.sequence,
+                entry.event_id.as_str(),
+                entry.run_id.as_deref(),
+                text,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (5, "hist-5", Some("r-1"), "hi"),
+            (10, "app-10", Some("r-1"), "Hello world"),
+            (10, "local-echo-r-2", Some("r-2"), "echo"),
+            (11, "hist-11", Some("r-2"), "run started"),
+            (13, "app-13", Some("r-1"), "other"),
+        ]
+    );
+
+    let mut thinking = TimelineProjection::default();
+    assert!(thinking.apply_event(&thinking_delta(20, "m-9", "思")));
+    assert!(thinking.apply_event(&tool_started(21, "call-9", "fs_read")));
+    assert!(thinking.apply_event(&thinking_delta(22, "m-9", "考")));
+    assert_eq!(thinking.entries[0].sequence, 20);
+    assert_eq!(thinking.entries[0].event_id, "thinking:r-1:m-9");
+    assert!(matches!(
+        &thinking.entries[0].kind,
+        TimelineEntryKind::Thinking { text } if text == "思考"
+    ));
+    assert_eq!(thinking.entries[1].sequence, 21);
+    assert!(matches!(
+        &thinking.entries[1].kind,
+        TimelineEntryKind::ToolCall { name, .. } if name == "fs_read"
+    ));
+}
+
+#[test]
+fn same_sort_key_ahead_of_stream_is_reinserted_before_that_row() {
+    // 同排序键已经排在流式行前面时，下一次 delta 仍按插入规则把它挪到这组最前。
+    let mut projection = TimelineProjection::default();
+    assert!(projection.apply_event(&assistant_delta(10, "m-1", "A")));
+    let sequence = projection.entries[0].sequence;
+    projection.entries.insert(
+        0,
+        TimelineEntry {
+            sequence,
+            event_id: "same-key-before".into(),
+            kind: TimelineEntryKind::UserMessage {
+                text: "before".into(),
+            },
+            fork_boundary: None,
+            timestamp: "1".into(),
+            run_id: Some("r-9".into()),
+        },
+    );
+    assert!(projection.apply_event(&assistant_delta(11, "m-1", "B")));
+    assert_eq!(projection.entries.len(), 2);
+    assert_eq!(projection.entries[0].event_id, "app-10");
+    assert_eq!(projection.entries[0].sequence, sequence);
+    assert_eq!(projection.entries[0].run_id.as_deref(), Some("r-1"));
+    assert!(matches!(
+        &projection.entries[0].kind,
+        TimelineEntryKind::AssistantMessage { text } if text == "AB"
+    ));
+    assert_eq!(projection.entries[1].event_id, "same-key-before");
+    assert!(matches!(
+        &projection.entries[1].kind,
+        TimelineEntryKind::UserMessage { text } if text == "before"
+    ));
+}
+
+#[test]
+fn duplicate_stream_event_id_collapses_on_the_next_delta() {
+    // 同 event_id 的额外行会在下一次 delta 被一起去掉，只留按序号拼回的一条。
+    let mut projection = TimelineProjection::default();
+    assert!(projection.apply_event(&assistant_delta(10, "m-1", "A")));
+    let mut duplicate = projection.entries[0].clone();
+    if let TimelineEntryKind::AssistantMessage { text } = &mut duplicate.kind {
+        text.push_str("-dup");
+    }
+    projection.entries.push(duplicate);
+    assert!(projection.apply_event(&assistant_delta(11, "m-1", "B")));
+    assert_eq!(projection.entries.len(), 1);
+    assert_eq!(projection.entries[0].event_id, "app-10");
+    assert_eq!(projection.entries[0].sequence, 10);
+    assert!(matches!(
+        &projection.entries[0].kind,
+        TimelineEntryKind::AssistantMessage { text } if text == "AB"
+    ));
 }

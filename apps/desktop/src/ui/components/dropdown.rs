@@ -13,7 +13,7 @@ use gpui::{
     SharedString, Styled, Window,
 };
 
-use crate::ui::theme::{font, metrics, theme};
+use crate::ui::theme::{font, metrics, theme, Theme};
 
 /// 浮层与触发器的垂直间距。
 pub const ANCHOR_GAP_Y: f32 = metrics::MENU_ANCHOR_GAP;
@@ -54,8 +54,9 @@ impl MenuRow {
         self
     }
 
-    /// 键盘高亮行（R3 Wave B 菜单 ↑/↓）：未选中行用 surface.raised（与
-    /// hover 同 token）；选中行保持 raised + check（§8.1）。
+    /// 键盘高亮行（菜单 ↑/↓）。浅色主题里 menu 与 raised 同为白色，高亮必须用
+    /// surface.hover 才看得出当前位置；仅选中、未高亮仍是 raised + check
+    /// （§8.1 不用整行亮色）。同时选中且高亮时也用 hover。
     pub fn highlighted(mut self, highlighted: bool) -> Self {
         self.highlighted = highlighted;
         self
@@ -73,6 +74,19 @@ impl MenuRow {
     ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
+    }
+}
+
+/// 非禁用菜单行的底色。键盘高亮（含同时选中）用 hover，浅色里 menu 与 raised
+/// 同色，否则看不出当前位置；仅选中用 raised。MenuRow 与模型 / 强度等自绘行共用。
+/// 禁用行不涂底，不走这里。
+pub(crate) fn menu_row_background(theme: &Theme, selected: bool, highlighted: bool) -> gpui::Rgba {
+    if highlighted {
+        theme.surface.hover
+    } else if selected {
+        theme.surface.raised
+    } else {
+        theme.bg.menu
     }
 }
 
@@ -107,11 +121,7 @@ impl RenderOnce for MenuRow {
         }
         row = row
             .cursor_pointer()
-            .bg(if self.selected || self.highlighted {
-                theme.surface.raised
-            } else {
-                theme.bg.menu
-            });
+            .bg(menu_row_background(theme, self.selected, self.highlighted));
         let hover = theme.surface.hover;
         let pressed = theme.surface.pressed;
         row = row
@@ -264,5 +274,28 @@ impl RenderOnce for Dropdown {
                 }
                 dropdown.child(deferred(anchor.child(panel)))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_row_background;
+    use crate::ui::theme::{dark, light};
+
+    #[test]
+    fn highlighted_row_background_differs_from_menu_in_light_and_dark() {
+        for palette in [light(), dark()] {
+            let highlighted = menu_row_background(&palette, false, true);
+            let selected_and_highlighted = menu_row_background(&palette, true, true);
+            assert_ne!(highlighted, palette.bg.menu);
+            assert_ne!(selected_and_highlighted, palette.bg.menu);
+            assert_eq!(highlighted, palette.surface.hover);
+            assert_eq!(selected_and_highlighted, palette.surface.hover);
+            assert_eq!(
+                menu_row_background(&palette, true, false),
+                palette.surface.raised
+            );
+            assert_eq!(menu_row_background(&palette, false, false), palette.bg.menu);
+        }
     }
 }

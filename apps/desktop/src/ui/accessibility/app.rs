@@ -1,5 +1,7 @@
 //! AppView → AxTree 投影与 AX action 白名单。
 
+use std::time::Duration;
+
 use gpui::{App, Context, Focusable, Window};
 
 use crate::projection::{
@@ -48,6 +50,30 @@ mod press;
 mod rail;
 mod timeline_ax;
 
+/// 无人读取 AX 时不值得每帧付出全量构建。首次查询看到的树最多落后这个间隔；
+/// 查询入口置位后的下一帧起恢复逐帧同步。
+const AX_IDLE_SYNC_INTERVAL: Duration = Duration::from_millis(250);
+
+/// 帧后同步要不要现在建树。纯函数，不读时钟。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxSyncPlan {
+    Immediate,
+    /// 距上次同步还要等这么久。截止时刻锚在上次同步，不随本帧往后推。
+    Delay(Duration),
+}
+
+/// `since_last` 为 None 表示还没有同步过。
+fn ax_sync_plan(client_seen: bool, since_last: Option<Duration>) -> AxSyncPlan {
+    if client_seen {
+        return AxSyncPlan::Immediate;
+    }
+    match since_last {
+        None => AxSyncPlan::Immediate,
+        Some(elapsed) if elapsed >= AX_IDLE_SYNC_INTERVAL => AxSyncPlan::Immediate,
+        Some(elapsed) => AxSyncPlan::Delay(AX_IDLE_SYNC_INTERVAL.saturating_sub(elapsed)),
+    }
+}
+
 impl AppView {
     pub(crate) fn install_accessibility(
         &mut self,
@@ -62,6 +88,10 @@ impl AppView {
     }
 
     pub(in crate::ui) fn sync_accessibility(&mut self, window: &Window, cx: &App) {
+        // 桥还没装上就不要建树：建树会扫整棵工作台，而没有桥可发布。
+        if self.ax_bridge.is_none() {
+            return;
+        }
         let tree = self.accessibility_tree(window, cx);
         let Some(bridge) = self.ax_bridge.as_mut() else {
             return;
@@ -74,6 +104,59 @@ impl AppView {
             }
             Err(_) => {}
         }
+        // 相等短路或校验失败也都已经付出了全量构建，记入间隔，避免空转重来。
+        self.ax_synced_at = Some(cx.background_executor().now());
+    }
+
+    /// 下一帧 prepaint 之后的同步入口。有客户端则每帧一次；否则最多 250ms 一次，
+    /// 并保留一个尾随任务，使最后一帧在空闲后仍然发布。
+    pub(in crate::ui) fn sync_accessibility_after_frame(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ax_bridge.is_none() {
+            return;
+        }
+        let client_seen = self
+            .ax_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.client_seen());
+        let now = cx.background_executor().now();
+        let since_last = self
+            .ax_synced_at
+            .map(|synced_at| now.saturating_duration_since(synced_at));
+        match ax_sync_plan(client_seen, since_last) {
+            AxSyncPlan::Immediate => {
+                // 不在尾随任务的 poll 里，Drop 只取消还在等的计时。
+                self.ax_trailing_armed = false;
+                self.ax_trailing_sync = None;
+                self.sync_accessibility(window, cx);
+            }
+            AxSyncPlan::Delay(remaining) => self.arm_ax_idle_sync(remaining, window, cx),
+        }
+    }
+
+    fn arm_ax_idle_sync(&mut self, delay: Duration, window: &Window, cx: &mut Context<Self>) {
+        // 截止时刻锚在上次同步。已有任务就不要拆掉重排，否则连续渲染会把间隔越推越远。
+        if self.ax_trailing_armed {
+            return;
+        }
+        // 上一轮 future 已经结束，句柄还占着槽。这里丢弃不在那次 poll 之内。
+        self.ax_trailing_sync = None;
+        self.ax_trailing_armed = true;
+        // now() 与 timer 共用 background executor 的时钟；前台不能 await tokio::time。
+        let timer = cx.background_executor().timer(delay);
+        self.ax_trailing_sync = Some(cx.spawn_in(window, async move |this, async_cx| {
+            timer.await;
+            // spawn_in 交给的是 WeakEntity：视图或窗口没了，update 失败即结束。
+            // 不要在这次 poll 里丢掉 ax_trailing_sync，也不要再进 after_frame——
+            // Immediate 分支会 Drop 掉正在运行的 Task，把这次同步取消掉。
+            let _ = this.update_in(async_cx, |view, window, cx| {
+                view.ax_trailing_armed = false;
+                view.sync_accessibility(window, cx);
+            });
+        }));
     }
 
     pub(crate) fn handle_accessibility_request(
@@ -663,3 +746,72 @@ fn tail_chars(value: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ax_sync_plan_tests {
+    use std::time::Duration;
+
+    use super::{ax_sync_plan, AxSyncPlan, AX_IDLE_SYNC_INTERVAL};
+
+    #[test]
+    fn idle_interval_is_250ms() {
+        assert_eq!(AX_IDLE_SYNC_INTERVAL, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn client_queries_sync_immediately_regardless_of_elapsed() {
+        let samples = [
+            None,
+            Some(Duration::ZERO),
+            Some(Duration::from_millis(249)),
+            Some(AX_IDLE_SYNC_INTERVAL),
+            Some(Duration::MAX),
+        ];
+        for since_last in samples {
+            assert_eq!(
+                ax_sync_plan(true, since_last),
+                AxSyncPlan::Immediate,
+                "since_last={since_last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_syncs_immediately_when_never_synced_or_interval_elapsed() {
+        assert_eq!(ax_sync_plan(false, None), AxSyncPlan::Immediate);
+        assert_eq!(
+            ax_sync_plan(false, Some(AX_IDLE_SYNC_INTERVAL)),
+            AxSyncPlan::Immediate
+        );
+        assert_eq!(
+            ax_sync_plan(false, Some(AX_IDLE_SYNC_INTERVAL + Duration::from_nanos(1))),
+            AxSyncPlan::Immediate
+        );
+        assert_eq!(
+            ax_sync_plan(false, Some(Duration::MAX)),
+            AxSyncPlan::Immediate
+        );
+    }
+
+    #[test]
+    fn idle_defers_only_the_remainder_anchored_to_last_sync() {
+        let cases = [
+            (Duration::ZERO, AX_IDLE_SYNC_INTERVAL),
+            (Duration::from_millis(1), Duration::from_millis(249)),
+            (Duration::from_millis(100), Duration::from_millis(150)),
+            (Duration::from_millis(249), Duration::from_millis(1)),
+            (
+                AX_IDLE_SYNC_INTERVAL - Duration::from_nanos(1),
+                Duration::from_nanos(1),
+            ),
+        ];
+        for (elapsed, remaining) in cases {
+            assert_eq!(
+                ax_sync_plan(false, Some(elapsed)),
+                AxSyncPlan::Delay(remaining),
+                "elapsed={elapsed:?}"
+            );
+            assert_eq!(elapsed + remaining, AX_IDLE_SYNC_INTERVAL);
+        }
+    }
+}

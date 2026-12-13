@@ -259,7 +259,16 @@ pub(super) fn run_timeline_target(
     projection: &DesktopProjection,
     run_id: &str,
 ) -> Option<RunTimelineTarget> {
-    let rows = projection.timeline_rows();
+    run_timeline_target_in_rows(&projection.timeline_rows(), projection, run_id)
+}
+
+/// `rows` 必须来自同一次 `timeline_rows()`。点击与 Resources AX 仍走上面的
+/// 包装；渲染路径把这一份行传进来，避免每个 Run 再分组并分配一整份。
+fn run_timeline_target_in_rows(
+    rows: &[TimelineRow],
+    projection: &DesktopProjection,
+    run_id: &str,
+) -> Option<RunTimelineTarget> {
     let mut tool_fallback = None;
     let mut row_fallback = None;
     for (row_index, row) in rows.iter().enumerate() {
@@ -629,12 +638,20 @@ impl AppView {
 
     pub(super) fn resources_element(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let servers = self.resources.servers.clone();
-        let evidence = self
-            .projection
-            .evidence_run_ids()
+        // 没有证据 Run 时不走时间线。有多个 Run 时只分组一次，定位规则与
+        // 逐次 `run_timeline_target` 相同。
+        let run_ids = self.projection.evidence_run_ids();
+        let timeline_rows: Vec<TimelineRow> = if run_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.projection.timeline_rows()
+        };
+        let evidence = run_ids
             .into_iter()
             .map(|run_id| {
-                let reveal_enabled = run_timeline_target(&self.projection, &run_id).is_some();
+                let reveal_enabled =
+                    run_timeline_target_in_rows(&timeline_rows, &self.projection, &run_id)
+                        .is_some();
                 (run_evidence_view(&self.projection, &run_id), reveal_enabled)
             })
             .collect::<Vec<_>>();

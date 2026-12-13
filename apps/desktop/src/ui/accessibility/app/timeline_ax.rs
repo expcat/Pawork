@@ -234,18 +234,13 @@ impl AppView {
             }
             list = list.child(approval_node);
         }
-        if !self.timeline_following && self.timeline_content_overflows(window) {
+        if let Some(bounds) = self.timeline_back_to_bottom_ax_bounds(window, frame) {
             list = list.child(
                 AxNode::new(
                     "timeline-back-to-bottom",
                     AxRole::Button,
                     t("timeline.ax_back_to_bottom"),
-                    AxRect::new(
-                        frame.x + frame.width - 140.0,
-                        frame.y + frame.height - 40.0,
-                        132.0,
-                        32.0,
-                    ),
+                    bounds,
                 )
                 .focused(
                     self.open_menu.is_none()
@@ -255,6 +250,43 @@ impl AppView {
             );
         }
         list
+    }
+
+    /// 回底按钮的实测框。跟随或内容未溢出时不读句柄：那一帧按钮不绘制，
+    /// 上一帧留下的矩形不能发布。没有实测框，或与时间线列 / 窗口相交后
+    /// 为空，同样不发布。
+    ///
+    /// 按钮钉在时间线列右下，阅读列在列内居中并且更窄，用列表视口相交会
+    /// 切掉仍画在列右缘的按钮。列框用本函数收到的时间线 `frame`（与列表
+    /// AX 根节点同一矩形），再与窗口视口相交。
+    fn timeline_back_to_bottom_ax_bounds(&self, window: &Window, frame: AxRect) -> Option<AxRect> {
+        if self.timeline_following || !self.timeline_content_overflows(window) {
+            return None;
+        }
+        let layout = self
+            .settings_element_layouts
+            .get("timeline-back-to-bottom")?;
+        let column = gpui::Bounds::from_corners(
+            gpui::point(gpui::px(frame.x), gpui::px(frame.y)),
+            gpui::point(
+                gpui::px(frame.x + frame.width),
+                gpui::px(frame.y + frame.height),
+            ),
+        );
+        let window_bounds = gpui::Bounds {
+            origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            size: window.viewport_size(),
+        };
+        let b = layout.bounds().intersect(&column).intersect(&window_bounds);
+        if b.size.width <= gpui::px(0.0) || b.size.height <= gpui::px(0.0) {
+            return None;
+        }
+        Some(AxRect::new(
+            b.origin.x.into(),
+            b.origin.y.into(),
+            f32::from(b.size.width).max(0.0),
+            f32::from(b.size.height).max(0.0),
+        ))
     }
 
     fn tool_row_ax_node(
@@ -821,20 +853,23 @@ impl AppView {
         text: &str,
         window: &Window,
     ) -> AxNode {
+        // 与审批按钮同一口径：布局框先与时间线列表视口相交，空框或尚未
+        // 测量都不发布，避免视口外或 0×0 的复制按钮仍带 Press。
+        let viewport = self.timeline_list.viewport_bounds();
         for copy in crate::ui::markdown::message_code_copies(event_id, text) {
-            let measured = self
-                .settings_element_layouts
-                .get(&copy.identifier)
-                .map(|layout| {
-                    let b = layout.bounds();
-                    AxRect::new(
-                        b.origin.x.into(),
-                        b.origin.y.into(),
-                        b.size.width.into(),
-                        b.size.height.into(),
-                    )
-                })
-                .unwrap_or(AxRect::new(0., 0., 0., 0.));
+            let Some(layout) = self.settings_element_layouts.get(&copy.identifier) else {
+                continue;
+            };
+            let b = layout.bounds().intersect(&viewport);
+            if b.size.width <= gpui::px(0.0) || b.size.height <= gpui::px(0.0) {
+                continue;
+            }
+            let measured = AxRect::new(
+                b.origin.x.into(),
+                b.origin.y.into(),
+                f32::from(b.size.width).max(0.0),
+                f32::from(b.size.height).max(0.0),
+            );
             node = node.child(
                 AxNode::new(
                     copy.identifier,

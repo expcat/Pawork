@@ -386,12 +386,17 @@ impl AppView {
         );
         if running {
             composer = composer.child(
-                AxNode::new("cancel", AxRole::Button, "Cancel run", action_rect)
-                    .enabled(self.can_cancel())
-                    .focused(
-                        self.open_menu.is_none() && self.composer_action_focus.is_focused(window),
-                    )
-                    .action(AxAction::Press),
+                AxNode::new(
+                    "cancel",
+                    AxRole::Button,
+                    t("composer.cancel_ax"),
+                    action_rect,
+                )
+                .enabled(self.can_cancel())
+                .focused(
+                    self.open_menu.is_none() && self.composer_action_focus.is_focused(window),
+                )
+                .action(AxAction::Press),
             );
         } else {
             composer = composer.child(

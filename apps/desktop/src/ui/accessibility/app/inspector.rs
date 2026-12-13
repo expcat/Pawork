@@ -232,10 +232,9 @@ impl AppView {
             )
         };
         let focus = self.terminal_input.read(cx).focus_handle(cx);
-        let screen = crate::ui::terminal_view::terminal_screen(
-            &self.projection.terminal.output,
-            self.projection.terminal.columns,
-            self.projection.terminal.rows,
+        let screen = crate::ui::terminal_view::cached_terminal_screen(
+            &self.terminal_screen_cache,
+            &self.projection.terminal,
             window,
         );
         let output = tail_chars(
@@ -299,15 +298,17 @@ impl AppView {
             t("changes.no_workspace").into()
         } else {
             match &self.changes.fetch {
-                ChangesFetch::Idle => "idle".into(),
-                ChangesFetch::Fetching => "loading".into(),
-                ChangesFetch::Ready => format!("ready · {} files", self.changes.files.len()),
-                ChangesFetch::Failed(reason) => format!("failed · {reason}"),
+                ChangesFetch::Idle => t("inspector.ax_idle").into(),
+                ChangesFetch::Fetching => t("inspector.ax_loading").into(),
+                ChangesFetch::Ready => {
+                    t("changes.ax_ready").replace("{}", &self.changes.files.len().to_string())
+                }
+                ChangesFetch::Failed(reason) => format!("{} · {reason}", t("inspector.ax_failed")),
             }
         };
         let mut description = format!("{} · {state}", t("changes.scope_note"));
         if let Some(reason) = &self.changes.stale_reason {
-            description.push_str(&format!(" · stale · {reason}"));
+            description.push_str(&format!(" · {} · {reason}", t("inspector.ax_stale")));
         }
         if self.changes.tab == ChangesTab::Summary
             && matches!(
@@ -474,14 +475,15 @@ impl AppView {
 
     fn resources_ax(&self, window: &Window, frame: AxRect) -> AxNode {
         let state = match &self.resources.fetch {
-            ResourcesFetch::Idle => "idle".into(),
-            ResourcesFetch::Fetching => "loading".into(),
-            ResourcesFetch::Ready => format!("ready · {} servers", self.resources.servers.len()),
-            ResourcesFetch::Failed(reason) => format!("failed · {reason}"),
+            ResourcesFetch::Idle => t("inspector.ax_idle").into(),
+            ResourcesFetch::Fetching => t("inspector.ax_loading").into(),
+            ResourcesFetch::Ready => t("resources.ax_ready")
+                .replace("{}", &self.resources.servers.len().to_string()),
+            ResourcesFetch::Failed(reason) => format!("{} · {reason}", t("inspector.ax_failed")),
         };
-        let mut description = format!("Run evidence and configured MCP candidates · {state}");
+        let mut description = format!("{} · {state}", t("resources.ax_scope"));
         if let Some(reason) = &self.resources.stale_reason {
-            description.push_str(&format!(" · stale · {reason}"));
+            description.push_str(&format!(" · {} · {reason}", t("inspector.ax_stale")));
         }
         let rect = |id: &str, clip| {
             self.resources

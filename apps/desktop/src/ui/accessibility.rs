@@ -307,6 +307,11 @@ impl AxBridge {
         tree.validate()?;
         Ok(false)
     }
+
+    /// 非 macOS 没有原生子树查询入口，辅助功能客户端不会把窗口标成已读取。
+    pub fn client_seen(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

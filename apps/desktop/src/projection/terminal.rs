@@ -9,13 +9,16 @@ use super::DesktopProjection;
 ///
 /// cwd 只承载 Host 可证事实：快照缺 cwd 键（旧 Host / 记账缺失）时用
 /// [TERMINAL_CWD_UNKNOWN] 诚实占位，不臆造工作区根 "."。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TerminalState {
     pub session_id: Option<String>,
     /// Host snapshot 的 owner_session；Desktop 将其解释为 terminal 所属
     /// workspace，而不是当前打开的 task/session。
     pub workspace_id: Option<String>,
     pub output: String,
+    /// 这份 output 的单调修订号。只在 output 字节变化时增加，显示层用它跳过重复解析。
+    /// 不参与相等性：列表副本和当前视图的计数可以暂时不一致，选择终端时不能因此被当成内容切换。
+    pub output_revision: u64,
     /// 最近一次 I/O 失败，仅作本地反馈，不改变 Host 的进程状态。
     pub last_error: Option<String>,
     pub columns: u16,
@@ -36,9 +39,20 @@ pub struct TerminalState {
 /// Host 快照未提供 cwd 时的诚实占位（区别于「将创建在工作区根」的 "."）。
 pub(crate) const TERMINAL_CWD_UNKNOWN: &str = "unknown";
 
-/// 终端滚动视图的本地缓冲上限：超限从最旧处裁剪，保留最新输出。
+/// 终端滚动视图裁剪后的本地缓冲上限：保留最新输出。
 /// 显示层不是完整 VT emulator，只承诺可回读的尾部滚动内容。
-const TERMINAL_OUTPUT_MAX_BYTES: usize = 256 * 1024;
+/// 追加路径允许暂时超过该上限，见 [`TERMINAL_OUTPUT_SLACK_BYTES`]。
+pub(super) const TERMINAL_OUTPUT_MAX_BYTES: usize = 256 * 1024;
+
+/// 上限之上允许再增长的余量。缓冲打满后若每块输出都前移约 256 KiB，
+/// 高吞吐时会在 UI 线程上反复 memmove；攒满余量再一次性裁回上限，
+/// 使这次移动大约每 64 KiB 才发生一次。
+pub(super) const TERMINAL_OUTPUT_SLACK_BYTES: usize = 64 * 1024;
+
+/// 从应裁位置向后寻找换行、对齐到下一行行首的最大距离。
+/// 窗口内没有换行（超长行，或控制序列中途没有换行）时退回字符边界，
+/// 避免为了对齐而无限保留旧输出。
+pub(super) const TERMINAL_OUTPUT_LINE_ALIGN_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalAvailability {
@@ -47,12 +61,45 @@ pub enum TerminalAvailability {
     Failed { reason: String },
 }
 
+impl PartialEq for TerminalState {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            session_id,
+            workspace_id,
+            output,
+            output_revision: _,
+            last_error,
+            columns,
+            rows,
+            cwd,
+            runtime_state,
+            dropped_events,
+            resize_confirmed,
+            availability,
+        } = self;
+        *session_id == other.session_id
+            && *workspace_id == other.workspace_id
+            && *output == other.output
+            && *last_error == other.last_error
+            && *columns == other.columns
+            && *rows == other.rows
+            && *cwd == other.cwd
+            && *runtime_state == other.runtime_state
+            && *dropped_events == other.dropped_events
+            && *resize_confirmed == other.resize_confirmed
+            && *availability == other.availability
+    }
+}
+
+impl Eq for TerminalState {}
+
 impl Default for TerminalState {
     fn default() -> Self {
         Self {
             session_id: None,
             workspace_id: None,
             output: String::new(),
+            output_revision: 0,
             last_error: None,
             columns: 80,
             rows: 24,
@@ -132,16 +179,17 @@ impl TerminalState {
         };
     }
 
-    /// 追加一段输出并维持缓冲上限（按 UTF-8 字符边界裁掉最旧内容）。
+    /// 追加一段输出。长度可以暂时超过上限，直到再超出余量才从最旧处裁回。
+    /// 裁剪点优先落在换行之后，使保留内容从行首开始，避免把 ANSI 序列或
+    /// 一行文字从中间切开后在滚动历史顶部留下乱码或错色。
     fn append_output(&mut self, delta: &str) {
-        self.output.push_str(delta);
-        if self.output.len() > TERMINAL_OUTPUT_MAX_BYTES {
-            let excess = self.output.len() - TERMINAL_OUTPUT_MAX_BYTES;
-            let mut cut = excess;
-            while !self.output.is_char_boundary(cut) {
-                cut += 1;
+        // 空增量不改变可见字节；裁剪与这次追加算同一次内容变化。
+        if !delta.is_empty() {
+            self.output.push_str(delta);
+            if self.output.len() > TERMINAL_OUTPUT_MAX_BYTES + TERMINAL_OUTPUT_SLACK_BYTES {
+                self.trim_output_prefix();
             }
-            self.output.drain(0..cut);
+            self.output_revision = self.output_revision.saturating_add(1);
         }
         // Replay 可能在当前 snapshot 之后补到 terminal 的历史输出。
         // exited/killed 等 snapshot 终态是更强事实，不能被旧输出复活。
@@ -152,6 +200,34 @@ impl TerminalState {
         {
             self.runtime_state = Some("running".into());
             self.availability = TerminalAvailability::Ready;
+        }
+    }
+
+    /// 丢掉最旧前缀，使长度不超过上限，并尽量从行首开始。
+    /// 只把裁剪点向后移，因此保留的一定是最新后缀，且仍不超过上限。
+    fn trim_output_prefix(&mut self) {
+        let len = self.output.len();
+        if len <= TERMINAL_OUTPUT_MAX_BYTES {
+            return;
+        }
+        let mut cut = len - TERMINAL_OUTPUT_MAX_BYTES;
+        let window_end = cut
+            .saturating_add(TERMINAL_OUTPUT_LINE_ALIGN_BYTES)
+            .min(len);
+        let bytes = self.output.as_bytes();
+        if let Some(rel) = bytes[cut..window_end]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
+            // `\n` 是单字节字符，其后即为下一行行首，也是字符边界。
+            cut += rel + 1;
+        } else {
+            while cut < len && !self.output.is_char_boundary(cut) {
+                cut += 1;
+            }
+        }
+        if cut > 0 {
+            self.output.drain(0..cut);
         }
     }
 
@@ -242,7 +318,7 @@ impl DesktopProjection {
         if self.active_workspace_id() == Some(workspace_id.as_str())
             || self.terminal.workspace_id.as_deref() == Some(workspace_id.as_str())
         {
-            self.terminal = terminal;
+            self.install_terminal(terminal);
         }
     }
 
@@ -396,7 +472,7 @@ impl DesktopProjection {
             && (self.active_workspace_id() == Some(workspace_id)
                 || self.terminal.workspace_id.as_deref() == Some(workspace_id))
         {
-            self.terminal = failed;
+            self.install_terminal(failed);
         }
     }
 
@@ -422,20 +498,28 @@ impl DesktopProjection {
         update: impl Fn(&mut TerminalState),
     ) -> bool {
         let mut found = false;
-        if let Some(terminal) = self
+        // 列表条目与当前视图分开落笔；内容没变时保留当前视图的修订号。
+        let synced = if let Some(terminal) = self
             .terminals
             .iter_mut()
             .find(|terminal| terminal.session_id.as_deref() == Some(terminal_session_id))
         {
             update(terminal);
             found = true;
-            if self.terminal.session_id.as_deref() == Some(terminal_session_id) {
-                self.terminal = terminal.clone();
-            }
+            (self.terminal.session_id.as_deref() == Some(terminal_session_id))
+                .then(|| terminal.clone())
         } else if self.terminal.session_id.as_deref() == Some(terminal_session_id) {
             update(&mut self.terminal);
             self.terminals.push(self.terminal.clone());
             found = true;
+            None
+        } else {
+            None
+        };
+        if let Some(next) = synced {
+            if self.terminal != next {
+                self.install_terminal(next);
+            }
         }
         found
     }
@@ -464,7 +548,7 @@ impl DesktopProjection {
         if self.terminal == selected {
             return false;
         }
-        self.terminal = selected;
+        self.install_terminal(selected);
         true
     }
 
@@ -495,9 +579,11 @@ impl DesktopProjection {
                 workspace_id: workspace_id.map(str::to_string),
                 ..TerminalState::default()
             });
-        let changed = self.terminal != selected;
-        self.terminal = selected;
-        changed
+        if self.terminal == selected {
+            return false;
+        }
+        self.install_terminal(selected);
+        true
     }
 
     pub fn mark_terminals_stale(&mut self, reason: impl Into<String>) {
@@ -524,8 +610,22 @@ impl DesktopProjection {
             .terminals
             .iter()
             .find(|terminal| terminal.session_id == self.terminal.session_id)
+            .cloned()
         {
-            self.terminal = current.clone();
+            if self.terminal != current {
+                self.install_terminal(current);
+            }
         }
+    }
+
+    /// 换上当前可见终端。output 字节变了才推进修订号。
+    /// 快照合并会把旧 output 拷到新结构上；内容没变时沿用原修订号，避免屏幕缓存误命中更早的空输出。
+    fn install_terminal(&mut self, mut next: TerminalState) {
+        next.output_revision = if self.terminal.output == next.output {
+            self.terminal.output_revision
+        } else {
+            self.terminal.output_revision.saturating_add(1)
+        };
+        self.terminal = next;
     }
 }

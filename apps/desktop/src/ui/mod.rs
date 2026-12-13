@@ -592,6 +592,8 @@ pub struct AppView {
     timeline_list_rev: u64,
     timeline_list_count: usize,
     terminal_scroll: FollowScroll,
+    /// 终端输出解析缓存。修订号、终端、尺寸与 rem 未变时复用，避免每帧重解析。
+    terminal_screen_cache: terminal_view::TerminalScreenCache,
     /// 每个 PTY 独立串行写入，键盘连打合并到其在途队列。
     terminal_pending_write: HashSet<String>,
     terminal_queued_write: HashMap<String, String>,
@@ -682,6 +684,15 @@ pub struct AppView {
     ax_bridge: Option<accessibility::AxBridge>,
     /// 避免同一 AX 投影错误在每帧重复刷屏。
     ax_error_reported: bool,
+    /// 上次完整 AX 同步的执行器时钟。None 表示还没有同步过。
+    ax_synced_at: Option<std::time::Instant>,
+    /// 无人读取时挂起的一次尾随同步，同一时刻至多一个。
+    /// 任务只持有 WeakEntity。不要在任务自己的 poll 里丢弃这个句柄：
+    /// gpui Task 的 Drop 会取消正在运行的 future。
+    ax_trailing_sync: Option<gpui::Task<()>>,
+    /// 尾随任务已登记且尚未把树发布出去。完成的任务仍占着上面的槽，
+    /// 不能用句柄是否为 Some 判断还要不要再登记。
+    ax_trailing_armed: bool,
     /// session_get 分页是否进行中（open_session 置位，complete / 失败复位）。
     timeline_paging: bool,
     /// 距上个 1s tick 是否有新 ControllerEvent（有则本 tick 视为未静默）。
@@ -1014,6 +1025,7 @@ impl AppView {
             timeline_list_rev: 0,
             timeline_list_count: 0,
             terminal_scroll: FollowScroll::new(),
+            terminal_screen_cache: terminal_view::TerminalScreenCache::new(),
             subagent_conversation_scroll: FollowScroll::new(),
             subagent_refresh_layout: ScrollHandle::new(),
             activity_popover_layout: ScrollHandle::new(),
@@ -1065,6 +1077,9 @@ impl AppView {
             barriers: BarrierSink::new(barrier_dir),
             ax_bridge: None,
             ax_error_reported: false,
+            ax_synced_at: None,
+            ax_trailing_sync: None,
+            ax_trailing_armed: false,
             timeline_paging: false,
             controller_event_pending: false,
             focus_handle: cx.focus_handle(),
@@ -3896,12 +3911,14 @@ impl Render for AppView {
                 cx.defer_in(window, |_view, _window, cx| cx.notify());
             }
         }
-        // 这些控件的 AX 读取 GPUI 实测布局；首帧及滚动后的 prepaint 完成后
-        // 再同步一次，不依赖网络事件或 Run 时钟刷新，也不产生重绘循环。
+        // 只在下一帧开头同步：上一帧 prepaint 已经结束，布局与画面一致。
+        // render 中途是本帧状态加上一帧布局，而且会把全量建树打到每帧两次。
         if self.ax_bridge.is_some() {
             let view = cx.entity().downgrade();
             window.on_next_frame(move |window, cx| {
-                let _ = view.update(cx, |view, cx| view.sync_accessibility(window, cx));
+                let _ = view.update(cx, |view, cx| {
+                    view.sync_accessibility_after_frame(window, cx)
+                });
             });
         }
         let connected = matches!(
@@ -3963,7 +3980,6 @@ impl Render for AppView {
         if inspector_animating {
             window.request_animation_frame();
         }
-        self.sync_accessibility(window, cx);
 
         let (activity_trigger_visible, activity_popover_open) = activity_header_visibility(
             placement.is_visible(),

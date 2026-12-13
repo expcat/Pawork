@@ -1,5 +1,7 @@
 //! Timeline 渲染行组装与摘要文案（render / AX 同源）。
 
+use std::collections::HashSet;
+
 use pawork_client::{TimelineItemKind, TimelinePage};
 
 use crate::ui::i18n::t;
@@ -128,6 +130,22 @@ impl DesktopProjection {
     }
     pub fn timeline_rows(&self) -> Vec<TimelineRow> {
         let entries = &self.timeline.entries;
+        // 逆序一趟记下「下标之后是否已有同一 run_id 的 RunState」（含终态与非终态）。
+        // run_id 为 None 的相位不入集合：没有可归并的 Run，后续条目不能把它标成已取代。
+        let superseded = {
+            let mut superseded = vec![false; entries.len()];
+            let mut later_run_state: HashSet<&str> = HashSet::new();
+            for ix in (0..entries.len()).rev() {
+                if !matches!(entries[ix].kind, TimelineEntryKind::RunState(_)) {
+                    continue;
+                }
+                let Some(run_id) = entries[ix].run_id.as_deref() else {
+                    continue;
+                };
+                superseded[ix] = !later_run_state.insert(run_id);
+            }
+            superseded
+        };
         let mut rows = Vec::new();
         let mut ix = 0;
         while ix < entries.len() {
@@ -193,11 +211,7 @@ impl DesktopProjection {
                             group: None,
                             terminal: ix,
                         });
-                    } else if !entries[ix + 1..].iter().any(|next| {
-                        entries[ix].run_id.is_some()
-                            && next.run_id == entries[ix].run_id
-                            && matches!(next.kind, TimelineEntryKind::RunState(_))
-                    }) {
+                    } else if !superseded[ix] {
                         // 只投影该 Run 最新相位；原始事件仍完整留在 reducer。
                         rows.push(TimelineRow::RunPhase { entry_index: ix });
                     }

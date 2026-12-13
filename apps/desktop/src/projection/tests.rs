@@ -1597,6 +1597,108 @@ fn run_status_label_terminal_without_persisted_usage_shows_unknown() {
 }
 
 #[test]
+fn visible_token_segments_match_concat_and_idle_run_is_unknown() {
+    use super::session::{estimate_visible_tokens, VisibleTokenEstimate};
+
+    // 中英混排，且有一段从英文单词中间切开，最后一段只有空白。
+    // latin 必须跨段保留，不能各段取整后再相加。
+    let segments = ["中ab", "cd文", "xy", " z ", "\t"];
+    let joined = segments.concat();
+    let mut estimate = VisibleTokenEstimate::new();
+    for segment in segments {
+        estimate.feed(segment);
+    }
+    let segmented = estimate.finish();
+    assert_eq!(segmented, estimate_visible_tokens(&joined));
+    let separate: u64 = segments
+        .iter()
+        .map(|segment| estimate_visible_tokens(segment))
+        .sum();
+    assert_ne!(segmented, separate);
+
+    let mut projection = DesktopProjection::default();
+    projection.active_run_id = Some("r-1".into());
+    projection.timeline.entries = vec![
+        raw_entry(
+            1,
+            TimelineEntryKind::UserMessage {
+                text: "中ab".into(),
+            },
+            Some("r-1"),
+        ),
+        raw_entry(
+            2,
+            TimelineEntryKind::AssistantMessage { text: "he".into() },
+            Some("r-1"),
+        ),
+        raw_entry(
+            3,
+            TimelineEntryKind::UserMessage {
+                text: "cd文".into(),
+            },
+            Some("r-1"),
+        ),
+        raw_entry(
+            4,
+            TimelineEntryKind::AssistantMessage { text: "ll".into() },
+            Some("r-1"),
+        ),
+        raw_entry(
+            5,
+            TimelineEntryKind::UserMessage { text: "xy".into() },
+            Some("r-1"),
+        ),
+        raw_entry(
+            6,
+            TimelineEntryKind::Thinking {
+                text: "o尾".into()
+            },
+            Some("r-1"),
+        ),
+        raw_entry(
+            7,
+            TimelineEntryKind::UserMessage { text: " z ".into() },
+            Some("r-1"),
+        ),
+        raw_entry(
+            8,
+            TimelineEntryKind::UserMessage { text: "\t".into() },
+            Some("r-1"),
+        ),
+        // 其它 Run 的正文不计入本轮预览。
+        raw_entry(
+            9,
+            TimelineEntryKind::UserMessage {
+                text: "zzzzzzzz".into(),
+            },
+            Some("r-other"),
+        ),
+        raw_entry(
+            10,
+            TimelineEntryKind::AssistantMessage {
+                text: "其他".into(),
+            },
+            Some("r-other"),
+        ),
+    ];
+    let live = projection.run_usage_display(Some("r-1"), 5_000);
+    assert!(live.live);
+    assert!(live.estimated);
+    assert!(live.tok_s.is_none());
+    assert_eq!(live.input_tokens, Some(segmented));
+    assert_eq!(live.output_tokens, Some(estimate_visible_tokens("hello尾")));
+
+    projection.active_run_id = None;
+    let idle = projection.run_usage_display(Some("r-1"), 9_000);
+    assert!(!idle.live);
+    assert!(!idle.estimated);
+    assert_eq!(idle.input_tokens, None);
+    assert_eq!(idle.output_tokens, None);
+    assert_eq!(idle.input_text(), "—");
+    assert_eq!(idle.output_text(), "—");
+}
+
+#[test]
 fn timeline_rows_append_live_metrics_until_terminal() {
     let mut projection = DesktopProjection::default();
     projection.timeline.entries = vec![raw_entry(
@@ -2469,7 +2571,7 @@ fn task_rail_groups_date_then_project_and_keeps_unassigned() {
             session_entry_in("s-yesterday", "Y", now - day_ms(1), Some("ws-alpha")),
             session_entry_in("s-week", "W", now - day_ms(3), Some("ws-beta")),
             session_entry_in("s-old", "Old", now - day_ms(20), Some("ws-alpha")),
-            session_entry("s-orphan", "Orphan", now - 10),
+            session_entry("s-orphan", "Orphan", now - day_ms(1)),
         ],
     );
     let projection = DesktopProjection::from_snapshot(&snapshot);
@@ -3054,6 +3156,91 @@ fn terminal_output_waits_for_workspace_receipt_before_becoming_visible() {
     projection.select_terminal_for_workspace(Some("ws-a"));
     assert_eq!(projection.terminal.session_id.as_deref(), Some("term-a"));
     assert_eq!(projection.terminal.output, "shell$ ");
+}
+
+#[test]
+fn terminal_output_trims_back_to_line_start_after_slack() {
+    use super::terminal::{TERMINAL_OUTPUT_MAX_BYTES, TERMINAL_OUTPUT_SLACK_BYTES};
+
+    let max = TERMINAL_OUTPUT_MAX_BYTES;
+    let slack = TERMINAL_OUTPUT_SLACK_BYTES;
+    let line_len = 32;
+    let xline = format!("{}\n", "x".repeat(line_len - 1));
+    let old_line = format!("OLD{}\n", "a".repeat(line_len - 4));
+    let new_line = format!("NEW{}\n", "b".repeat(line_len - 4));
+    assert_eq!(xline.len(), line_len);
+    assert_eq!(old_line.len(), line_len);
+    assert_eq!(new_line.len(), line_len);
+    let total = max + slack;
+    assert_eq!(total % line_len, 0);
+    let lines = total / line_len;
+    let mut within = String::with_capacity(total);
+    within.push_str(&old_line);
+    within.push_str(&xline.repeat(lines - 2));
+    within.push_str(&new_line);
+    assert_eq!(within.len(), total);
+
+    let mut projection = DesktopProjection::default();
+    projection.apply_terminal_output("term-1", &within[..max]);
+    assert_eq!(projection.terminals.len(), 1);
+    assert_eq!(projection.terminals[0].output.len(), max);
+    // 上限之上、余量之内不裁，最旧行仍在。
+    projection.apply_terminal_output("term-1", &within[max..]);
+    assert_eq!(projection.terminals[0].output.len(), total);
+    assert!(projection.terminals[0].output.starts_with("OLD"));
+    assert!(projection.terminals[0].output.ends_with(&new_line));
+
+    // 越过余量才裁；裁剪不能跳过运行态回写。
+    projection.terminals[0].runtime_state = None;
+    projection.terminals[0].availability = TerminalAvailability::Stale {
+        reason: "not started".into(),
+    };
+    projection.apply_terminal_output("term-1", "Z");
+    let output = &projection.terminals[0].output;
+    let full = format!("{within}Z");
+    assert!(output.len() <= max);
+    assert!(full.ends_with(output.as_str()));
+    assert!(output.starts_with(&xline));
+    assert!(output.ends_with('Z'));
+    assert!(output.contains("NEW"));
+    assert!(!output.contains("OLD"));
+    assert_eq!(
+        projection.terminals[0].runtime_state.as_deref(),
+        Some("running")
+    );
+    assert_eq!(
+        projection.terminals[0].availability,
+        TerminalAvailability::Ready
+    );
+}
+
+#[test]
+fn terminal_output_trims_unbroken_multibyte_line_on_char_boundary() {
+    use super::terminal::{TERMINAL_OUTPUT_MAX_BYTES, TERMINAL_OUTPUT_SLACK_BYTES};
+
+    let max = TERMINAL_OUTPUT_MAX_BYTES;
+    let target = max + TERMINAL_OUTPUT_SLACK_BYTES + 1;
+    assert_eq!(target % "你".len(), 0);
+    let cut = target - max;
+    let chars = target / "你".len();
+    let mut text = "你".repeat(chars - 2);
+    text.push_str("尾巴");
+    assert_eq!(text.len(), target);
+    // 应裁位置落在一个「你」的内部。
+    assert!(!text.is_char_boundary(cut));
+
+    let mut projection = DesktopProjection::default();
+    projection.apply_terminal_output("term-1", &text);
+    let output = &projection.terminals[0].output;
+    assert!(output.len() <= max);
+    // 无换行时只退到最近的字符边界，不会把整窗再丢掉。
+    assert!(output.len() + "你".len() > max);
+    assert!(text.ends_with(output.as_str()));
+    assert!(output.starts_with('你'));
+    assert!(output.ends_with("尾巴"));
+    assert!(output
+        .chars()
+        .all(|ch| ch == '你' || ch == '尾' || ch == '巴'));
 }
 
 #[test]
@@ -3776,6 +3963,65 @@ fn timeline_rows_terminal_absorbs_obsolete_phases() {
 }
 
 #[test]
+fn timeline_rows_keep_latest_phase_across_interleaved_runs() {
+    let mut projection = DesktopProjection::default();
+    projection.timeline.entries = vec![
+        raw_entry(
+            1,
+            TimelineEntryKind::UserMessage { text: "go".into() },
+            Some("r-1"),
+        ),
+        raw_entry(
+            2,
+            TimelineEntryKind::RunState("streaming".into()),
+            Some("r-1"),
+        ),
+        raw_entry(
+            3,
+            TimelineEntryKind::RunState("created".into()),
+            Some("r-2"),
+        ),
+        // 后面还有别的 Run 与无 run 相位，但 r-3 没有更新的 RunState。
+        raw_entry(4, TimelineEntryKind::RunState("solo".into()), Some("r-3")),
+        raw_entry(5, TimelineEntryKind::RunState("detached".into()), None),
+        raw_entry(
+            6,
+            TimelineEntryKind::Thinking { text: "hmm".into() },
+            Some("r-2"),
+        ),
+        raw_entry(7, TimelineEntryKind::RunState("tool".into()), Some("r-1")),
+        raw_entry(
+            8,
+            TimelineEntryKind::RunState("streaming".into()),
+            Some("r-2"),
+        ),
+        // 无 run_id 的相位互不取代，两条都投影。
+        raw_entry(9, TimelineEntryKind::RunState("again".into()), None),
+        terminal_entry(10, ForkBoundary::Failed),
+        raw_entry(
+            11,
+            TimelineEntryKind::AssistantMessage { text: " \n".into() },
+            Some("r-1"),
+        ),
+    ];
+    assert_eq!(
+        projection.timeline_rows(),
+        vec![
+            TimelineRow::Message { entry_index: 0 },
+            TimelineRow::RunPhase { entry_index: 3 },
+            TimelineRow::RunPhase { entry_index: 4 },
+            TimelineRow::Thinking { entry_index: 5 },
+            TimelineRow::RunPhase { entry_index: 7 },
+            TimelineRow::RunPhase { entry_index: 8 },
+            TimelineRow::RunSummary {
+                group: None,
+                terminal: 9,
+            },
+        ]
+    );
+}
+
+#[test]
 fn run_summary_and_footer_texts_map_terminal_boundaries_only() {
     let completed = terminal_entry(1, ForkBoundary::Completed);
     assert_eq!(
@@ -3967,5 +4213,160 @@ fn model_reasoning_receipt_updates_composer_catalog() {
     assert_eq!(
         projection.models[0].effort_options(),
         vec!["low".to_string(), "high".to_string()]
+    );
+}
+
+/// 可见 output 的修订号只在字节变化时推进：空追加、尺寸、重选当前终端、
+/// 写到别的终端、切到一份相同字节、以及快照把同一份 output 拷回来，都不推进。
+#[test]
+fn terminal_output_revision_advances_only_when_visible_output_changes() {
+    let mut projection = DesktopProjection::default();
+    assert_eq!(projection.terminal.output_revision, 0);
+    projection.workspace_id = Some("ws-a".into());
+    projection.apply_terminal_created("ws-a".into(), "term-a".into());
+    assert_eq!(projection.terminal.session_id.as_deref(), Some("term-a"));
+    assert_eq!(projection.terminal.output_revision, 0);
+
+    assert!(projection.apply_terminal_output("term-a", "hello"));
+    assert_eq!(projection.terminal.output, "hello");
+    assert_eq!(projection.terminal.output_revision, 1);
+
+    let stable = projection.terminal.output_revision;
+    assert!(projection.apply_terminal_output("term-a", ""));
+    assert!(!projection.select_terminal("term-a"));
+    assert!(projection.apply_terminal_resize("term-a", 100, 40));
+    assert!(!projection.select_terminal_for_workspace(Some("ws-a")));
+    assert_eq!(projection.terminal.output, "hello");
+    assert_eq!(projection.terminal.output_revision, stable);
+
+    projection.apply_terminal_created("ws-b".into(), "term-b".into());
+    assert_eq!(projection.terminal.session_id.as_deref(), Some("term-a"));
+    assert!(!projection.apply_terminal_output("term-b", "other"));
+    assert_eq!(projection.terminal.output, "hello");
+    assert_eq!(projection.terminal.output_revision, stable);
+    let (background_output, background_revision) = projection
+        .terminals
+        .iter()
+        .find(|terminal| terminal.session_id.as_deref() == Some("term-b"))
+        .map(|terminal| (terminal.output.clone(), terminal.output_revision))
+        .expect("background terminal");
+    assert_eq!(background_output, "other");
+    assert!(background_revision > 0);
+
+    assert!(projection.select_terminal("term-b"));
+    assert_eq!(projection.terminal.output, "other");
+    assert!(projection.terminal.output_revision > stable);
+    let on_other = projection.terminal.output_revision;
+    assert!(projection.select_terminal("term-a"));
+    assert_eq!(projection.terminal.output, "hello");
+    assert!(projection.terminal.output_revision > on_other);
+
+    let mut same = DesktopProjection::default();
+    same.workspace_id = Some("ws-a".into());
+    same.apply_terminal_created("ws-a".into(), "term-a".into());
+    assert!(same.apply_terminal_output("term-a", "same"));
+    same.apply_terminal_created("ws-a".into(), "term-b".into());
+    assert_eq!(same.terminal.session_id.as_deref(), Some("term-b"));
+    assert!(same.terminal.output.is_empty());
+    assert!(same.apply_terminal_output("term-b", "same"));
+    let before_same = same.terminal.output_revision;
+    assert!(same.select_terminal("term-a"));
+    assert_eq!(same.terminal.output, "same");
+    assert_eq!(same.terminal.session_id.as_deref(), Some("term-a"));
+    assert_eq!(same.terminal.output_revision, before_same);
+
+    let mut cleared = DesktopProjection::default();
+    cleared.workspace_id = Some("ws-a".into());
+    cleared.apply_terminal_created("ws-a".into(), "term-a".into());
+    assert!(cleared.apply_terminal_output("term-a", "gone"));
+    let before_clear = cleared.terminal.output_revision;
+    assert!(cleared.remove_terminal("term-a"));
+    assert!(cleared.terminals.is_empty());
+    assert_eq!(cleared.terminal.session_id, None);
+    assert!(cleared.terminal.output.is_empty());
+    assert!(cleared.terminal.output_revision > before_clear);
+
+    let mut reset = DesktopProjection::default();
+    reset.workspace_id = Some("ws-a".into());
+    reset.apply_terminal_created("ws-a".into(), "term-a".into());
+    assert!(reset.apply_terminal_output("term-a", "hello"));
+    let before_reset = reset.terminal.output_revision;
+    assert!(reset.select_terminal_for_workspace(Some("ws-none")));
+    assert!(reset.terminal.output.is_empty());
+    assert_eq!(reset.terminal.workspace_id.as_deref(), Some("ws-none"));
+    assert!(reset.terminal.output_revision > before_reset);
+
+    let mut restored = DesktopProjection::default();
+    restored.workspace_id = Some("ws-a".into());
+    restored.apply_terminal_created("ws-a".into(), "term-a".into());
+    assert!(restored.apply_terminal_output("term-a", "hello"));
+    let before_snapshot = restored.terminal.output_revision;
+    let snapshot: Snapshot = serde_json::from_value(json!({
+        "instance_id": "instance-1",
+        "snapshot_sequence": 0,
+        "generated_at": 1,
+        "sections": [
+            { "kind": "workspaces", "revision": 1, "data": [
+                { "id": "ws-a", "name": "A" }
+            ]},
+            { "kind": "terminal_sessions", "revision": 1, "data": [
+                { "terminal_session_id": "term-a", "owner_session": "ws-a",
+                  "state": "running", "columns": 80, "rows": 24 }
+            ]}
+        ]
+    }))
+    .expect("snapshot");
+    restored.merge_snapshot(&snapshot);
+    assert_eq!(restored.terminal.session_id.as_deref(), Some("term-a"));
+    assert_eq!(restored.terminal.output, "hello");
+    assert_eq!(restored.terminal.output_revision, before_snapshot);
+}
+
+/// 越过余量的那一次追加会裁掉最旧前缀，并且只把可见修订号推进一次。
+#[test]
+fn terminal_output_revision_advances_when_trim_discards_prefix() {
+    use super::terminal::{TERMINAL_OUTPUT_MAX_BYTES, TERMINAL_OUTPUT_SLACK_BYTES};
+
+    let max = TERMINAL_OUTPUT_MAX_BYTES;
+    let slack = TERMINAL_OUTPUT_SLACK_BYTES;
+    let line_len = 32;
+    let xline = format!("{}\n", "x".repeat(line_len - 1));
+    let old_line = format!("OLD{}\n", "a".repeat(line_len - 4));
+    let new_line = format!("NEW{}\n", "b".repeat(line_len - 4));
+    let total = max + slack;
+    let lines = total / line_len;
+    let mut within = String::with_capacity(total);
+    within.push_str(&old_line);
+    within.push_str(&xline.repeat(lines - 2));
+    within.push_str(&new_line);
+    assert_eq!(within.len(), total);
+
+    let mut projection = DesktopProjection::default();
+    projection.workspace_id = Some("ws-a".into());
+    projection.apply_terminal_created("ws-a".into(), "term-1".into());
+    assert_eq!(projection.terminal.output_revision, 0);
+
+    assert!(projection.apply_terminal_output("term-1", &within[..max]));
+    assert_eq!(projection.terminal.output_revision, 1);
+    assert_eq!(projection.terminal.output.len(), max);
+    assert!(projection.terminal.output.starts_with("OLD"));
+    assert_eq!(
+        projection.terminal.output_revision,
+        projection.terminals[0].output_revision
+    );
+
+    assert!(projection.apply_terminal_output("term-1", &within[max..]));
+    assert_eq!(projection.terminal.output_revision, 2);
+    assert_eq!(projection.terminal.output.len(), total);
+    assert!(projection.terminal.output.starts_with("OLD"));
+
+    assert!(projection.apply_terminal_output("term-1", "Z"));
+    assert_eq!(projection.terminal.output_revision, 3);
+    assert!(projection.terminal.output.len() <= max);
+    assert!(!projection.terminal.output.contains("OLD"));
+    assert!(projection.terminal.output.ends_with('Z'));
+    assert_eq!(
+        projection.terminal.output_revision,
+        projection.terminals[0].output_revision
     );
 }

@@ -121,15 +121,16 @@ impl AppView {
 
     pub(super) fn quick_search_results(&self) -> Vec<SearchResult> {
         let query = self.quick_search.query.trim();
+        // 查询小写只分配一次；任务、面板与浏览器条目复用同一份。
+        let query_lower = query.to_lowercase();
+        let matches_query =
+            |text: &str| query.is_empty() || text.to_lowercase().contains(&query_lower);
         let connected = matches!(
             self.projection.connection,
             ConnectionState::Connected { .. }
         );
         let mut results = Vec::new();
         if connected {
-            let matches = |text: &str| {
-                query.is_empty() || text.to_lowercase().contains(&query.to_lowercase())
-            };
             let mut tasks = self.projection.sessions.iter().collect::<Vec<_>>();
             tasks.sort_by(|a, b| {
                 b.updated_at_ms
@@ -139,7 +140,7 @@ impl AppView {
             for task in tasks {
                 let project = self.projection.workspace_name(task.workspace_id.as_deref());
                 let title = i18n::session_title(&task.title).to_owned();
-                if matches(&format!("{title} {project}")) {
+                if matches_query(&format!("{title} {project}")) {
                     results.push(SearchResult {
                         target: SearchTarget::Task(task.session_id.clone()),
                         title,
@@ -180,9 +181,6 @@ impl AppView {
             }
         }
         if connected {
-            let matches = |text: &str| {
-                query.is_empty() || text.to_lowercase().contains(&query.to_lowercase())
-            };
             for (tab, key, aliases) in [
                 (InspectorTab::Changes, "quick.changes", "changes diff 变更"),
                 (InspectorTab::Terminal, "quick.terminal", "terminal 终端"),
@@ -197,7 +195,7 @@ impl AppView {
                     "resources mcp 资源",
                 ),
             ] {
-                if matches(&format!("{} {aliases}", t(key))) {
+                if matches_query(&format!("{} {aliases}", t(key))) {
                     results.push(SearchResult {
                         target: SearchTarget::Panel(tab),
                         title: t(key).into(),
@@ -207,14 +205,10 @@ impl AppView {
                 }
             }
         }
-        if query.is_empty()
-            || format!(
-                "{} browser web localhost 网页 浏览器",
-                t("inspector.tab_browser")
-            )
-            .to_lowercase()
-            .contains(&query.to_lowercase())
-        {
+        if matches_query(&format!(
+            "{} browser web localhost 网页 浏览器",
+            t("inspector.tab_browser")
+        )) {
             results.push(SearchResult {
                 target: SearchTarget::Panel(InspectorTab::Browser),
                 title: t("inspector.tab_browser").into(),
@@ -439,11 +433,22 @@ impl AppView {
             }
             let target = result.target.clone();
             let full_title = SharedString::from(result.title.clone());
-            let title = input_area::ellipsized_label(window, &result.title, text_width, font::BASE);
+            let highlighted = index == selected;
+            // 高亮标题用 MEDIUM 绘制，测宽必须同一字重，否则预裁后仍会溢出再被 truncate 切开。
+            let title = if highlighted {
+                input_area::ellipsized_label_with_weight(
+                    window,
+                    &result.title,
+                    text_width,
+                    font::BASE,
+                    gpui::FontWeight::MEDIUM,
+                )
+            } else {
+                input_area::ellipsized_label(window, &result.title, text_width, font::BASE)
+            };
             let detail =
                 input_area::ellipsized_label(window, &result.detail, text_width, font::BODY_SM);
             let type_icon = result.type_icon();
-            let highlighted = index == selected;
             list = list.child(
                 self.quick_search
                     .element(&result.id())

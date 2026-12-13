@@ -586,30 +586,168 @@ impl MessageMeasure {
     }
 }
 
-/// 跨帧 parse 缓存容量；超出后整表清空，超长会话退化为偶发重解析。
+/// 两代合计的条目上界。当前代写满一半就降代，热数据留在上一代里。
 const PARSE_CACHE_CAPACITY: usize = 4096;
+/// 主时间线与子代理对话栏可以同时流式，最近插入槽只留这几条。
+const PARSE_CACHE_RECENT: usize = 4;
 
-/// parse 结果按正文文本跨帧缓存：render、测高（MessageMeasure）、消息
-/// 菜单与 AX 代码复制共用，消掉长会话非跟随态每帧 O(全部行) 的重复
-/// parse。缓存键即文本本身——parse 只读取正文（宽度 / 字号只影响测高
-/// 与 shaping，不改变块结构），已完整覆盖影响 parse 结果的全部输入。
-fn parse_cached(text: &str) -> Arc<Vec<Block>> {
-    thread_local! {
-        static CACHE: RefCell<HashMap<Box<str>, Arc<Vec<Block>>>> =
-            RefCell::new(HashMap::new());
+struct CachedParse {
+    blocks: Arc<Vec<Block>>,
+    /// 曾被前缀替换误删后又被请求。此后不再当作流式前缀丢掉。
+    keep: bool,
+}
+
+/// 正文到 parse 结果。键是 `Arc<str>`，最近插入列表与表项共享这一份全文。
+struct ParseCache {
+    current: HashMap<Arc<str>, CachedParse>,
+    previous: HashMap<Arc<str>, CachedParse>,
+    /// 从旧到新，只在插入时更新。命中不刷新，避免稳定消息一直占着流式槽。
+    recent: Vec<Arc<str>>,
+    /// 刚被前缀替换删掉的正文哈希，不留全文。同一正文再插入时置 `keep`。
+    evicted: Vec<u64>,
+    #[cfg(test)]
+    parses: u64,
+}
+
+impl ParseCache {
+    fn new() -> Self {
+        Self {
+            current: HashMap::new(),
+            previous: HashMap::new(),
+            recent: Vec::new(),
+            evicted: Vec::new(),
+            #[cfg(test)]
+            parses: 0,
+        }
     }
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(blocks) = cache.get(text) {
-            return blocks.clone();
+
+    fn get_or_parse(&mut self, text: &str) -> Arc<Vec<Block>> {
+        if let Some(entry) = self.current.get(text) {
+            return entry.blocks.clone();
+        }
+        if let Some(blocks) = self.promote(text) {
+            return blocks;
+        }
+        #[cfg(test)]
+        {
+            self.parses += 1;
         }
         let blocks = Arc::new(parse(text));
-        if cache.len() >= PARSE_CACHE_CAPACITY {
-            cache.clear();
-        }
-        cache.insert(Box::from(text), blocks.clone());
+        self.insert(text, blocks.clone());
         blocks
-    })
+    }
+
+    /// 上一代命中时升到当前代。返回值与表里原来的 `Arc` 是同一个。
+    fn promote(&mut self, text: &str) -> Option<Arc<Vec<Block>>> {
+        let (key, entry) = self.previous.remove_entry(text)?;
+        let blocks = entry.blocks.clone();
+        self.rotate_if_full();
+        self.current.insert(key, entry);
+        Some(blocks)
+    }
+
+    fn insert(&mut self, text: &str, blocks: Arc<Vec<Block>>) {
+        self.evict_stream_prefixes(text);
+        self.rotate_if_full();
+        let hash = hash_text(text);
+        let keep = self.evicted.contains(&hash);
+        if keep {
+            self.evicted.retain(|item| *item != hash);
+        }
+        let key: Arc<str> = Arc::from(text);
+        self.previous.remove(text_of(&key));
+        self.current
+            .insert(key.clone(), CachedParse { blocks, keep });
+        self.remember(key);
+    }
+
+    /// 当前代达到容量的一半：丢掉上一代，当前代降为上一代。
+    /// 刚用过的条目还在，下次命中再升回来。两代合计不超过容量。
+    fn rotate_if_full(&mut self) {
+        if self.current.len() >= PARSE_CACHE_CAPACITY / 2 {
+            self.previous = std::mem::take(&mut self.current);
+        }
+    }
+
+    /// 新正文以最近插入的某条为严格前缀时，那条是同一条流式消息的旧快照，删掉。
+    ///
+    /// 替换只发生在未命中之后。两条正文一旦都在表里，之后的访问只返回原来的
+    /// `Arc`，表不变，所以一对稳定前缀不会每帧互相驱逐。较短的那条若其实是
+    /// 另一条稳定消息，这次删除只让它下次重解析一次；重新插入后记为 `keep`，
+    /// 超集再变长也不再删它。`keep` 只挡住前缀替换，长期不访问仍由分代淘汰。
+    fn evict_stream_prefixes(&mut self, text: &str) {
+        let recent = self.recent.clone();
+        for key in recent {
+            if text.len() <= key.len() || !text.starts_with(text_of(&key)) {
+                continue;
+            }
+            if self.is_kept(&key) {
+                continue;
+            }
+            let dropped_current = self.current.remove(text_of(&key)).is_some();
+            let dropped_previous = self.previous.remove(text_of(&key)).is_some();
+            self.recent
+                .retain(|existing| text_of(existing) != text_of(&key));
+            if dropped_current || dropped_previous {
+                self.note_evicted(hash_text(text_of(&key)));
+            }
+        }
+    }
+
+    fn is_kept(&self, key: &Arc<str>) -> bool {
+        self.current
+            .get(text_of(key))
+            .is_some_and(|entry| entry.keep)
+            || self
+                .previous
+                .get(text_of(key))
+                .is_some_and(|entry| entry.keep)
+    }
+
+    fn note_evicted(&mut self, hash: u64) {
+        self.evicted.retain(|item| *item != hash);
+        self.evicted.push(hash);
+        if self.evicted.len() > PARSE_CACHE_RECENT {
+            self.evicted.remove(0);
+        }
+    }
+
+    fn remember(&mut self, key: Arc<str>) {
+        self.recent
+            .retain(|existing| text_of(existing) != text_of(&key));
+        self.recent.push(key);
+        if self.recent.len() > PARSE_CACHE_RECENT {
+            self.recent.remove(0);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+}
+
+fn text_of(key: &Arc<str>) -> &str {
+    &**key
+}
+
+/// 只用于认出「刚被前缀替换删掉的正文又被请求」。碰撞最多多留一条，不改变 parse 结果。
+fn hash_text(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// parse 结果按正文跨帧缓存：render、测高（`MessageMeasure`）、消息菜单与
+/// AX 代码复制共用。parse 只读取正文，宽度与字号不进键。
+fn parse_cached(text: &str) -> Arc<Vec<Block>> {
+    thread_local! {
+        static CACHE: RefCell<ParseCache> = RefCell::new(ParseCache::new());
+    }
+    CACHE.with(|cache| cache.borrow_mut().get_or_parse(text))
 }
 
 /// 列宽 = 该列最长单元格字符宽度 × 0.6 字号 + 左右 padding；行数估算同源（按内容、不按 160）。
@@ -692,18 +830,25 @@ fn table_column_widths_shaped(
         .collect()
 }
 
+/// 点击时再读 parse 结果里的 `code`。渲染帧只抓住 `Arc` 与下标，
+/// 剪贴板字节仍是 parse 写入的原始 code（含原始换行）。
+fn code_block_source(blocks: &Arc<Vec<Block>>, index: usize) -> String {
+    blocks[index].code.clone()
+}
+
 fn copy_code_button(
     view: &mut AppView,
     cx: &mut gpui::Context<AppView>,
     window: &gpui::Window,
     identifier: String,
     focus_key: String,
-    content: String,
+    blocks: Arc<Vec<Block>>,
+    block_index: usize,
 ) -> gpui::Stateful<gpui::Div> {
     let focus = view.timeline_detail_focus(&focus_key, cx);
     let focused = focus.is_focused(window);
-    let click_content = content.clone();
-    let activate_content = content;
+    let click_blocks = Arc::clone(&blocks);
+    let activate_blocks = blocks;
     view.settings_element(identifier.clone())
         .flex_none()
         .opacity(if focused { 1.0 } else { 0.0 })
@@ -722,11 +867,11 @@ fn copy_code_button(
                 .track_focus(&focus)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     cx.stop_propagation();
-                    view.copy_timeline_text(click_content.clone(), cx);
+                    view.copy_timeline_text(code_block_source(&click_blocks, block_index), cx);
                 }))
                 .on_activate(cx.listener(move |view, _, _, cx| {
                     cx.stop_propagation();
-                    view.copy_timeline_text(activate_content.clone(), cx);
+                    view.copy_timeline_text(code_block_source(&activate_blocks, block_index), cx);
                 })),
         )
 }
@@ -924,7 +1069,12 @@ pub(super) fn message_needs_full_width(text: &str) -> bool {
     MessageMeasure::new(text).needs_full_width()
 }
 
-fn streaming_caret(color: Rgba) -> impl IntoElement {
+/// 代码行盒内垂直居中。产品字阶下行高大于 caret，插入条落在行内。
+fn code_caret_top(line_height: gpui::Rems, rem_size: gpui::Pixels) -> gpui::Pixels {
+    (line_height.to_pixels(rem_size) - px(metrics::STREAM_CARET_HEIGHT)) * 0.5
+}
+
+fn streaming_caret(color: Rgba) -> gpui::Div {
     let caret = div()
         .w(px(metrics::STREAM_CARET_WIDTH))
         .h(px(metrics::STREAM_CARET_HEIGHT))
@@ -1000,7 +1150,8 @@ pub(super) fn message_body_element(
                             window,
                             message_code_copy_id(entry_id, index),
                             format!("{entry_id}:code:{index}"),
-                            block.code.clone(),
+                            Arc::clone(&blocks),
+                            index,
                         )),
                 );
         } else if block.kind == BlockKind::Quote {
@@ -1072,10 +1223,8 @@ pub(super) fn message_body_element(
         }
         let mut line_rows = Vec::new();
         let last_line = block.lines.len().saturating_sub(1);
-        let attach_caret = streaming
-            && index == last_block
-            && block.kind != BlockKind::Code
-            && block.kind != BlockKind::Table;
+        // 表格作为最后一块时不画 caret。代码块的 caret 挂在最后一行行尾。
+        let attach_caret = streaming && index == last_block && block.kind != BlockKind::Table;
         for (line_index, line) in block.lines.iter().enumerate() {
             // Taffy can clamp an auto-width row to the viewport even when its
             // nowrap text overflows. Give the scroll child its shaped width.
@@ -1101,12 +1250,23 @@ pub(super) fn message_body_element(
             } else {
                 px(0.)
             };
+            let caret_on_line = attach_caret && line_index == last_line;
+            // caret 绝对定位，不参与行高。min_w 加上间隔与 caret 宽，nowrap 行的
+            // 布局盒包住行尾插入条，横滚才到得了它，行高仍是 min_h。
+            let code_min = if caret_on_line && block.kind == BlockKind::Code {
+                code_width + px(metrics::SPACE_1 + metrics::STREAM_CARET_WIDTH)
+            } else {
+                code_width
+            };
             let line_row = div()
                 .min_h(block.line_height())
                 .when(block.kind == BlockKind::Code, |line| {
-                    line.whitespace_nowrap().min_w(code_width)
+                    line.whitespace_nowrap().min_w(code_min)
                 })
-                .when(attach_caret && line_index == last_line, |row| {
+                .when(caret_on_line && block.kind == BlockKind::Code, |row| {
+                    row.relative()
+                })
+                .when(caret_on_line && block.kind != BlockKind::Code, |row| {
                     row.flex()
                         .flex_row()
                         .items_center()
@@ -1123,7 +1283,14 @@ pub(super) fn message_body_element(
                 let key = format!("{entry_id}-md-{index}-{line_index}");
                 move || key
             });
-            let line_row = if attach_caret && line_index == last_line {
+            let line_row = if caret_on_line && block.kind == BlockKind::Code {
+                line_row.child(
+                    streaming_caret(color)
+                        .absolute()
+                        .left(code_width + px(metrics::SPACE_1))
+                        .top(code_caret_top(block.line_height(), window.rem_size())),
+                )
+            } else if caret_on_line {
                 line_row.child(streaming_caret(color))
             } else {
                 line_row
@@ -1311,5 +1478,131 @@ mod tests {
         let spans = inline("**中文**🙂");
         assert_eq!(spans[0].text.len(), 6);
         assert_eq!(spans[1].text, "🙂");
+    }
+
+    #[test]
+    fn parse_cache_collapses_streaming_prefixes() {
+        let mut cache = ParseCache::new();
+        let full: String = "x".repeat(5000);
+        let mut last = cache.get_or_parse(&full[..1]);
+        for len in 2..=full.len() {
+            last = cache.get_or_parse(&full[..len]);
+            assert!(
+                cache.len() <= PARSE_CACHE_RECENT,
+                "streaming prefixes occupied {}",
+                cache.len()
+            );
+        }
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.parses, 5000);
+        let hit = cache.get_or_parse(&full);
+        assert!(std::sync::Arc::ptr_eq(&last, &hit));
+        assert_eq!(cache.parses, 5000);
+
+        let mut unicode = ParseCache::new();
+        let text = "中文🙂";
+        let mut acc = String::new();
+        let mut last_unicode = None;
+        for ch in text.chars() {
+            acc.push(ch);
+            last_unicode = Some(unicode.get_or_parse(&acc));
+        }
+        assert_eq!(unicode.len(), 1);
+        let again = unicode.get_or_parse(text);
+        assert!(std::sync::Arc::ptr_eq(
+            last_unicode.as_ref().expect("unicode prefix"),
+            &again
+        ));
+        assert_eq!(unicode.parses, text.chars().count() as u64);
+    }
+
+    #[test]
+    fn parse_cache_keeps_hot_entry_and_evicts_cold_within_bound() {
+        let mut cache = ParseCache::new();
+        let cold = cache.get_or_parse("cold");
+        let stable = cache.get_or_parse("stable");
+        for i in 0..(PARSE_CACHE_CAPACITY + 32) {
+            let again = cache.get_or_parse("stable");
+            assert!(
+                std::sync::Arc::ptr_eq(&stable, &again),
+                "stable entry was reparsed at {i}"
+            );
+            cache.get_or_parse(&format!("k{i:08}"));
+            assert!(
+                cache.len() <= PARSE_CACHE_CAPACITY,
+                "cache grew to {}",
+                cache.len()
+            );
+        }
+        let cold_again = cache.get_or_parse("cold");
+        assert!(
+            !std::sync::Arc::ptr_eq(&cold, &cold_again),
+            "untouched entry stayed after more than a capacity of other texts"
+        );
+        assert!(cache.len() <= PARSE_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn parse_cache_prefix_pair_stabilizes_without_reparsing() {
+        let mut cache = ParseCache::new();
+        let prefix = "fn main() {";
+        let mut body = String::from("fn main() {\n    let x = 1;\n}");
+        assert!(body.starts_with(prefix));
+        for _ in 0..4 {
+            cache.get_or_parse(prefix);
+            cache.get_or_parse(&body);
+        }
+        let settled = cache.parses;
+        let prefix_hit = cache.get_or_parse(prefix);
+        let body_hit = cache.get_or_parse(&body);
+        assert_eq!(cache.parses, settled);
+        assert!(std::sync::Arc::ptr_eq(
+            &prefix_hit,
+            &cache.get_or_parse(prefix)
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &body_hit,
+            &cache.get_or_parse(&body)
+        ));
+
+        let before_growth = cache.parses;
+        for i in 0..8 {
+            body.push_str(&format!("\n// {i}"));
+            let again = cache.get_or_parse(prefix);
+            assert!(std::sync::Arc::ptr_eq(&prefix_hit, &again));
+            cache.get_or_parse(&body);
+            assert!(cache.len() <= 2, "prefix pair left {} entries", cache.len());
+        }
+        assert_eq!(cache.parses, before_growth + 8);
+        assert!(std::sync::Arc::ptr_eq(
+            &prefix_hit,
+            &cache.get_or_parse(prefix)
+        ));
+    }
+
+    #[test]
+    fn code_copy_reads_raw_fence_bytes() {
+        let text = "```rust\r\n  let a = 1;\r\n\r\n```";
+        let mut cache = ParseCache::new();
+        let blocks = cache.get_or_parse(text);
+        let index = blocks
+            .iter()
+            .position(|block| block.kind == BlockKind::Code)
+            .expect("code block");
+        assert_eq!(code_block_source(&blocks, index), "  let a = 1;\r\n\r\n");
+    }
+
+    #[test]
+    fn code_stream_caret_fits_inside_code_line() {
+        for rem in [16.0, 20.0, 24.0] {
+            let line = super::font::DESCRIPTION_LINE_HEIGHT.to_pixels(gpui::px(rem));
+            let top = code_caret_top(super::font::DESCRIPTION_LINE_HEIGHT, gpui::px(rem));
+            assert!(top >= gpui::px(0.0), "caret top {top:?} at rem {rem}");
+            let bottom = top + gpui::px(super::metrics::STREAM_CARET_HEIGHT);
+            assert!(
+                bottom <= line,
+                "caret bottom {bottom:?} exceeds code line {line:?} at rem {rem}"
+            );
+        }
     }
 }

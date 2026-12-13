@@ -2539,17 +2539,20 @@ fn measured_ax_rect(
 /// 同源（computer_can_refresh / computer_can_act）。
 pub(super) fn computer_ax(view: &AppView, window: &Window, frame: AxRect) -> AxNode {
     let fetch_state = match view.computer.fetch {
-        ComputerFetch::Idle => "idle".to_string(),
-        ComputerFetch::Fetching => "loading".to_string(),
-        ComputerFetch::Ready => format!("ready · {} targets", view.computer.targets.len()),
+        ComputerFetch::Idle => t("computer.ax_idle").to_string(),
+        ComputerFetch::Fetching => t("computer.ax_loading").to_string(),
+        ComputerFetch::Ready => {
+            t("computer.ax_ready").replace("{}", &view.computer.targets.len().to_string())
+        }
         ComputerFetch::Failed => format!(
-            "failed · {}",
+            "{} · {}",
+            t("computer.ax_failed"),
             view.computer.fetch_error.as_deref().unwrap_or_default()
         ),
     };
-    let mut description = format!("Computer use targets · {fetch_state}");
+    let mut description = format!("{} · {fetch_state}", t("computer.ax_targets"));
     if let Some(reason) = &view.computer.stale_reason {
-        description.push_str(&format!(" · stale · {reason}"));
+        description.push_str(&format!(" · {} · {reason}", t("computer.ax_stale")));
     }
     if let Some(error) = &view.computer.action_error {
         description.push_str(&format!(" · {error}"));
@@ -2558,8 +2561,9 @@ pub(super) fn computer_ax(view: &AppView, window: &Window, frame: AxRect) -> AxN
         description.push_str(&format!(" · {stop}"));
     }
     description.push_str(&format!(
-        " · {} observations",
-        view.computer.observations.len()
+        " · {}",
+        t("computer.observations_count")
+            .replace("{}", &view.computer.observations.len().to_string())
     ));
     let mut node = AxNode::new(
         "computer",
@@ -3963,6 +3967,27 @@ mod tests {
                 view.handle_accessibility_request(request, window, cx);
                 assert!(view.computer.action_in_flight.is_none());
                 assert!(view.computer.action_error.is_none());
+            });
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                crate::ui::i18n::set_language(crate::ui::i18n::Language::Chinese);
+                let tree = view.accessibility_tree(window, cx);
+                let group = tree.find("computer").expect("computer group");
+                assert!(
+                    group
+                        .description
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("已就绪 · 2 个目标"),
+                    "AX fetch state follows the selected language: {:?}",
+                    group.description
+                );
+                assert_eq!(
+                    tree.find("cancel").expect("cancel button").label,
+                    "取消运行"
+                );
+                crate::ui::i18n::set_language(crate::ui::i18n::Language::English);
             });
         });
         // 查询失败态：AX 与渲染共用列表可见条件——行与按钮不再发布，

@@ -327,7 +327,7 @@ ADR-057：思考与正文按 run/message 分别累积有序增量，committed �
 | `tests/registry.rs` | 穷尽 match 守卫 59 命令 / 27 查询、wire 名与 serde tag 双射逐变体 round-trip、GUI 宣告向量 V2 快照冻结、三通道开关与 `since` 断言 |
 | `tests/headless_protocol.rs` | fixture 驱动翻译往返、错误帧形状、`run_loop` 握手、背压、事件交错下的半行续读与超限行后恢复 |
 | `tests/projection_golden.rs` | live 臂 vs 历史臂对拍 + 四组 golden 终态快照（分页交错 / Lagged→Snapshot / fork 切支 / thinking） |
-| `tests/projection_semantics.rs` | reducer 语义：assistant 去重合并、分页去重与 committed 替换、live/分页交错时按序回补工具输出、工具条目出现前暂存输出、状态完成后补回早期引用、live 与分页重放旧开始项时合并完成占位、结果替换时保留后续引用、resume 三态基线、run 终态文案两端一致 |
+| `tests/projection_semantics.rs` | reducer 语义：assistant 去重合并、按序增量原位追加与乱序重排结果一致（2026-12-13：`append_assistant_delta` 对按序到达且锚点未提交、位置不变的增量直接追加，其余情形走原重排路径；对外行为不变，覆盖顺序 / 乱序等价、committed 替换、多 Run 多消息穿插、同排序键重插与重复 event id 合并 5 项）、分页去重与 committed 替换、live/分页交错时按序回补工具输出、工具条目出现前暂存输出、状态完成后补回早期引用、live 与分页重放旧开始项时合并完成占位、结果替换时保留后续引用、resume 三态基线、run 终态文案两端一致 |
 | `tests/resume.rs` | `compute_resume_disposition` 三态边界 |
 | `tests/snapshot.rs` | data/artifact_id 互斥与 256 KiB 界 |
 | `tests/reasoning.rs` | ADR-063 effort / 1.22 附件词汇 additive round-trip 与 minor 门 |

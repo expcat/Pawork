@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::projection::{find_model_entry, ConnectionState, ModelEntry, ProviderAuthStatusEntry};
 use crate::ui::components::button::{Button, ButtonPadding, ButtonVariant};
-use crate::ui::components::dropdown::{Dropdown, MenuPanel, ANCHOR_GAP_Y};
+use crate::ui::components::dropdown::{menu_row_background, Dropdown, MenuPanel, ANCHOR_GAP_Y};
 use crate::ui::components::icon::{icon, icon_sized, Icon};
 use crate::ui::components::label::Label;
 use crate::ui::i18n::{t, t2};
@@ -181,22 +181,27 @@ pub(super) fn composer_model_menu_groups(
     settings_role_candidates(models, providers)
         .into_iter()
         .filter_map(|(provider, models)| {
+            // 供应商名与查询都只小写一次；模型字段仍逐条比较。
+            let provider_matches = !query.is_empty() && provider.to_lowercase().contains(&query);
             let models: Vec<_> = models
                 .into_iter()
                 .filter(|model| {
                     purpose.matches(model)
                         && (query.is_empty()
-                            || provider.to_lowercase().contains(&query)
-                            || model.display_name.to_lowercase().contains(&query)
-                            || model.id.to_lowercase().contains(&query)
-                            || model_capability_label(model)
-                                .to_lowercase()
-                                .contains(&query))
+                            || provider_matches
+                            || model_matches_lowered_query(model, &query))
                 })
                 .collect();
             (!models.is_empty()).then_some((provider, models))
         })
         .collect()
+}
+
+/// `query` 已 trim 且为小写。空查询由调用方短路，避免每个模型再分配。
+fn model_matches_lowered_query(model: &ModelEntry, query: &str) -> bool {
+    model.display_name.to_lowercase().contains(query)
+        || model.id.to_lowercase().contains(query)
+        || model_capability_label(model).to_lowercase().contains(query)
 }
 
 fn composer_chip_chrome(window: &Window) -> f32 {
@@ -207,11 +212,34 @@ fn composer_chip_chrome(window: &Window) -> f32 {
 
 pub(super) fn shape_label_width(window: &Window, label: &str, size: gpui::Rems) -> f32 {
     let style = window.text_style();
+    let font = style.font();
+    measure_label_font(window, label, size, font, style.color)
+}
+
+fn measure_label_with_weight(
+    window: &Window,
+    label: &str,
+    size: gpui::Rems,
+    weight: gpui::FontWeight,
+) -> f32 {
+    let style = window.text_style();
+    let mut font = style.font();
+    font.weight = weight;
+    measure_label_font(window, label, size, font, style.color)
+}
+
+fn measure_label_font(
+    window: &Window,
+    label: &str,
+    size: gpui::Rems,
+    font: gpui::Font,
+    color: gpui::Hsla,
+) -> f32 {
     let text = if label.is_empty() { " " } else { label };
     let run = TextRun {
         len: text.len(),
-        font: style.font(),
-        color: style.color,
+        font,
+        color,
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -255,7 +283,30 @@ pub(super) fn ellipsized_label(
     budget: f32,
     size: gpui::Rems,
 ) -> String {
-    if label.is_empty() || shape_label_width(window, label, size) <= budget {
+    ellipsized_label_measured(label, budget, |text| shape_label_width(window, text, size))
+}
+
+/// 按指定字重测量省略号。绘制改了 font_weight 时必须用同一字重裁切，
+/// 否则加粗后仍可能溢出，再被外层 truncate 切出第二处省略。
+/// tooltip 与 AX 仍用调用方持有的完整文本。
+pub(super) fn ellipsized_label_with_weight(
+    window: &Window,
+    label: &str,
+    budget: f32,
+    size: gpui::Rems,
+    weight: gpui::FontWeight,
+) -> String {
+    ellipsized_label_measured(label, budget, |text| {
+        measure_label_with_weight(window, text, size, weight)
+    })
+}
+
+fn ellipsized_label_measured(
+    label: &str,
+    budget: f32,
+    mut width_of: impl FnMut(&str) -> f32,
+) -> String {
+    if label.is_empty() || width_of(label) <= budget {
         return label.to_string();
     }
     let chars: Vec<char> = label.chars().collect();
@@ -266,7 +317,7 @@ pub(super) fn ellipsized_label(
         let mid = (low + high + 1) / 2;
         let mut candidate: String = chars[..mid].iter().collect();
         candidate.push('…');
-        if shape_label_width(window, &candidate, size) <= budget {
+        if width_of(&candidate) <= budget {
             best = candidate;
             low = mid;
         } else {
@@ -564,11 +615,11 @@ impl AppView {
                 .text_size(font::BASE)
                 .line_height(font::CONTROL_LINE_HEIGHT)
                 .rounded(px(metrics::CONTROL_RADIUS))
-                .bg(if enabled && ix == highlight {
-                    light().surface.raised
-                } else {
-                    light().bg.menu
-                })
+                .bg(menu_row_background(
+                    &light(),
+                    false,
+                    enabled && ix == highlight,
+                ))
                 .text_color(if enabled {
                     light().text.primary
                 } else {
@@ -858,11 +909,7 @@ impl AppView {
                 .flex_none()
                 .px_2()
                 .rounded(px(metrics::CONTROL_RADIUS))
-                .bg(if index == highlight {
-                    light().surface.raised
-                } else {
-                    light().bg.menu
-                })
+                .bg(menu_row_background(&light(), false, index == highlight))
                 .text_color(light().text.primary)
                 .cursor_pointer()
                 .hover(|style| style.bg(light().surface.hover))
@@ -1503,12 +1550,9 @@ impl AppView {
     }
 
     pub(super) fn model_matches_search(&self, model: &ModelEntry) -> bool {
+        // 设置页逐模型调用，签名保持不变。空查询直接命中，非空按已小写查询比较。
         let query = self.model_search_query.trim().to_lowercase();
-        model.display_name.to_lowercase().contains(&query)
-            || model.id.to_lowercase().contains(&query)
-            || model_capability_label(model)
-                .to_lowercase()
-                .contains(&query)
+        query.is_empty() || model_matches_lowered_query(model, &query)
     }
 
     pub(super) fn composer_model_row_title<'a>(&self, model: &'a ModelEntry) -> &'a str {
@@ -1749,8 +1793,12 @@ impl AppView {
         row
     }
 
-    fn model_settings_entry(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let ix = self.model_menu_row_count();
+    fn model_settings_entry(
+        &mut self,
+        row_count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let ix = row_count;
         let focus = self
             .settings_action_focus
             .entry("model-menu-settings".into())
@@ -1771,7 +1819,7 @@ impl AppView {
             .border_t_1()
             .border_color(light().border.subtle)
             .when(self.menu_highlight == Some(ix), |row| {
-                row.bg(light().surface.raised)
+                row.bg(light().surface.hover)
             })
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if *hovered {
@@ -1800,6 +1848,9 @@ impl AppView {
             .dismiss_on_outside(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
                 view.dismiss_menu_on_outside(MenuKind::Model, event.position, cx);
             }));
+        let groups = self.composer_model_groups();
+        let row_count = groups.iter().map(|(_, models)| models.len()).sum::<usize>();
+        // 当前模型是否在对话目录里，与搜索后的可见分组不是同一份列表。
         let current_notice = self.model_menu_current_notice();
         let mut content = div()
             .w(px(content_width))
@@ -1808,22 +1859,19 @@ impl AppView {
             .flex_col()
             .child(self.model_search_element(cx))
             .child(self.model_purpose_chips_element(cx))
-            .when(
-                self.model_menu_row_count() > 0 && current_notice.is_none(),
-                |content| {
-                    content.child(
-                        self.settings_element("model-capability-help")
-                            .flex_none()
-                            .px_2()
-                            .py_1()
-                            .text_size(font::XS)
-                            .line_height(font::META_LINE_HEIGHT)
-                            .text_color(light().text.secondary)
-                            .whitespace_normal()
-                            .child(t("model_capability.help")),
-                    )
-                },
-            );
+            .when(row_count > 0 && current_notice.is_none(), |content| {
+                content.child(
+                    self.settings_element("model-capability-help")
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .text_size(font::XS)
+                        .line_height(font::META_LINE_HEIGHT)
+                        .text_color(light().text.secondary)
+                        .whitespace_normal()
+                        .child(t("model_capability.help")),
+                )
+            });
         if let Some(notice) = current_notice {
             content = content.child(
                 self.settings_element("model-menu-current-notice")
@@ -1837,7 +1885,7 @@ impl AppView {
                     .child(notice),
             );
         }
-        if self.model_menu_row_count() == 0 {
+        if row_count == 0 {
             let (title, hint) = self.model_menu_empty_text();
             return panel.child(
                 content
@@ -1850,7 +1898,7 @@ impl AppView {
                             .text_color(light().text.secondary)
                             .child(format!("{title}\n{hint}")),
                     )
-                    .child(self.model_settings_entry(cx)),
+                    .child(self.model_settings_entry(row_count, cx)),
             );
         }
         let mut list = div()
@@ -1860,14 +1908,18 @@ impl AppView {
             .overflow_y_scroll()
             .track_scroll(&self.model_menu_scroll);
         let mut ix = 0;
-        for (provider_id, models) in self.composer_model_groups() {
+        for (provider_id, models) in groups {
             list = list.child(self.model_menu_group_header(&provider_id));
             for model in models {
                 list = list.child(self.model_menu_model_row(ix, highlight, model, cx));
                 ix += 1;
             }
         }
-        panel = panel.child(content.child(list).child(self.model_settings_entry(cx)));
+        panel = panel.child(
+            content
+                .child(list)
+                .child(self.model_settings_entry(row_count, cx)),
+        );
         panel
     }
 
@@ -1912,11 +1964,7 @@ impl AppView {
             .py_2()
             .px_2()
             .rounded(px(metrics::CONTROL_RADIUS))
-            .bg(if selected || ix == highlight {
-                light().surface.raised
-            } else {
-                light().bg.menu
-            })
+            .bg(menu_row_background(&light(), selected, ix == highlight))
             .hover(|style| style.bg(light().surface.hover))
             .active(|style| style.bg(light().surface.pressed))
             .cursor_pointer()
@@ -2073,11 +2121,7 @@ impl AppView {
                     .py_2()
                     .px_2()
                     .rounded(px(metrics::CONTROL_RADIUS))
-                    .bg(if selected || ix == highlight {
-                        light().surface.raised
-                    } else {
-                        light().bg.menu
-                    })
+                    .bg(menu_row_background(&light(), selected, ix == highlight))
                     .hover(|style| style.bg(light().surface.hover))
                     .active(|style| style.bg(light().surface.pressed))
                     .cursor_pointer()
@@ -2584,5 +2628,44 @@ mod tests {
             };
             assert_eq!(ids, expected, "purpose {purpose:?}");
         }
+    }
+
+    #[test]
+    fn composer_model_menu_search_lowercases_query_once() {
+        let models = [
+            model_entry("openai", "gpt-4.1", "GPT-4.1"),
+            model_entry("openai", "gpt-4.1-mini", "GPT-4.1 mini"),
+            model_entry("anthropic", "opus", "Opus"),
+        ];
+        let providers = [connected("openai"), connected("anthropic")];
+        let by_model = composer_model_menu_groups(
+            &models,
+            &providers,
+            "  GPT-4.1-MINI  ",
+            ModelPurposeFilter::Conversation,
+        );
+        assert_eq!(by_model.len(), 1);
+        assert_eq!(by_model[0].0, "openai");
+        assert_eq!(
+            by_model[0]
+                .1
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["gpt-4.1-mini"]
+        );
+        let by_provider = composer_model_menu_groups(
+            &models,
+            &providers,
+            "OpenAI",
+            ModelPurposeFilter::Conversation,
+        );
+        assert_eq!(
+            by_provider
+                .iter()
+                .map(|(provider, models)| (provider.as_str(), models.len()))
+                .collect::<Vec<_>>(),
+            [("openai", 2)]
+        );
     }
 }

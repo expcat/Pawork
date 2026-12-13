@@ -521,14 +521,128 @@ pub(super) fn parse_workspaces(data: &Value) -> Vec<WorkspaceSummary> {
 }
 
 fn date_bucket(updated_at_ms: u64, now_ms: u64) -> DateBucket {
+    date_bucket_with_day_number(updated_at_ms, now_ms, local_day_number)
+}
+
+fn date_bucket_with_day_number(
+    updated_at_ms: u64,
+    now_ms: u64,
+    day_number: impl Fn(u64) -> Option<i64>,
+) -> DateBucket {
     const DAY_MS: u64 = 86_400_000;
-    let now_day = now_ms / DAY_MS;
-    let then_day = updated_at_ms / DAY_MS;
+    let utc_day = |timestamp_ms| i64::try_from(timestamp_ms / DAY_MS).unwrap_or(i64::MAX);
+    let (now_day, then_day) = match (day_number(now_ms), day_number(updated_at_ms)) {
+        (Some(now_day), Some(then_day)) => (now_day, then_day),
+        _ => (utc_day(now_ms), utc_day(updated_at_ms)),
+    };
     match now_day.saturating_sub(then_day) {
-        0 => DateBucket::Today,
+        ..=0 => DateBucket::Today,
         1 => DateBucket::Yesterday,
         2..=7 => DateBucket::Previous7Days,
         _ => DateBucket::Earlier,
+    }
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct LocalTm {
+    tm_sec: std::os::raw::c_int,
+    tm_min: std::os::raw::c_int,
+    tm_hour: std::os::raw::c_int,
+    tm_mday: std::os::raw::c_int,
+    tm_mon: std::os::raw::c_int,
+    tm_year: std::os::raw::c_int,
+    tm_wday: std::os::raw::c_int,
+    tm_yday: std::os::raw::c_int,
+    tm_isdst: std::os::raw::c_int,
+    tm_gmtoff: std::os::raw::c_long,
+    tm_zone: *const std::os::raw::c_char,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct LocalTm {
+    tm_sec: std::os::raw::c_int,
+    tm_min: std::os::raw::c_int,
+    tm_hour: std::os::raw::c_int,
+    tm_mday: std::os::raw::c_int,
+    tm_mon: std::os::raw::c_int,
+    tm_year: std::os::raw::c_int,
+    tm_wday: std::os::raw::c_int,
+    tm_yday: std::os::raw::c_int,
+    tm_isdst: std::os::raw::c_int,
+}
+
+unsafe extern "C" {
+    #[cfg(unix)]
+    fn localtime_r(timer: *const i64, result: *mut LocalTm) -> *mut LocalTm;
+    #[cfg(windows)]
+    fn localtime_s(result: *mut LocalTm, timer: *const i64) -> std::os::raw::c_int;
+}
+
+/// 使用操作系统当前时区取本地日历日；Desktop 支持的 64 位平台上 time_t 为 i64。
+#[cfg(any(unix, windows))]
+fn local_day_number(timestamp_ms: u64) -> Option<i64> {
+    let seconds = i64::try_from(timestamp_ms / 1_000).ok()?;
+    let mut tm = std::mem::MaybeUninit::<LocalTm>::uninit();
+    #[cfg(unix)]
+    let converted = unsafe { !localtime_r(&seconds, tm.as_mut_ptr()).is_null() };
+    #[cfg(windows)]
+    let converted = unsafe { localtime_s(tm.as_mut_ptr(), &seconds) == 0 };
+    if !converted {
+        return None;
+    }
+    let tm = unsafe { tm.assume_init() };
+    Some(days_from_civil(
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_day_number(_timestamp_ms: u64) -> Option<i64> {
+    None
+}
+
+#[cfg(any(unix, windows))]
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+#[cfg(test)]
+mod date_bucket_tests {
+    use super::*;
+
+    #[test]
+    fn date_bucket_uses_local_calendar_days_across_utc_boundaries() {
+        const HOUR_MS: u64 = 3_600_000;
+        const DAY_MS: u64 = 24 * HOUR_MS;
+        let utc_plus_eight = |timestamp_ms| {
+            Some((i64::try_from(timestamp_ms).unwrap() + 8 * HOUR_MS as i64) / DAY_MS as i64)
+        };
+        let now = 20_000 * DAY_MS + 2 * HOUR_MS;
+
+        assert_eq!(
+            date_bucket_with_day_number(now - 3 * HOUR_MS, now, utc_plus_eight),
+            DateBucket::Today
+        );
+
+        let local_one_am = 20_001 * DAY_MS + 17 * HOUR_MS;
+        assert_eq!(
+            date_bucket_with_day_number(
+                local_one_am - 90 * 60 * 1_000,
+                local_one_am,
+                utc_plus_eight
+            ),
+            DateBucket::Yesterday
+        );
     }
 }
 
@@ -639,23 +753,49 @@ fn format_tok_s(output_tokens: u64, duration_ms: u64) -> Option<String> {
     Some(t("run.tok_s").replace("{}", &text))
 }
 
-/// 流式预览：CJK / 全角约 1 token，其余约 4 字符 1 token。终态有持久化
-/// usage 时回落权威读数，不把预览写进 reducer。
-pub(super) fn estimate_visible_tokens(text: &str) -> u64 {
-    let mut tokens = 0u64;
-    let mut latin = 0u64;
-    for ch in text.chars() {
-        if is_wide_token_char(ch) {
-            tokens += 1 + (latin + 3) / 4;
-            latin = 0;
-        } else if ch.is_whitespace() {
-            tokens += (latin + 3) / 4;
-            latin = 0;
-        } else {
-            latin += 1;
+/// 可见 token 的分段估算。`latin` 在 `feed` 之间保留，因此按条目顺序
+/// 喂入各段正文与先拼接再估算逐值相同（段界可以落在英文单词中间）。
+pub(super) struct VisibleTokenEstimate {
+    tokens: u64,
+    latin: u64,
+}
+
+impl VisibleTokenEstimate {
+    pub(super) fn new() -> Self {
+        Self {
+            tokens: 0,
+            latin: 0,
         }
     }
-    tokens + (latin + 3) / 4
+
+    pub(super) fn feed(&mut self, text: &str) {
+        for ch in text.chars() {
+            if is_wide_token_char(ch) {
+                self.tokens += 1 + (self.latin + 3) / 4;
+                self.latin = 0;
+            } else if ch.is_whitespace() {
+                self.tokens += (self.latin + 3) / 4;
+                self.latin = 0;
+            } else {
+                self.latin += 1;
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> u64 {
+        self.tokens + (self.latin + 3) / 4
+    }
+}
+
+/// 流式预览：CJK / 全角约 1 token，其余约 4 字符 1 token。终态有持久化
+/// usage 时回落权威读数，不把预览写进 reducer。
+/// live 路径按段喂入 [`VisibleTokenEstimate`]，不再拼接后调用本函数；
+/// 单段入口保留原签名，供直接估算与测试对照。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn estimate_visible_tokens(text: &str) -> u64 {
+    let mut estimate = VisibleTokenEstimate::new();
+    estimate.feed(text);
+    estimate.finish()
 }
 
 fn is_wide_token_char(ch: char) -> bool {
@@ -753,26 +893,6 @@ where
     }
 }
 
-fn visible_run_text<'a, I>(entries: I, run_id: &str) -> (String, String)
-where
-    I: IntoIterator<Item = &'a crate::projection::TimelineEntry>,
-{
-    let mut input = String::new();
-    let mut output = String::new();
-    for entry in entries {
-        if entry.run_id.as_deref() != Some(run_id) {
-            continue;
-        }
-        match &entry.kind {
-            TimelineEntryKind::UserMessage { text } => input.push_str(text),
-            TimelineEntryKind::AssistantMessage { text } | TimelineEntryKind::Thinking { text } => {
-                output.push_str(text)
-            }
-            _ => {}
-        }
-    }
-    (input, output)
-}
 /// 供 controller / probe 复用的 snapshot 解析。
 pub fn sessions_in_snapshot(snapshot: &Snapshot) -> Vec<SessionSummary> {
     let mut projection = DesktopProjection::default();
@@ -1021,19 +1141,50 @@ impl DesktopProjection {
                 estimated: false,
             };
         }
-        let (input_text, output_text) = visible_run_text(self.timeline.iter(), run_id);
-        // 字符预览只服务 live；终态无持久化 usage 按「缺失为未知」显示 —，
-        // 不拿估算值冒充权威读数（gui-design §用量口径）。
-        let preview = live;
+        // 字符预览只服务 live；终态无持久化 usage 不扫描正文，按「缺失为未知」
+        // 显示 —，不拿估算值冒充权威读数（gui-design §用量口径）。
+        if !live {
+            return RunUsageDisplay {
+                input_tokens: None,
+                output_tokens: None,
+                duration_ms,
+                tok_s: None,
+                live,
+                estimated: false,
+            };
+        }
+        let mut input_estimate = VisibleTokenEstimate::new();
+        let mut output_estimate = VisibleTokenEstimate::new();
+        let mut input_empty = true;
+        let mut output_empty = true;
+        for entry in self.timeline.iter() {
+            if entry.run_id.as_deref() != Some(run_id) {
+                continue;
+            }
+            match &entry.kind {
+                TimelineEntryKind::UserMessage { text } => {
+                    if !text.is_empty() {
+                        input_empty = false;
+                    }
+                    input_estimate.feed(text);
+                }
+                TimelineEntryKind::AssistantMessage { text }
+                | TimelineEntryKind::Thinking { text } => {
+                    if !text.is_empty() {
+                        output_empty = false;
+                    }
+                    output_estimate.feed(text);
+                }
+                _ => {}
+            }
+        }
         RunUsageDisplay {
-            input_tokens: (preview && !input_text.is_empty())
-                .then(|| estimate_visible_tokens(&input_text)),
-            output_tokens: (preview && !output_text.is_empty())
-                .then(|| estimate_visible_tokens(&output_text)),
+            input_tokens: (!input_empty).then(|| input_estimate.finish()),
+            output_tokens: (!output_empty).then(|| output_estimate.finish()),
             duration_ms,
             tok_s: None,
             live,
-            estimated: preview && (!input_text.is_empty() || !output_text.is_empty()),
+            estimated: !input_empty || !output_empty,
         }
     }
 

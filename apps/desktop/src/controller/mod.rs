@@ -925,8 +925,15 @@ impl DesktopController {
     }
 }
 
-pub(super) fn try_emit(events: &smol::channel::Sender<ControllerEvent>, event: ControllerEvent) {
-    let _ = events.try_send(event);
+/// 查询 / 写操作回执。512 槽 event channel 被流式事件占满时 `try_send`
+/// 会静默丢掉回执，UI 就停在 loading 或旧确认值。通道满时在当前任务上
+/// 等待空位，不占死 worker；调用前必须已释放 client 连接锁和其它跨任务锁。
+/// 接收端已关闭（UI 销毁）时结束，不重试。
+pub(super) async fn send_receipt(
+    events: &smol::channel::Sender<ControllerEvent>,
+    event: ControllerEvent,
+) {
+    let _ = events.send(event).await;
 }
 
 /// 连接级失败收尾：在 client 锁内对照 generation，仅当没有更新的连接
@@ -1573,5 +1580,71 @@ mod tests {
             parse_mcp_receipt(&error).expect_err("error receipt must fail closed"),
             "unknown mcp server"
         );
+    }
+
+    /// 通道只剩 1 个槽且已被占满时，回执必须等到腾出空位后再送达。
+    /// `try_send` 在同一状态下会把这条回执丢掉。不挂起测试：满时第一次
+    /// poll 必须是 Pending，腾出空位后的下一次 poll 必须完成。
+    #[test]
+    fn send_receipt_arrives_after_a_full_channel_drains() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        smol::future::block_on(async {
+            let (sender, receiver) = smol::channel::bounded(1);
+            sender
+                .try_send(ControllerEvent::OperationFailed {
+                    action: "filler",
+                    reason: "occupies the only slot".into(),
+                })
+                .expect("fill the only slot");
+            let receipt = ControllerEvent::OperationFailed {
+                action: "save settings",
+                reason: "kept".into(),
+            };
+            assert!(
+                matches!(
+                    sender.try_send(receipt.clone()),
+                    Err(smol::channel::TrySendError::Full(_))
+                ),
+                "channel is full; try_send would drop this receipt"
+            );
+
+            let mut send = std::pin::pin!(send_receipt(&sender, receipt));
+            let waiting = smol::future::poll_fn(|cx| {
+                Poll::Ready(matches!(send.as_mut().poll(cx), Poll::Pending))
+            })
+            .await;
+            assert!(
+                waiting,
+                "receipt must wait instead of being dropped while the channel is full"
+            );
+
+            match receiver.try_recv() {
+                Ok(ControllerEvent::OperationFailed { action, reason }) => {
+                    assert_eq!(action, "filler");
+                    assert_eq!(reason, "occupies the only slot");
+                }
+                other => panic!("expected the filler event, got {other:?}"),
+            }
+
+            let finished = smol::future::poll_fn(|cx| {
+                Poll::Ready(matches!(send.as_mut().poll(cx), Poll::Ready(())))
+            })
+            .await;
+            assert!(finished, "receipt send completes once a slot is free");
+
+            match receiver.try_recv() {
+                Ok(ControllerEvent::OperationFailed { action, reason }) => {
+                    assert_eq!(action, "save settings");
+                    assert_eq!(reason, "kept");
+                }
+                other => panic!("expected the receipt, got {other:?}"),
+            }
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(smol::channel::TryRecvError::Empty)
+            ));
+        });
     }
 }

@@ -1409,6 +1409,140 @@ fn reply_actions_copy_exact_content_and_use_closed_turn_boundary(cx: &mut gpui::
     });
 }
 
+/// 代码复制按钮只在与时间线列表视口相交时发布。未测量不留下 0×0
+/// Press；滚出视口但尚未卸载的按钮也不带 Press。视口内已布局的按钮仍发布。
+#[gpui::test]
+fn message_code_ax_clips_to_timeline_viewport(cx: &mut gpui::TestAppContext) {
+    let fence = "\u{60}".repeat(3);
+    let prose = (0..120)
+        .map(|ix| format!("line {ix} stays in the message body"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!("{fence}rust\nlet answer = 1;\n{fence}\n\n{prose}\n");
+    let copies = crate::ui::markdown::message_code_copies("reply", &text);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].identifier, "reply-code-0");
+
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        AppView::new(
+            std::sync::Arc::new(crate::platform::Platform::new()),
+            std::env::temp_dir().join("code-ax-viewport-clip.sock"),
+            None,
+            cx,
+        )
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1440.0), gpui::px(1024.0)));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.projection.set_connection(ConnectionState::Connected {
+                instance_id: "code-ax".into(),
+            });
+            view.projection.sessions = vec![rail_session_summary("task", "阅读任务", None, 1)];
+            view.projection.active_session_id = Some("task".into());
+            // 跟随态会在 reset 时滚到末项，代码按钮会离开视口。
+            view.timeline_following = false;
+            view.projection.timeline.entries = vec![TimelineEntry {
+                sequence: 1,
+                event_id: "reply".into(),
+                kind: TimelineEntryKind::AssistantMessage { text },
+                fork_boundary: None,
+                timestamp: "1".into(),
+                run_id: None,
+            }];
+            view.timeline_changed();
+            cx.notify();
+        })
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        let tree = view.accessibility_tree(window, cx);
+        tree.validate().unwrap();
+        let code = tree
+            .find("reply-code-0")
+            .expect("laid-out copy button is published");
+        assert_eq!(code.identifier, "reply-code-0");
+        assert!(code.actions.contains(&AxAction::Press));
+        let layout = view.settings_element_layouts["reply-code-0"].bounds();
+        let viewport = view.timeline_list.viewport_bounds();
+        let visible = layout.intersect(&viewport);
+        assert!(
+            bounds_has_area(&visible),
+            "button {layout:?} viewport {viewport:?}"
+        );
+        assert!((code.bounds.y - f32::from(visible.origin.y)).abs() < 1.0);
+        assert!((code.bounds.height - f32::from(visible.size.height)).abs() < 1.0);
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, _cx| {
+            assert!(view
+                .settings_element_layouts
+                .remove("reply-code-0")
+                .is_some());
+        });
+        let view = view.read(cx);
+        let tree = view.accessibility_tree(window, cx);
+        assert!(
+            tree.find("reply-code-0").is_none(),
+            "unmeasured copy button is not published"
+        );
+        assert!(tree.find("timeline-entry-reply").is_some());
+    });
+    // 在同一次 update 里标脏重绘：`cx.refresh()` 只登记 effect，
+    // 要到下一次 update 结束才画，届时布局句柄还没回来。
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert!(view
+                .accessibility_tree(window, cx)
+                .find("reply-code-0")
+                .unwrap()
+                .actions
+                .contains(&AxAction::Press));
+            let button = view.settings_element_layouts["reply-code-0"].bounds();
+            let viewport = view.timeline_list.viewport_bounds();
+            let delta = button.bottom() - viewport.top() + gpui::px(8.0);
+            assert!(
+                delta > gpui::px(8.0) && delta < gpui::px(180.0),
+                "scroll {delta:?} must leave the button inside the 200px overdraw"
+            );
+            let before = view.timeline_list.logical_scroll_top();
+            view.timeline_list.scroll_by(delta);
+            let after = view.timeline_list.logical_scroll_top();
+            assert!(
+                after.item_ix > before.item_ix || after.offset_in_item > before.offset_in_item,
+                "before {before:?} after {after:?}"
+            );
+            cx.notify();
+        });
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        let layout = view
+            .settings_element_layouts
+            .get("reply-code-0")
+            .expect("button stays rendered inside overdraw");
+        let visible = layout
+            .bounds()
+            .intersect(&view.timeline_list.viewport_bounds());
+        assert!(
+            !bounds_has_area(&visible),
+            "scrolled button {:?} viewport {:?}",
+            layout.bounds(),
+            view.timeline_list.viewport_bounds()
+        );
+        let tree = view.accessibility_tree(window, cx);
+        assert!(tree.find("reply-code-0").is_none());
+        assert!(tree.find("timeline-entry-reply").is_some());
+    });
+}
+
 /// 迟到发送失败只显示在原任务，保留草稿，成功回执清掉原错误。
 #[gpui::test]
 fn composer_send_failure_stays_with_originating_draft(cx: &mut gpui::TestAppContext) {
@@ -2705,6 +2839,23 @@ fn ax_rects_overlap(a: AxRect, b: AxRect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
+fn bounds_has_area(bounds: &gpui::Bounds<gpui::Pixels>) -> bool {
+    bounds.size.width > gpui::px(0.0) && bounds.size.height > gpui::px(0.0)
+}
+
+/// `bounds_for_item` 不含滚动偏移；向下滚动时 offset.y 为负。
+fn rail_item_painted(
+    scroll: &gpui::ScrollHandle,
+    index: usize,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    let measured = scroll.bounds_for_item(index)?;
+    let offset = scroll.offset();
+    Some(gpui::Bounds {
+        origin: gpui::point(measured.origin.x + offset.x, measured.origin.y + offset.y),
+        size: measured.size,
+    })
+}
+
 fn rail_session_summary(
     id: &str,
     title: &str,
@@ -3223,6 +3374,246 @@ fn task_rail_trailing_slots_align_project_header_and_task_actions(cx: &mut gpui:
         );
         assert_eq!(count.bounds.width, metrics::RAIL_SESSION_ACTION_SIZE);
         assert_eq!(plus.bounds.width, metrics::RAIL_SESSION_ACTION_SIZE);
+    });
+}
+
+/// 任务栏滚动后，完全离开列表视口的行不进入 AX；仍可见的行纵向对齐
+/// 实测框（部分可见对齐裁剪后的交集）。方向键不把焦点行滚入视口，
+/// 该行保留未裁剪 bounds，且离屏控件不带 Press。
+#[gpui::test]
+fn task_rail_ax_clips_scrolled_rows_and_keeps_focused_offscreen(cx: &mut gpui::TestAppContext) {
+    let platform = std::sync::Arc::new(crate::platform::Platform::new());
+    let socket = std::env::temp_dir().join("rail-ax-scroll-clip.sock");
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(platform, socket, None, cx));
+    let now = crate::ui::now_unix_ms();
+    let task_count = 40usize;
+    cx.simulate_resize(gpui::size(gpui::px(1440.0), gpui::px(1024.0)));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.projection.set_connection(ConnectionState::Connected {
+                instance_id: "test".into(),
+            });
+            view.projection.sessions = (0..task_count)
+                .map(|ix| {
+                    rail_session_summary(
+                        &format!("task-{ix:02}"),
+                        &format!("Task {ix:02}"),
+                        None,
+                        now,
+                    )
+                })
+                .collect();
+            view.projection.active_session_id = None;
+            view.grouping = TaskRailGrouping::Timeline;
+            window.set_rem_size(gpui::px(
+                crate::ui::theme::font::TextScale::Percent100.rem_pixels(),
+            ));
+            cx.notify();
+        })
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+
+    let ax_id = |ix: usize| session_identifier(&format!("task-{ix:02}"));
+    // 单桶 Unassigned 跳过项目头：子下标 0 是日期头，其后每条任务一个下标。
+    let task_child = |ix: usize| ix + 1;
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert_eq!(view.rail_scroll.children_count(), task_count + 1);
+        assert!(
+            f32::from(view.rail_scroll.max_offset().height) > 80.0,
+            "list must overflow the sidebar"
+        );
+        let tree = view.accessibility_tree(window, cx);
+        tree.validate().unwrap();
+        let today = tree.find("date-group-Today").expect("today bucket");
+        assert_eq!(today.bounds.height, metrics::RAIL_BUCKET_HEADER_HEIGHT);
+        let first = tree.find(&ax_id(0)).expect("first task");
+        assert_eq!(first.bounds.height, 36.0);
+        assert!(first.actions.contains(&AxAction::Press));
+        let painted = rail_item_painted(&view.rail_scroll, task_child(0)).expect("measured");
+        assert!(
+            (first.bounds.y - f32::from(painted.origin.y)).abs() < 1.0,
+            "ax {:?} painted {:?}",
+            first.bounds,
+            painted
+        );
+        assert!((first.bounds.height - f32::from(painted.size.height)).abs() < 1.0);
+        assert!(tree.find(&ax_id(task_count - 1)).is_none());
+        let list = tree.find("session-list").unwrap();
+        let mut ids = Vec::new();
+        collect_ax_ids(list, &mut ids);
+        assert!(
+            !ids.iter()
+                .any(|id| id.starts_with("project-") && !id.starts_with("project-add-")),
+            "timeline singleton must skip the project header: {ids:?}"
+        );
+    });
+
+    let visible_before = cx.update(|_, cx| {
+        let view = view.read(cx);
+        let viewport = view.rail_scroll.bounds();
+        (0..task_count)
+            .filter(|&ix| {
+                rail_item_painted(&view.rail_scroll, task_child(ix))
+                    .is_some_and(|painted| bounds_has_area(&painted.intersect(&viewport)))
+            })
+            .map(ax_id)
+            .collect::<Vec<_>>()
+    });
+    assert!(visible_before.iter().any(|id| id == &ax_id(0)));
+    assert!(visible_before.len() < task_count);
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let item = view
+                .rail_scroll
+                .bounds_for_item(task_child(3))
+                .expect("task-03 measured");
+            let viewport = view.rail_scroll.bounds();
+            // 把 task-03 的底边推到视口顶之上 6px，下一条因此部分可见。
+            let offset_y = viewport.top() - item.bottom() - gpui::px(6.0);
+            assert!(offset_y < gpui::px(0.0));
+            view.rail_scroll
+                .set_offset(gpui::point(gpui::px(0.0), offset_y));
+            cx.notify();
+        })
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+
+    let visible_after = cx.update(|window, cx| {
+        let view = view.read(cx);
+        let viewport = view.rail_scroll.bounds();
+        let tree = view.accessibility_tree(window, cx);
+        tree.validate().unwrap();
+        assert!(tree.find("date-group-Today").is_none());
+        let mut visible = Vec::new();
+        let mut saw_full = false;
+        let mut saw_partial = false;
+        for ix in 0..task_count {
+            let id = ax_id(ix);
+            let painted =
+                rail_item_painted(&view.rail_scroll, task_child(ix)).expect("row measured");
+            let visible_bounds = painted.intersect(&viewport);
+            if bounds_has_area(&visible_bounds) {
+                let node = tree
+                    .find(&id)
+                    .unwrap_or_else(|| panic!("{id} should stay published"));
+                assert_eq!(node.identifier, id);
+                assert!(
+                    (node.bounds.y - f32::from(visible_bounds.origin.y)).abs() < 1.0,
+                    "{id} ax {:?} visible {:?}",
+                    node.bounds,
+                    visible_bounds
+                );
+                assert!(
+                    (node.bounds.height - f32::from(visible_bounds.size.height)).abs() < 1.0,
+                    "{id} ax {:?} visible {:?}",
+                    node.bounds,
+                    visible_bounds
+                );
+                assert!(node.actions.contains(&AxAction::Press));
+                let clipped =
+                    f32::from(painted.size.height) - f32::from(visible_bounds.size.height);
+                if clipped < 1.0 {
+                    assert!((node.bounds.y - f32::from(painted.origin.y)).abs() < 1.0);
+                    assert!((node.bounds.height - f32::from(painted.size.height)).abs() < 1.0);
+                    saw_full = true;
+                } else {
+                    saw_partial = true;
+                }
+                visible.push(id);
+            } else {
+                assert!(
+                    tree.find(&id).is_none(),
+                    "{id} is outside the viewport and must not be published"
+                );
+            }
+        }
+        assert!(saw_full, "at least one fully visible task");
+        assert!(saw_partial, "at least one partially visible task");
+        visible
+    });
+    assert!(
+        !visible_after.iter().any(|id| id == &ax_id(0)),
+        "task-00 scrolled above the viewport"
+    );
+    assert!(visible_before.iter().any(|id| !visible_after.contains(id)));
+    let stable: Vec<_> = visible_before
+        .iter()
+        .filter(|id| visible_after.contains(*id))
+        .cloned()
+        .collect();
+    assert!(
+        !stable.is_empty(),
+        "rows that remain visible keep their identifiers"
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let handle = view.rail_row_focus[&rail_session_focus_key("task-00")].clone();
+            window.focus(&handle);
+            cx.notify();
+        })
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert!(
+            view.rail_row_focus[&rail_session_focus_key("task-00")].is_focused(window),
+            "keyboard focus does not scroll the row into view"
+        );
+        let viewport = view.rail_scroll.bounds();
+        let painted = rail_item_painted(&view.rail_scroll, task_child(0)).expect("task-00");
+        assert!(
+            !bounds_has_area(&painted.intersect(&viewport)),
+            "focused row stays outside the viewport: painted {painted:?} viewport {viewport:?}"
+        );
+        let tree = view.accessibility_tree(window, cx);
+        tree.validate().unwrap();
+        let node = tree
+            .find(&ax_id(0))
+            .expect("focused offscreen row stays in the tree");
+        assert!(node.focused);
+        assert!(!node.actions.contains(&AxAction::Press));
+        assert!((node.bounds.y - f32::from(painted.origin.y)).abs() < 1.0);
+        assert!((node.bounds.height - f32::from(painted.size.height)).abs() < 1.0);
+        assert!(node.bounds.height > 1.0);
+        let rename = tree
+            .find(&session_rename_identifier("task-00"))
+            .expect("focus reveals rename");
+        assert!(!rename.actions.contains(&AxAction::Press));
+        let hidden = rail_item_painted(&view.rail_scroll, task_child(task_count - 1)).unwrap();
+        assert!(!bounds_has_area(&hidden.intersect(&viewport)));
+        assert!(tree.find(&ax_id(task_count - 1)).is_none());
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.grouping = TaskRailGrouping::Projects;
+            view.rail_scroll
+                .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+            cx.notify();
+        })
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert_eq!(view.rail_scroll.children_count(), task_count + 1);
+        let tree = view.accessibility_tree(window, cx);
+        let header_id = rail_project_identifier(None, UNASSIGNED_PROJECT);
+        let header = tree.find(&header_id).expect("projects mode header");
+        let header_painted = rail_item_painted(&view.rail_scroll, 0).expect("header measured");
+        assert!((header.bounds.y - f32::from(header_painted.origin.y)).abs() < 1.0);
+        assert!((header.bounds.height - f32::from(header_painted.size.height)).abs() < 1.0);
+        let first = tree.find(&ax_id(0)).unwrap();
+        let first_painted = rail_item_painted(&view.rail_scroll, 1).expect("first task");
+        assert!((first.bounds.y - f32::from(first_painted.origin.y)).abs() < 1.0);
+        assert!((first.bounds.height - f32::from(first_painted.size.height)).abs() < 1.0);
+        assert!(tree.find("date-group-Today").is_none());
     });
 }
 
@@ -10135,4 +10526,144 @@ fn history_item(
         detail: None,
         timestamp: "1000".into(),
     }
+}
+
+fn redraw_for_layout(cx: &mut gpui::VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn assert_back_to_bottom_matches_layout(
+    view: &AppView,
+    window: &gpui::Window,
+    cx: &gpui::App,
+) -> f32 {
+    let tree = view.accessibility_tree(window, cx);
+    tree.validate().unwrap();
+    let node = tree
+        .find("timeline-back-to-bottom")
+        .expect("unfollowed overflow publishes the button");
+    assert_eq!(node.identifier, "timeline-back-to-bottom");
+    assert_eq!(node.role, AxRole::Button);
+    assert_eq!(node.label, t("timeline.ax_back_to_bottom"));
+    assert!(node.enabled);
+    assert_eq!(node.actions, vec![AxAction::Press]);
+    let layout = view.settings_element_layouts["timeline-back-to-bottom"].bounds();
+    assert!(
+        bounds_has_area(&layout),
+        "button layout {layout:?} has no area"
+    );
+    let ax = node.bounds;
+    let x = f32::from(layout.origin.x);
+    let y = f32::from(layout.origin.y);
+    let width = f32::from(layout.size.width);
+    let height = f32::from(layout.size.height);
+    assert!(
+        (ax.x - x).abs() < 1.0
+            && (ax.y - y).abs() < 1.0
+            && (ax.width - width).abs() < 1.0
+            && (ax.height - height).abs() < 1.0,
+        "ax {ax:?} layout origin=({x},{y}) size=({width},{height})"
+    );
+    width
+}
+
+/// 回底按钮的 AX 矩形跟渲染实测框走，100% 与 150% 都要重合。
+/// 内容仍溢出时，跟随态不发布；刚把跟随打开、下一帧还没画掉旧句柄时也不发布。
+#[gpui::test]
+fn timeline_back_to_bottom_ax_matches_measured_bounds(cx: &mut gpui::TestAppContext) {
+    use crate::ui::theme::font::TextScale;
+
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        AppView::new(
+            std::sync::Arc::new(crate::platform::Platform::new()),
+            std::env::temp_dir().join("timeline-back-to-bottom-ax.sock"),
+            None,
+            cx,
+        )
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1440.0), gpui::px(1024.0)));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.projection.set_connection(ConnectionState::Connected {
+                instance_id: "back-bottom".into(),
+            });
+            view.projection.sessions = vec![rail_session_summary("task", "阅读任务", None, 1)];
+            view.projection.active_session_id = Some("task".into());
+            view.text_scale = TextScale::Percent100;
+            window.set_rem_size(gpui::px(TextScale::Percent100.rem_pixels()));
+            // 跟随会在 reset 时贴底，按钮不出现。先脱钩，让长会话停在顶部。
+            view.timeline_following = false;
+            view.projection.timeline.entries = (1..=40)
+                .map(|seq| user_message(seq, "a timeline row tall enough to overflow the viewport"))
+                .collect();
+            view.timeline_changed();
+            cx.notify();
+        });
+    });
+    // 第一帧才量到列表视口；溢出判定用上一帧视口，所以要再画一帧按钮才挂上句柄。
+    redraw_for_layout(cx);
+    redraw_for_layout(cx);
+
+    let width_100 = cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert!(
+            !view.timeline_following && view.timeline_content_overflows(window),
+            "fixture must be unfollowed and overflowing"
+        );
+        assert_back_to_bottom_matches_layout(&view, window, cx)
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.text_scale = TextScale::Percent150;
+            window.set_rem_size(gpui::px(TextScale::Percent150.rem_pixels()));
+            cx.notify();
+        });
+    });
+    redraw_for_layout(cx);
+    redraw_for_layout(cx);
+
+    let width_150 = cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert!(!view.timeline_following);
+        assert_back_to_bottom_matches_layout(&view, window, cx)
+    });
+    assert!(
+        width_150 > width_100 + 4.0,
+        "150% width {width_150} should exceed 100% width {width_100}"
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let stale = view.settings_element_layouts["timeline-back-to-bottom"].bounds();
+            assert!(
+                bounds_has_area(&stale),
+                "previous frame handle must still be present"
+            );
+            view.timeline_following = true;
+            assert!(view.timeline_content_overflows(window));
+            assert!(
+                view.accessibility_tree(window, cx)
+                    .find("timeline-back-to-bottom")
+                    .is_none(),
+                "following must not publish the previous frame handle"
+            );
+        });
+    });
+    redraw_for_layout(cx);
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert!(view.timeline_following);
+        assert!(
+            view.settings_element_layouts
+                .get("timeline-back-to-bottom")
+                .is_none(),
+            "the frame that hides the button drops the handle"
+        );
+        assert!(view
+            .accessibility_tree(window, cx)
+            .find("timeline-back-to-bottom")
+            .is_none());
+    });
 }

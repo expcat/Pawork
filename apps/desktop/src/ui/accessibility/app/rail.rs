@@ -39,6 +39,37 @@ fn activity_popover_ax_geometry(
     ActivityPopoverAxGeometry { heading, subagents }
 }
 
+struct RailAxFrame {
+    /// 计入滚动偏移、尚未与视口相交的绘制框。
+    painted: gpui::Bounds<gpui::Pixels>,
+    /// `painted` 与列表视口的交集；完全离开视口时宽或高 ≤ 0。
+    visible: gpui::Bounds<gpui::Pixels>,
+}
+
+fn rail_bounds_open(bounds: gpui::Bounds<gpui::Pixels>) -> bool {
+    bounds.size.width > gpui::px(0.0) && bounds.size.height > gpui::px(0.0)
+}
+
+fn rail_ax_rect(bounds: gpui::Bounds<gpui::Pixels>) -> AxRect {
+    AxRect::new(
+        f32::from(bounds.origin.x),
+        f32::from(bounds.origin.y),
+        f32::from(bounds.size.width).max(0.0),
+        f32::from(bounds.size.height).max(0.0),
+    )
+}
+
+/// 视口内的行发布裁剪后的框；完全离屏时只有键盘焦点行保留未裁剪框。
+fn rail_publish_frame(frame: &RailAxFrame, focused: bool) -> Option<(AxRect, bool)> {
+    if rail_bounds_open(frame.visible) {
+        Some((rail_ax_rect(frame.visible), true))
+    } else if focused && rail_bounds_open(frame.painted) {
+        Some((rail_ax_rect(frame.painted), false))
+    } else {
+        None
+    }
+}
+
 impl AppView {
     pub(super) fn sidebar_ax(&self, window: &Window, cx: &App, frame: AxRect) -> AxNode {
         let can_create = self.can_create_task();
@@ -134,9 +165,10 @@ impl AppView {
             "Sessions",
             AxRect::new(inset, list_top, list_width, list_height),
         );
-        // 与可见 TaskRail（task_rail.rs）同一结构：Timeline = 日期组 → 项目块，
-        // Projects = 项目块；折叠的项目只投影头部，不投影其子会话。行高与
-        // 组间距走 theme::metrics（桶头距上组 42 / 项目块间 8）。
+        // 与 task_rail.rs 的平铺顺序一致：日期头、项目头、任务行各是
+        // rail_scroll 的一个直接子元素。间距是该子元素的 margin，不占下标。
+        // 桶内跳过项目头时任务直接占下标；折叠项目只有头。
+        let mut child_index = 0usize;
         let mut row_y = list_top;
         match self.grouping {
             TaskRailGrouping::Timeline => {
@@ -149,33 +181,40 @@ impl AppView {
                     if group_index > 0 {
                         row_y += metrics::RAIL_BUCKET_TOP_GAP;
                     }
-                    list = list.child(AxNode::new(
-                        dynamic_identifier("date-group", group.bucket.label()),
-                        AxRole::StaticText,
-                        group.bucket.display_label(),
+                    let frame = self.rail_ax_frame(
+                        child_index,
                         AxRect::new(inset, row_y, list_width, metrics::RAIL_BUCKET_HEADER_HEIGHT),
-                    ));
+                    );
+                    child_index += 1;
+                    // 日期头不可聚焦；完全离开视口就不发布。
+                    if let Some((bounds, _)) = rail_publish_frame(&frame, false) {
+                        list = list.child(AxNode::new(
+                            dynamic_identifier("date-group", group.bucket.label()),
+                            AxRole::StaticText,
+                            group.bucket.display_label(),
+                            bounds,
+                        ));
+                    }
                     row_y += metrics::RAIL_BUCKET_HEADER_HEIGHT;
                     let skip_header = group.skip_project_header(self.scope_workspace_id.as_deref());
                     for (project_index, project) in group.projects.iter().enumerate() {
-                        // 与 render 同源：桶头→首项目 2，项目块间 8。
+                        // 与 render 同源：桶头→首项目 2，其后项目块间留白。
                         row_y += if project_index == 0 {
                             metrics::RAIL_BUCKET_TO_PROJECT_GAP
                         } else {
                             metrics::RAIL_PROJECT_BLOCK_GAP
                         };
-                        let (nodes, consumed) = self.project_ax_nodes(
+                        for node in self.project_ax_nodes(
                             window,
                             cx,
                             project,
                             Some(group.bucket),
-                            row_y,
+                            &mut row_y,
                             list_width,
                             can_create,
                             skip_header,
-                        );
-                        row_y += consumed;
-                        for node in nodes {
+                            &mut child_index,
+                        ) {
                             list = list.child(node);
                         }
                     }
@@ -191,11 +230,17 @@ impl AppView {
                     if project_index > 0 {
                         row_y += metrics::RAIL_PROJECT_BLOCK_GAP;
                     }
-                    let (nodes, consumed) = self.project_ax_nodes(
-                        window, cx, project, None, row_y, list_width, can_create, false,
-                    );
-                    row_y += consumed;
-                    for node in nodes {
+                    for node in self.project_ax_nodes(
+                        window,
+                        cx,
+                        project,
+                        None,
+                        &mut row_y,
+                        list_width,
+                        can_create,
+                        false,
+                        &mut child_index,
+                    ) {
                         list = list.child(node);
                     }
                 }
@@ -306,106 +351,210 @@ impl AppView {
         }
     }
 
-    /// Settings 左栏（SET-3）：返回按钮 + 首页导航项。几何与
+    fn rail_content_x(&self) -> f32 {
+        metrics::RAIL_CONTENT_INSET + f32::from(self.rail_scroll.offset().x)
+    }
 
-    /// 项目块 AX 投影（对齐 task_rail.rs project_block）：折叠头 + 项目内新建
-    /// 按钮 + 展开时的会话行。skip_header 时不发布项目头。返回（节点序列, 占用高度）。
+    /// 子下标与 task_rail 滚动容器的直接子元素一一对应。已测量的框加上
+    /// 滚动偏移（向下滚动时 offset.y 为负）；首帧没有实测框时退回未滚动
+    /// 公式，再加同一偏移。
+    fn rail_ax_frame(&self, index: usize, formula: AxRect) -> RailAxFrame {
+        let viewport = self.rail_scroll.bounds();
+        let offset = self.rail_scroll.offset();
+        let painted = if let Some(mut measured) = self.rail_scroll.bounds_for_item(index) {
+            measured.origin += offset;
+            measured
+        } else {
+            gpui::Bounds {
+                origin: gpui::point(
+                    gpui::px(formula.x) + offset.x,
+                    gpui::px(formula.y) + offset.y,
+                ),
+                size: gpui::size(gpui::px(formula.width), gpui::px(formula.height)),
+            }
+        };
+        RailAxFrame {
+            visible: painted.intersect(&viewport),
+            painted,
+        }
+    }
+
+    /// 与视口相交的框可以带动作。焦点控件完全离屏时保留未裁剪框，且不带动作。
+    fn rail_place(&self, rect: AxRect, keep_offscreen: bool) -> Option<(AxRect, bool)> {
+        if !(rect.width > 0.0 && rect.height > 0.0) {
+            return None;
+        }
+        let visible = gpui::Bounds {
+            origin: gpui::point(gpui::px(rect.x), gpui::px(rect.y)),
+            size: gpui::size(gpui::px(rect.width), gpui::px(rect.height)),
+        }
+        .intersect(&self.rail_scroll.bounds());
+        if rail_bounds_open(visible) {
+            Some((rail_ax_rect(visible), true))
+        } else if keep_offscreen {
+            Some((rect, false))
+        } else {
+            None
+        }
+    }
+
+    fn rail_focus_is(&self, key: &str, window: &Window) -> bool {
+        self.open_menu.is_none()
+            && self
+                .rail_row_focus
+                .get(key)
+                .is_some_and(|handle| handle.is_focused(window))
+    }
+
+    /// 方向键只移动焦点，不把该行滚进列表视口。
+    fn rail_session_row_keyboard_focused(
+        &self,
+        session_id: &str,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if self.rail_focus_is(&rail_session_focus_key(session_id), window)
+            || self.rail_focus_is(&rail_session_rename_focus_key(session_id), window)
+            || self.rail_focus_is(&rail_session_archive_focus_key(session_id), window)
+        {
+            return true;
+        }
+        self.open_menu.is_none()
+            && self.session_rename.as_ref().is_some_and(|state| {
+                state.session_id == session_id
+                    && state.input.read(cx).focus_handle(cx).is_focused(window)
+            })
+    }
+
+    fn rail_project_row_keyboard_focused(
+        &self,
+        bucket: Option<DateBucket>,
+        key: &str,
+        window: &Window,
+    ) -> bool {
+        self.rail_focus_is(&rail_project_occurrence_key("project", bucket, key), window)
+            || self.rail_focus_is(
+                &rail_project_occurrence_key("project-add", bucket, key),
+                window,
+            )
+    }
+
+    /// 项目块 AX，直接子元素对齐 task_rail.rs `project_block`。
+    /// 项目头和每条任务各占一个滚动子下标；间距是 margin，不占下标。
+    /// skip_header 不发布项目头、也不占下标。折叠项目只保留头。
+    /// 行框取实测并与视口相交；没有实测框时用原公式加上滚动偏移再相交。
+    /// 完全离屏且该行没有键盘焦点时不发布。焦点行可能停在视口外，此时
+    /// 保留未裁剪 bounds，但离屏控件不带动作。
     fn project_ax_nodes(
         &self,
         window: &Window,
         cx: &App,
         project: &TaskRailProjectGroup,
         bucket: Option<DateBucket>,
-        top: f32,
+        row_y: &mut f32,
         width: f32,
         can_create: bool,
         skip_header: bool,
-    ) -> (Vec<AxNode>, f32) {
-        let inset = metrics::RAIL_CONTENT_INSET;
+        child_index: &mut usize,
+    ) -> Vec<AxNode> {
+        let x0 = self.rail_content_x();
         let key = project_key(project.workspace_id.as_deref());
         let expanded = skip_header || !self.collapsed_projects.contains(&key);
         let row_height = metrics::rail_task_row_height(self.text_scale);
         let mut nodes = Vec::new();
-        let mut consumed = 0.0;
         if !skip_header {
             let header_focus_key = rail_project_occurrence_key("project", bucket, &key);
-            nodes.push(
-                AxNode::new(
-                    rail_project_identifier(bucket, &key),
-                    AxRole::Button,
-                    project.name.clone(),
-                    AxRect::new(
-                        inset,
-                        top,
-                        if !project.is_unassigned() && project.workspace_id.is_some() {
-                            (width
-                                - metrics::RAIL_TRAILING_INSET
-                                - metrics::RAIL_SESSION_ACTION_SIZE)
-                                .max(0.0)
-                        } else {
-                            width
-                        },
-                        metrics::RAIL_TASK_ROW_HEIGHT,
-                    ),
-                )
-                .value(format!("{} tasks", project.task_count()))
-                .description(if expanded { "Expanded" } else { "Collapsed" })
-                .focused(
-                    self.open_menu.is_none()
-                        && self
-                            .rail_row_focus
-                            .get(&header_focus_key)
-                            .is_some_and(|handle| handle.is_focused(window)),
-                )
-                .action(AxAction::Press),
-            );
-            let count_y =
-                top + (metrics::RAIL_TASK_ROW_HEIGHT - metrics::RAIL_SESSION_ACTION_SIZE) / 2.0;
-            nodes.push(AxNode::new(
-                rail_project_count_identifier(bucket, &key),
-                AxRole::StaticText,
-                project.task_count().to_string(),
+            let add_focus_key = rail_project_occurrence_key("project-add", bucket, &key);
+            let row_focused = self.rail_project_row_keyboard_focused(bucket, &key, window);
+            let frame = self.rail_ax_frame(
+                *child_index,
                 AxRect::new(
-                    inset + metrics::rail_trailing_origin_x(width),
-                    count_y,
-                    metrics::RAIL_SESSION_ACTION_SIZE,
-                    metrics::RAIL_SESSION_ACTION_SIZE,
+                    metrics::RAIL_CONTENT_INSET,
+                    *row_y,
+                    width,
+                    metrics::RAIL_TASK_ROW_HEIGHT,
                 ),
-            ));
-            if !project.is_unassigned() && project.workspace_id.is_some() {
-                let add_focus_key = rail_project_occurrence_key("project-add", bucket, &key);
-                nodes.push(
-                    AxNode::new(
-                        rail_project_add_identifier(bucket, &key),
+            );
+            *child_index += 1;
+            let top = f32::from(frame.painted.origin.y);
+            let painted_h = f32::from(frame.painted.size.height);
+            if let Some((_, on_screen)) = rail_publish_frame(&frame, row_focused) {
+                let keep = !on_screen;
+                let header_width = if !project.is_unassigned() && project.workspace_id.is_some() {
+                    (width - metrics::RAIL_TRAILING_INSET - metrics::RAIL_SESSION_ACTION_SIZE)
+                        .max(0.0)
+                } else {
+                    width
+                };
+                let header_focused = self.rail_focus_is(&header_focus_key, window);
+                if let Some((bounds, live)) = self.rail_place(
+                    AxRect::new(x0, top, header_width, painted_h),
+                    keep || header_focused,
+                ) {
+                    let mut header = AxNode::new(
+                        rail_project_identifier(bucket, &key),
                         AxRole::Button,
-                        t("rail.new_in_project").replace("{}", &project.name),
+                        project.name.clone(),
+                        bounds,
+                    )
+                    .value(format!("{} tasks", project.task_count()))
+                    .description(if expanded { "Expanded" } else { "Collapsed" })
+                    .focused(header_focused);
+                    if live {
+                        header = header.action(AxAction::Press);
+                    }
+                    nodes.push(header);
+                }
+                let count_y = top + (painted_h - metrics::RAIL_SESSION_ACTION_SIZE) / 2.0;
+                if let Some((bounds, _)) = self.rail_place(
+                    AxRect::new(
+                        x0 + metrics::rail_trailing_origin_x(width),
+                        count_y,
+                        metrics::RAIL_SESSION_ACTION_SIZE,
+                        metrics::RAIL_SESSION_ACTION_SIZE,
+                    ),
+                    keep,
+                ) {
+                    nodes.push(AxNode::new(
+                        rail_project_count_identifier(bucket, &key),
+                        AxRole::StaticText,
+                        project.task_count().to_string(),
+                        bounds,
+                    ));
+                }
+                if !project.is_unassigned() && project.workspace_id.is_some() {
+                    let add_focused = self.rail_focus_is(&add_focus_key, window);
+                    if let Some((bounds, live)) = self.rail_place(
                         AxRect::new(
-                            inset + metrics::rail_trailing_plus_x(width),
+                            x0 + metrics::rail_trailing_plus_x(width),
                             count_y,
                             metrics::RAIL_SESSION_ACTION_SIZE,
                             metrics::RAIL_SESSION_ACTION_SIZE,
                         ),
-                    )
-                    .enabled(can_create)
-                    .focused(
-                        self.open_menu.is_none()
-                            && self
-                                .rail_row_focus
-                                .get(&add_focus_key)
-                                .is_some_and(|handle| handle.is_focused(window)),
-                    )
-                    .action(AxAction::Press),
-                );
+                        keep || add_focused,
+                    ) {
+                        let mut add = AxNode::new(
+                            rail_project_add_identifier(bucket, &key),
+                            AxRole::Button,
+                            t("rail.new_in_project").replace("{}", &project.name),
+                            bounds,
+                        )
+                        .enabled(can_create)
+                        .focused(add_focused);
+                        if live {
+                            add = add.action(AxAction::Press);
+                        }
+                        nodes.push(add);
+                    }
+                }
             }
-            consumed = metrics::RAIL_TASK_ROW_HEIGHT;
+            *row_y += metrics::RAIL_TASK_ROW_HEIGHT;
             if expanded && !project.tasks.is_empty() {
-                consumed += metrics::RAIL_PROJECT_TO_TASK_GAP;
+                *row_y += metrics::RAIL_PROJECT_TO_TASK_GAP;
             }
         }
         if expanded {
             for session in &project.tasks {
-                // 状态词与可见状态点同源（ADR-042）：Needs input 优先于
-                // Running；无 live 状态不声明语义（不伪造终态）。
                 let status = self.projection.session_live_status(&session.session_id);
                 let unread = self.projection.session_unread(&session.session_id);
                 let focus_key = rail_session_focus_key(&session.session_id);
@@ -423,35 +572,51 @@ impl AppView {
                 } else {
                     metrics::RAIL_SESSION_META_WIDTH
                 };
-                let row_top = top + consumed;
-                let action_y = row_top + (row_height - metrics::RAIL_SESSION_ACTION_SIZE) / 2.0;
+                let row_focused =
+                    self.rail_session_row_keyboard_focused(&session.session_id, window, cx);
+                let frame = self.rail_ax_frame(
+                    *child_index,
+                    AxRect::new(metrics::RAIL_CONTENT_INSET, *row_y, width, row_height),
+                );
+                *child_index += 1;
+                *row_y += row_height;
+                let Some((row_bounds, on_screen)) = rail_publish_frame(&frame, row_focused) else {
+                    continue;
+                };
+                let top = f32::from(frame.painted.origin.y);
+                let painted_h = f32::from(frame.painted.size.height);
+                let keep = !on_screen;
+                let action_y = top + (painted_h - metrics::RAIL_SESSION_ACTION_SIZE) / 2.0;
+                let row_node_focused = self.rail_focus_is(&focus_key, window);
                 let mut row = AxNode::new(
                     session_identifier(&session.session_id),
                     AxRole::ListItem,
                     crate::ui::i18n::session_title(&session.title).to_string(),
-                    AxRect::new(inset, row_top, width, row_height),
+                    row_bounds,
                 )
                 .description(session_status_description(status, unread))
-                .focused(
-                    self.open_menu.is_none()
-                        && self
-                            .rail_row_focus
-                            .get(&focus_key)
-                            .is_some_and(|handle| handle.is_focused(window)),
-                )
+                .focused(row_node_focused)
                 .selected(is_active);
+                if on_screen && !renaming {
+                    row = row.action(AxAction::Press);
+                }
                 if let Some(status) = status {
-                    row = row.child(AxNode::new(
-                        session_status_dot_identifier(&session.session_id),
-                        AxRole::StaticText,
-                        status.label(),
+                    if let Some((bounds, _)) = self.rail_place(
                         AxRect::new(
-                            inset + metrics::RAIL_TASK_PAD_X,
-                            row_top + (row_height - metrics::RAIL_STATUS_DOT_SIZE) / 2.0,
+                            x0 + metrics::RAIL_TASK_PAD_X,
+                            top + (painted_h - metrics::RAIL_STATUS_DOT_SIZE) / 2.0,
                             metrics::RAIL_STATUS_DOT_SIZE,
                             metrics::RAIL_STATUS_DOT_SIZE,
                         ),
-                    ));
+                        keep,
+                    ) {
+                        row = row.child(AxNode::new(
+                            session_status_dot_identifier(&session.session_id),
+                            AxRole::StaticText,
+                            status.label(),
+                            bounds,
+                        ));
+                    }
                 }
                 let (title_left, title_width) = metrics::rail_session_title_layout(
                     width,
@@ -459,88 +624,99 @@ impl AppView {
                     trailing_width,
                 );
                 if renaming {
-                    // 行内改名：行不再激活打开，发布编辑器（Focus / SetValue
-                    // 与 composer 输入同构；AXValue 即草稿纯文本）。
-                    if let Some(state) = self.session_rename.as_ref() {
-                        row = row.child(
-                            AxNode::new(
+                    // 草稿与焦点先落成独立值，避免裁剪时再借 session_rename。
+                    let draft = self
+                        .session_rename
+                        .as_ref()
+                        .map(|state| state.input.read(cx).text().to_string());
+                    let input_focused = self.open_menu.is_none()
+                        && self.session_rename.as_ref().is_some_and(|state| {
+                            state.input.read(cx).focus_handle(cx).is_focused(window)
+                        });
+                    if let Some(draft) = draft {
+                        if let Some((bounds, live)) = self.rail_place(
+                            AxRect::new(x0 + title_left, top, title_width, painted_h),
+                            keep || input_focused,
+                        ) {
+                            let mut editor = AxNode::new(
                                 "session-rename-input",
                                 AxRole::TextArea,
                                 t("taskrail.rename"),
-                                AxRect::new(inset + title_left, row_top, title_width, row_height),
+                                bounds,
                             )
-                            .value(state.input.read(cx).text().to_string())
-                            .focused(
-                                self.open_menu.is_none()
-                                    && state.input.read(cx).focus_handle(cx).is_focused(window),
-                            )
-                            .action(AxAction::Focus)
-                            .action(AxAction::SetValue),
-                        );
+                            .value(draft)
+                            .focused(input_focused);
+                            if live {
+                                editor = editor.action(AxAction::Focus).action(AxAction::SetValue);
+                            }
+                            row = row.child(editor);
+                        }
                     }
-                } else {
-                    row = row.action(AxAction::Press).child(AxNode::new(
+                } else if let Some((bounds, _)) = self.rail_place(
+                    AxRect::new(x0 + title_left, top, title_width, painted_h),
+                    keep,
+                ) {
+                    row = row.child(AxNode::new(
                         session_title_identifier(&session.session_id),
                         AxRole::StaticText,
                         crate::ui::i18n::session_title(&session.title).to_string(),
-                        AxRect::new(inset + title_left, row_top, title_width, row_height),
+                        bounds,
                     ));
-                    // UI-2：悬停 / 行或动作聚焦 / 当前会话，与 render 共用可见性。
-                    if show_actions {
-                        let rename_focus_key = rail_session_rename_focus_key(&session.session_id);
-                        let archive_focus_key = rail_session_archive_focus_key(&session.session_id);
-                        row = row
-                            .child(
-                                AxNode::new(
-                                    session_rename_identifier(&session.session_id),
-                                    AxRole::Button,
-                                    t("taskrail.rename"),
-                                    AxRect::new(
-                                        (inset + metrics::rail_trailing_origin_x(width)).max(inset),
-                                        action_y,
-                                        metrics::RAIL_SESSION_ACTION_SIZE,
-                                        metrics::RAIL_SESSION_ACTION_SIZE,
-                                    ),
-                                )
-                                .enabled(can_create)
-                                .focused(
-                                    self.open_menu.is_none()
-                                        && self
-                                            .rail_row_focus
-                                            .get(&rename_focus_key)
-                                            .is_some_and(|handle| handle.is_focused(window)),
-                                )
-                                .action(AxAction::Press),
-                            )
-                            .child(
-                                AxNode::new(
-                                    session_archive_identifier(&session.session_id),
-                                    AxRole::Button,
-                                    t("taskrail.archive"),
-                                    AxRect::new(
-                                        (inset + metrics::rail_trailing_plus_x(width)).max(inset),
-                                        action_y,
-                                        metrics::RAIL_SESSION_ACTION_SIZE,
-                                        metrics::RAIL_SESSION_ACTION_SIZE,
-                                    ),
-                                )
-                                .enabled(can_create)
-                                .focused(
-                                    self.open_menu.is_none()
-                                        && self
-                                            .rail_row_focus
-                                            .get(&archive_focus_key)
-                                            .is_some_and(|handle| handle.is_focused(window)),
-                                )
-                                .action(AxAction::Press),
-                            );
+                }
+                if show_actions {
+                    let rename_focus_key = rail_session_rename_focus_key(&session.session_id);
+                    let archive_focus_key = rail_session_archive_focus_key(&session.session_id);
+                    let rename_focused = self.rail_focus_is(&rename_focus_key, window);
+                    if let Some((bounds, live)) = self.rail_place(
+                        AxRect::new(
+                            (x0 + metrics::rail_trailing_origin_x(width)).max(x0),
+                            action_y,
+                            metrics::RAIL_SESSION_ACTION_SIZE,
+                            metrics::RAIL_SESSION_ACTION_SIZE,
+                        ),
+                        keep || rename_focused,
+                    ) {
+                        let mut rename = AxNode::new(
+                            session_rename_identifier(&session.session_id),
+                            AxRole::Button,
+                            t("taskrail.rename"),
+                            bounds,
+                        )
+                        .enabled(can_create)
+                        .focused(rename_focused);
+                        if live {
+                            rename = rename.action(AxAction::Press);
+                        }
+                        row = row.child(rename);
+                    }
+                    let archive_focused = self.rail_focus_is(&archive_focus_key, window);
+                    if let Some((bounds, live)) = self.rail_place(
+                        AxRect::new(
+                            (x0 + metrics::rail_trailing_plus_x(width)).max(x0),
+                            action_y,
+                            metrics::RAIL_SESSION_ACTION_SIZE,
+                            metrics::RAIL_SESSION_ACTION_SIZE,
+                        ),
+                        keep || archive_focused,
+                    ) {
+                        let mut archive = AxNode::new(
+                            session_archive_identifier(&session.session_id),
+                            AxRole::Button,
+                            t("taskrail.archive"),
+                            bounds,
+                        )
+                        .enabled(can_create)
+                        .focused(archive_focused);
+                        if live {
+                            archive = archive.action(AxAction::Press);
+                        }
+                        row = row.child(archive);
                     }
                 }
                 nodes.push(row);
-                consumed += row_height;
             }
         }
-        (nodes, consumed)
+        nodes
     }
 
     pub(super) fn workspace_ax(

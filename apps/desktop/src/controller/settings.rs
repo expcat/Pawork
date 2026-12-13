@@ -18,21 +18,27 @@ impl DesktopController {
                     Ok(models) => {
                         let _ = events.send(ControllerEvent::ModelsLoaded(models)).await;
                     }
-                    Err(reason) => try_emit(
+                    Err(reason) => {
+                        send_receipt(
+                            &events,
+                            ControllerEvent::OperationFailed {
+                                action: "load models",
+                                reason,
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(error) => {
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "load models",
-                            reason,
+                            reason: error.to_string(),
                         },
-                    ),
-                },
-                Err(error) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "load models",
-                        reason: error.to_string(),
-                    },
-                ),
+                    )
+                    .await
+                }
             }
         });
     }
@@ -56,21 +62,27 @@ impl DesktopController {
                             .send(ControllerEvent::ModelCatalogLoaded(models))
                             .await;
                     }
-                    Err(reason) => try_emit(
+                    Err(reason) => {
+                        send_receipt(
+                            &events,
+                            ControllerEvent::OperationFailed {
+                                action: "load model catalog",
+                                reason,
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(error) => {
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "load model catalog",
-                            reason,
+                            reason: error.to_string(),
                         },
-                    ),
-                },
-                Err(error) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "load model catalog",
-                        reason: error.to_string(),
-                    },
-                ),
+                    )
+                    .await
+                }
             }
         });
         true
@@ -97,26 +109,28 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set model enabled",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
             let receipt = match parse_model_enabled_confirmation(&response) {
                 Ok(receipt) => receipt,
                 Err(reason) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set model enabled",
                             reason,
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -162,13 +176,14 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set model reasoning",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -183,13 +198,16 @@ impl DesktopController {
                         })
                         .await;
                 }
-                Err(reason) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "set model reasoning",
-                        reason,
-                    },
-                ),
+                Err(reason) => {
+                    send_receipt(
+                        &events,
+                        ControllerEvent::OperationFailed {
+                            action: "set model reasoning",
+                            reason,
+                        },
+                    )
+                    .await
+                }
             }
         });
     }
@@ -214,26 +232,28 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set provider models enabled",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
             let receipt = match parse_provider_models_enabled_confirmation(&response) {
                 Ok(receipt) => receipt,
                 Err(reason) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set provider models enabled",
                             reason,
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -270,21 +290,27 @@ impl DesktopController {
                             .send(ControllerEvent::ProviderStatusLoaded(providers))
                             .await;
                     }
-                    Err(reason) => try_emit(
+                    Err(reason) => {
+                        send_receipt(
+                            &events,
+                            ControllerEvent::OperationFailed {
+                                action: "load provider status",
+                                reason,
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(error) => {
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "load provider status",
-                            reason,
+                            reason: error.to_string(),
                         },
-                    ),
-                },
-                Err(error) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "load provider status",
-                        reason: error.to_string(),
-                    },
-                ),
+                    )
+                    .await
+                }
             }
         });
         true
@@ -316,13 +342,14 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set default role model",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -330,13 +357,14 @@ impl DesktopController {
                 match parse_default_role_model_confirmation(&response) {
                     Ok(confirmed) => confirmed,
                     Err(reason) => {
-                        try_emit(
+                        send_receipt(
                             &events,
                             ControllerEvent::OperationFailed {
                                 action: "set default role model",
                                 reason,
                             },
-                        );
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -367,21 +395,27 @@ impl DesktopController {
                             .send(ControllerEvent::GeneralSettingsLoaded(proxy_url))
                             .await;
                     }
-                    Err(reason) => try_emit(
+                    Err(reason) => {
+                        send_receipt(
+                            &events,
+                            ControllerEvent::OperationFailed {
+                                action: "load general settings",
+                                reason,
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(error) => {
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "load general settings",
-                            reason,
+                            reason: error.to_string(),
                         },
-                    ),
-                },
-                Err(error) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "load general settings",
-                        reason: error.to_string(),
-                    },
-                ),
+                    )
+                    .await
+                }
             }
         });
         true
@@ -407,13 +441,14 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set proxy url",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -423,13 +458,16 @@ impl DesktopController {
                         .send(ControllerEvent::ProxyUrlConfirmed(confirmed))
                         .await;
                 }
-                Err(reason) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "set proxy url",
-                        reason,
-                    },
-                ),
+                Err(reason) => {
+                    send_receipt(
+                        &events,
+                        ControllerEvent::OperationFailed {
+                            action: "set proxy url",
+                            reason,
+                        },
+                    )
+                    .await
+                }
             }
         });
     }
@@ -454,13 +492,14 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set provider use proxy",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -473,13 +512,16 @@ impl DesktopController {
                         })
                         .await;
                 }
-                Err(reason) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "set provider use proxy",
-                        reason,
-                    },
-                ),
+                Err(reason) => {
+                    send_receipt(
+                        &events,
+                        ControllerEvent::OperationFailed {
+                            action: "set provider use proxy",
+                            reason,
+                        },
+                    )
+                    .await
+                }
             }
         });
     }
@@ -506,21 +548,27 @@ impl DesktopController {
                             .send(ControllerEvent::PermissionsSettingsLoaded(data))
                             .await;
                     }
-                    Err(reason) => try_emit(
+                    Err(reason) => {
+                        send_receipt(
+                            &events,
+                            ControllerEvent::OperationFailed {
+                                action: "load permissions settings",
+                                reason,
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(error) => {
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "load permissions settings",
-                            reason,
+                            reason: error.to_string(),
                         },
-                    ),
-                },
-                Err(error) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "load permissions settings",
-                        reason: error.to_string(),
-                    },
-                ),
+                    )
+                    .await
+                }
             }
         });
         true
@@ -547,13 +595,14 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set approval mode",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -563,13 +612,16 @@ impl DesktopController {
                         .send(ControllerEvent::ApprovalModeConfirmed { mode })
                         .await;
                 }
-                Err(reason) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "set approval mode",
-                        reason,
-                    },
-                ),
+                Err(reason) => {
+                    send_receipt(
+                        &events,
+                        ControllerEvent::OperationFailed {
+                            action: "set approval mode",
+                            reason,
+                        },
+                    )
+                    .await
+                }
             }
         });
     }
@@ -595,13 +647,14 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set workspace trust",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -611,13 +664,16 @@ impl DesktopController {
                         .send(ControllerEvent::WorkspaceTrustConfirmed { trusted })
                         .await;
                 }
-                Err(reason) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "set workspace trust",
-                        reason,
-                    },
-                ),
+                Err(reason) => {
+                    send_receipt(
+                        &events,
+                        ControllerEvent::OperationFailed {
+                            action: "set workspace trust",
+                            reason,
+                        },
+                    )
+                    .await
+                }
             }
         });
     }
@@ -644,21 +700,27 @@ impl DesktopController {
                             .send(ControllerEvent::TerminalSettingsLoaded(data))
                             .await;
                     }
-                    Err(reason) => try_emit(
+                    Err(reason) => {
+                        send_receipt(
+                            &events,
+                            ControllerEvent::OperationFailed {
+                                action: "load terminal settings",
+                                reason,
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(error) => {
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "load terminal settings",
-                            reason,
+                            reason: error.to_string(),
                         },
-                    ),
-                },
-                Err(error) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "load terminal settings",
-                        reason: error.to_string(),
-                    },
-                ),
+                    )
+                    .await
+                }
             }
         });
         true
@@ -685,13 +747,14 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set terminal settings",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -701,13 +764,16 @@ impl DesktopController {
                         .send(ControllerEvent::TerminalSettingsConfirmed(data))
                         .await;
                 }
-                Err(reason) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "set terminal settings",
-                        reason,
-                    },
-                ),
+                Err(reason) => {
+                    send_receipt(
+                        &events,
+                        ControllerEvent::OperationFailed {
+                            action: "set terminal settings",
+                            reason,
+                        },
+                    )
+                    .await
+                }
             }
         });
     }
@@ -734,21 +800,27 @@ impl DesktopController {
                             .send(ControllerEvent::SubagentSettingsLoaded(data))
                             .await;
                     }
-                    Err(reason) => try_emit(
+                    Err(reason) => {
+                        send_receipt(
+                            &events,
+                            ControllerEvent::OperationFailed {
+                                action: "load subagent settings",
+                                reason,
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(error) => {
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "load subagent settings",
-                            reason,
+                            reason: error.to_string(),
                         },
-                    ),
-                },
-                Err(error) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "load subagent settings",
-                        reason: error.to_string(),
-                    },
-                ),
+                    )
+                    .await
+                }
             }
         });
         true
@@ -774,13 +846,14 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "set subagent settings",
                             reason: error.to_string(),
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -790,13 +863,16 @@ impl DesktopController {
                         .send(ControllerEvent::SubagentSettingsConfirmed(data))
                         .await;
                 }
-                Err(reason) => try_emit(
-                    &events,
-                    ControllerEvent::OperationFailed {
-                        action: "set subagent settings",
-                        reason,
-                    },
-                ),
+                Err(reason) => {
+                    send_receipt(
+                        &events,
+                        ControllerEvent::OperationFailed {
+                            action: "set subagent settings",
+                            reason,
+                        },
+                    )
+                    .await
+                }
             }
         });
     }
@@ -881,13 +957,13 @@ impl DesktopController {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    try_emit(
+                    send_receipt(
                         &events,
                         ControllerEvent::OperationFailed {
                             action: "start provider auth",
                             reason: error.to_string(),
                         },
-                    );
+                    ).await;
                     return;
                 }
             };
@@ -897,13 +973,13 @@ impl DesktopController {
                         .send(ControllerEvent::AuthStarted { provider_id, data })
                         .await;
                 }
-                Err(reason) => try_emit(
+                Err(reason) => send_receipt(
                     &events,
                     ControllerEvent::OperationFailed {
                         action: "start provider auth",
                         reason,
                     },
-                ),
+                ).await,
             }
         });
     }
@@ -934,13 +1010,13 @@ impl DesktopController {
                 .command(command, command_source(), actor_identity())
                 .await
             {
-                try_emit(
+                send_receipt(
                     &events,
                     ControllerEvent::OperationFailed {
                         action: "verify api key",
                         reason: error.to_string(),
                     },
-                );
+                ).await;
             }
             // 成功路径无回执事件：Host 已先经 AuthChanged::Succeeded 下发
             // 脱敏凭证，UI 状态由事件泵收敛。
@@ -964,13 +1040,14 @@ impl DesktopController {
                 .command(command, command_source(), actor_identity())
                 .await
             {
-                try_emit(
+                send_receipt(
                     &events,
                     ControllerEvent::OperationFailed {
                         action: "cancel provider auth",
                         reason: error.to_string(),
                     },
-                );
+                )
+                .await;
             }
         });
     }
@@ -992,13 +1069,14 @@ impl DesktopController {
                 .command(command, command_source(), actor_identity())
                 .await
             {
-                try_emit(
+                send_receipt(
                     &events,
                     ControllerEvent::OperationFailed {
                         action: "remove provider auth",
                         reason: error.to_string(),
                     },
-                );
+                )
+                .await;
             }
         });
     }
@@ -1036,7 +1114,7 @@ impl DesktopController {
                 Err(_) => None,
             };
             if state.generation.load(Ordering::Acquire) == generation && client.is_connected() {
-                try_emit(
+                send_receipt(
                     &events,
                     ControllerEvent::AccountQuotaLoaded {
                         provider_id,
@@ -1044,7 +1122,8 @@ impl DesktopController {
                         epoch,
                         view,
                     },
-                );
+                )
+                .await;
             }
         });
     }
@@ -1073,9 +1152,9 @@ impl DesktopController {
             };
             if state.generation.load(Ordering::Acquire) == generation && client.is_connected() {
                 if !succeeded || data.is_none() {
-                    try_emit(&events, ControllerEvent::OperationFailed { action: "change provider account mode", reason: "account mode update failed".into() });
+                    send_receipt(&events, ControllerEvent::OperationFailed { action: "change provider account mode", reason: "account mode update failed".into() }).await;
                 }
-                try_emit(&events, ControllerEvent::AccountModeFinished { provider_id, epoch, data });
+                send_receipt(&events, ControllerEvent::AccountModeFinished { provider_id, epoch, data }).await;
             }
         });
     }
@@ -1106,13 +1185,14 @@ impl DesktopController {
                 )
                 .await
             {
-                try_emit(
+                send_receipt(
                     &events,
                     ControllerEvent::OperationFailed {
                         action: "rename provider account",
                         reason: error.to_string(),
                     },
-                );
+                )
+                .await;
             }
             if let Ok(response) = client
                 .query(
@@ -1123,7 +1203,7 @@ impl DesktopController {
                 .await
             {
                 if let Ok(data) = parse_provider_status_response(&response) {
-                    try_emit(&events, ControllerEvent::ProviderStatusLoaded(data));
+                    send_receipt(&events, ControllerEvent::ProviderStatusLoaded(data)).await;
                 }
             }
         });
@@ -1147,13 +1227,14 @@ impl DesktopController {
                 .command(command, command_source(), actor_identity())
                 .await
             {
-                try_emit(
+                send_receipt(
                     &events,
                     ControllerEvent::OperationFailed {
                         action: "change provider account",
                         reason: error.to_string(),
                     },
-                );
+                )
+                .await;
             }
             // 手动选择恢复 manual；从 Host 重查，不猜测选中与模式结果。
             if let Ok(response) = client
@@ -1165,7 +1246,7 @@ impl DesktopController {
                 .await
             {
                 if let Ok(data) = parse_provider_status_response(&response) {
-                    try_emit(&events, ControllerEvent::ProviderStatusLoaded(data));
+                    send_receipt(&events, ControllerEvent::ProviderStatusLoaded(data)).await;
                 }
             }
         });

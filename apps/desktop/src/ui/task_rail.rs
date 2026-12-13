@@ -637,6 +637,9 @@ impl AppView {
                     let skip_header = group.skip_project_header(self.scope_workspace_id.as_deref());
                     let mut bucket_header = div()
                         .h(px(metrics::RAIL_BUCKET_HEADER_HEIGHT))
+                        // 列表溢出时 flex 收缩会把自身定高的桶头压到文字行高；
+                        // 任务行与项目头由内层定高撑住，只有桶头需要显式禁止收缩。
+                        .flex_none()
                         .flex()
                         .items_center()
                         .pl_2()

@@ -1255,6 +1255,132 @@ impl TimelineProjection {
         });
     }
 
+    /// 序号严格大于已有分片、且重算后的 event_id 不变时，正文只能在原条目末尾追加。
+    ///
+    /// `insert_entry` 的排序键是 `(sequence, !is_thinking)`，`partition_point`
+    /// 用严格小于，同键会插到该组之前。同一 sequence 上 Thinking 与
+    /// AssistantMessage 的键不同。reducer 内序号唯一且只经 `insert_entry`
+    /// 落位，不会出现同键；Desktop 乐观回显是 `push`，借用的是最后一条的
+    /// sequence，所以同键落在流式条目之后，删除再插入的位置不变。本条目之前
+    /// 已有同键，或之后有更小的键，位置就和整段重拼不一致。event_id 在
+    /// entries 里不唯一时，重拼会删掉全部同 id 条目。锚点摘下后放到
+    /// `assistant_anchors` 末尾：`position` 与 `min_by_key` 取并列中的第一个，
+    /// `max_by_key` 取最后一个。
+    #[allow(clippy::too_many_arguments)]
+    fn try_append_ordered_assistant_delta(
+        &mut self,
+        index: usize,
+        sequence: u64,
+        event_id: &str,
+        timestamp: &str,
+        run_id: Option<&str>,
+        message_id: Option<&str>,
+        delta: &str,
+        thinking: bool,
+    ) -> bool {
+        let (first_sequence, anchor_run_id, first_timestamp, recomputed) = {
+            let anchor = &self.assistant_anchors[index];
+            if anchor.committed {
+                return false;
+            }
+            let Some((&max_sequence, _)) = anchor.fragments.last_key_value() else {
+                return false;
+            };
+            if sequence <= max_sequence {
+                return false;
+            }
+            let Some((&first_sequence, (first_event, first_timestamp, _))) =
+                anchor.fragments.first_key_value()
+            else {
+                return false;
+            };
+            let recomputed = Self::assistant_event_id(
+                first_event,
+                run_id,
+                anchor.message_id.as_deref().or(message_id),
+                thinking,
+            );
+            if recomputed != anchor.event_id {
+                return false;
+            }
+            (
+                first_sequence,
+                anchor.run_id.clone(),
+                first_timestamp.clone(),
+                recomputed,
+            )
+        };
+        // 流式条目几乎总在末尾。同 id 出现多次时，重拼会删掉全部同 id 条目。
+        let Some(entry_index) = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.event_id == recomputed)
+        else {
+            return false;
+        };
+        if self.entries[..entry_index]
+            .iter()
+            .any(|entry| entry.event_id == recomputed)
+        {
+            return false;
+        }
+        {
+            let entry = &self.entries[entry_index];
+            let kind_ok = match &entry.kind {
+                TimelineEntryKind::Thinking { .. } => thinking,
+                TimelineEntryKind::AssistantMessage { .. } => !thinking,
+                _ => false,
+            };
+            if !kind_ok
+                || entry.sequence != first_sequence
+                || entry.timestamp != first_timestamp
+                || entry.run_id != anchor_run_id
+                || entry.fork_boundary.is_some()
+            {
+                return false;
+            }
+        }
+        // 只删本条再按排序键插入时的下标。与当前下标不同就不能只追加。
+        let reinsert_at = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, existing)| {
+                *i != entry_index
+                    && (
+                        existing.sequence,
+                        !matches!(existing.kind, TimelineEntryKind::Thinking { .. }),
+                    ) < (first_sequence, !thinking)
+            })
+            .count();
+        if reinsert_at != entry_index {
+            return false;
+        }
+
+        match &mut self.entries[entry_index].kind {
+            TimelineEntryKind::Thinking { text } if thinking => text.push_str(delta),
+            TimelineEntryKind::AssistantMessage { text } if !thinking => text.push_str(delta),
+            _ => return false,
+        }
+        let mut anchor = self.assistant_anchors.remove(index);
+        if anchor.message_id.is_none() {
+            anchor.message_id = message_id.map(str::to_string);
+        }
+        anchor.fragments.insert(
+            sequence,
+            (
+                event_id.to_string(),
+                timestamp.to_string(),
+                delta.to_string(),
+            ),
+        );
+        // 新分片序号更大，首片序号不变，但与重拼一样写回这个值。
+        anchor.sequence = first_sequence;
+        anchor.event_id = recomputed;
+        self.assistant_anchors.push(anchor);
+        true
+    }
+
     /// Both text streams share sequence ordering and committed tombstones.
     #[allow(clippy::too_many_arguments)]
     fn append_assistant_delta(
@@ -1289,6 +1415,11 @@ impl TimelineProjection {
                         }
                     }
                     return false;
+                }
+                if self.try_append_ordered_assistant_delta(
+                    index, sequence, &event_id, &timestamp, run_id, message_id, delta, thinking,
+                ) {
+                    return true;
                 }
                 self.assistant_anchors.remove(index)
             }
