@@ -26,30 +26,30 @@
 
 | 能力 | 参照 |
 | --- | --- |
-| `pawork chat` 流式多轮 REPL、Ctrl-C 取消当轮 | Codex CLI；OpenCode/Pi 的终端交互语义（只对标行为——Pawork 无 TUI，见 §4） |
-| `pawork models` 模型目录 | OpenCode 外置 [models.dev](https://models.dev) vs Pi 自维护内置目录——Pawork 走 registry + config 覆盖 |
-| TOML 配置 + env key（配置**无 api_key 字段**） | OpenCode `opencode.json` 与 `auth.json` 分离；Pi `auth.json`（0600）与 `!command`/`$ENV` 插值 |
+| `pawork chat` 流式多轮 REPL、Ctrl-C 取消当轮 | Codex CLI；Pi 的终端交互语义（只对标行为——Pawork 无 TUI，见 §4） |
+| `pawork models` 模型目录 | 外置 [models.dev](https://models.dev) 目录 vs Pi 自维护内置目录——Pawork 走 registry + config 覆盖 |
+| TOML 配置 + env key（配置**无 api_key 字段**） | Pi `auth.json`（0600）与 `!command`/`$ENV` 插值 |
 | openai-compatible 适配器（可配 `base_url`） | GLM Coding Plan / OpenCode Go / 自建网关（opencodex、Codex Router 等） |
-| 可读错误呈现（401/429/超时/断网） | OpenCode ≤5 次重试、遵循 Retry-After；Pi agent 层退避 |
+| 可读错误呈现（401/429/超时/断网） | Pi agent 层退避 |
 
 ### 会话持久化与恢复
 
 | 能力 | 参照 |
 | --- | --- |
-| 事件流落盘（`AgentEventEnvelope` + append-only 存储） | 冻结契约（[architecture.md](architecture.md) §3.2）；最接近的外部同形：DeepSeek Harness 仅追加 `SessionEvent` 日志；相邻：Pi JSONL 树形 session、OpenCode 消息级 SQLite |
-| `pawork sessions list/show`、`--resume` 续聊 | Codex sessions/resume；OpenCode/Pi；DeepSeek Harness 从同一事件流 resume |
+| 事件流落盘（`AgentEventEnvelope` + append-only 存储） | 冻结契约（[architecture.md](architecture.md) §3.2）；最接近的外部同形：DeepSeek Harness 仅追加 `SessionEvent` 日志；相邻：Pi JSONL 树形 session |
+| `pawork sessions list/show`、`--resume` 续聊 | Codex sessions/resume；Pi；DeepSeek Harness 从同一事件流 resume |
 | `pawork run`（非交互单次）+ `--json` JSONL | Codex exec / headless；DeepSeek Harness `dsh-headless`；映射见 [spec/contracts.md](spec/contracts.md) |
 
 ### Agent Loop 与工具
 
 | 能力 | 参照 |
 | --- | --- |
-| 只读四工具 read_file/list_directory/search_text/find_files | OpenCode 内置工具族；Codex 工具面 |
-| 引擎多轮工具循环（每 run 轮数上限防失控） | OpenCode agent `steps` 上限；工具映射在 adapter 侧完成，engine 零厂商分支 |
+| 只读四工具 read_file/list_directory/search_text/find_files | Codex 工具面 |
+| 引擎多轮工具循环（每 run 轮数上限防失控） | 工具映射在 adapter 侧完成，engine 零厂商分支 |
 | OpenAI tools / Anthropic tool_use 双协议 | 官方 API；Pi `anthropic-messages` |
-| workspace roots + `workspace_id + relative_path` 输入红线 | tool-api 类型化路径；OpenCode permission 边界 |
-| write_file/edit_file/apply_patch | OpenCode edit/write/patch；Codex apply_patch |
-| 终端审批（一次/本运行/拒绝）+ `--approval-mode` 五档（默认 ReadOnly；旧 `on-failure` 仅兼容读入并映射 NeverAsk） | Codex approval modes；OpenCode `permission`；DeepSeek Harness 把 sandbox 与 approval 做成独立 knob；ZCode 四档执行模式（Ask before changes 默认 / Edit automatically / Plan / Full access） |
+| workspace roots + `workspace_id + relative_path` 输入红线 | tool-api 类型化路径 |
+| write_file/edit_file/apply_patch | Codex apply_patch |
+| 终端审批（一次/本运行/拒绝）+ `--approval-mode` 五档（默认 ReadOnly；旧 `on-failure` 仅兼容读入并映射 NeverAsk） | Codex approval modes；DeepSeek Harness 把 sandbox 与 approval 做成独立 knob；ZCode 四档执行模式（Ask before changes 默认 / Edit automatically / Plan / Full access）；OpenCode (Rune) 审批 / 提问回复状态机与 auto-accept（桌面侧） |
 | 未信任 workspace 强制询问 | Pi Project Trust |
 | 路径越界/symlink/TOCTOU + 提示注入回归 | policy 整包红线 |
 
@@ -58,7 +58,7 @@
 | 能力 | 参照 |
 | --- | --- |
 | run_command + 沙箱（AppContainer/Landlock/Seatbelt）+ 可观测回退（不是拒跑；CLI/GUI 必须展示 fallback） | Codex sandbox；DeepSeek Harness `ctx.sandbox`；Windows Job Object + AppContainer |
-| shell 风险分类 → 审批（Dangerous 必询） | policy `shell` 分类；OpenCode `permission.bash` |
+| shell 风险分类 → 审批（Dangerous 必询） | policy `shell` 分类 |
 | 取消 = 清理整棵进程树 | Job Object / 进程组 |
 | 输出截断 + 完整输出落工件 | 上下文预算纪律；对照 [references.md](references.md) 附录 A §5.3 前缀稳定技巧 |
 
@@ -66,8 +66,8 @@
 
 | 能力 | 参照 |
 | --- | --- |
-| 软限压缩 / 硬限截断 + `/compact` | OpenCode 自动 compaction；ZCode `/compact` + 窗口将满前自动压缩；compaction=重写前缀=缓存全失效 |
-| token 与费用统计（micros 定价、无定价不编造） | OpenCode 消息级 cost/tokens；Pi footer 命中率；LiteLLM 缓存差价 |
+| 软限压缩 / 硬限截断 + `/compact` | ZCode `/compact` + 窗口将满前自动压缩；compaction=重写前缀=缓存全失效 |
+| token 与费用统计（micros 定价、无定价不编造） | Pi footer 命中率；LiteLLM 缓存差价 |
 | 模型 registry（context window / 定价 / 别名） | models.dev；Pi `models-store.json` |
 
 ### 多 Provider 与认证
@@ -79,19 +79,19 @@
 | Grok 订阅与 API key 按凭证分流：订阅用 CLI proxy `/models` 与专用认证/模型路由头，API key 用公开 API `/language-models` | [providers Spec](spec/crates/providers.md)；目录请求前刷新过期 OAuth，刷新与探测共用超时；只认远端结果，失败不填静态列表 |
 | `auth.json` 文件凭证 + `pawork auth` | 形态对齐 Codex CLI；额外锁定 0600、跨进程写锁、原子写、损坏 fail-closed、掩码展示与全链日志脱敏。env 仅作 headless/CI fallback |
 | ChatGPT/xAI OAuth（PKCE/Device/refresh/callback） | Codex Sign in with ChatGPT；OAuth client secret 不进入 adapter/仓库 |
-| REPL `/model` `/provider` 切换（事件流记录变更） | OpenCode `/models` + transform 归一化历史；Pi 跨厂商 handoff |
+| REPL `/model` `/provider` 切换（事件流记录变更） | Pi 跨厂商 handoff；OpenCode (Rune) provider connect 对话框与 model picker（桌面侧） |
 | Z.AI GLM Coding Plan 端点预设 | 国际站 `https://api.z.ai/api/coding/paas/v4` |
 
 ### Desktop GUI
 
-见 [gui-design.md](gui-design.md)。吸收 Codex/OpenCode/Zed/ZCode 的主对话壳，不复制完整 IDE 或 ADE（Wiki / Memory / Bot / 闲时队列）；独立进程 + GUI Connection Protocol；GUI 只消费对话与工作台所需要子集。
+见 [gui-design.md](gui-design.md)。吸收 Codex/OpenCode (Rune)/Zed/ZCode 的主对话壳，不复制完整 IDE 或 ADE（Wiki / Memory / Bot / 闲时队列）；独立进程 + GUI Connection Protocol；GUI 只消费对话与工作台所需要子集。
 
 ### Git、Diff 与 Checkpoint
 
 | 能力 | 参照 |
 | --- | --- |
 | `pawork diff` 结构化 diff（分页、CRLF/中文文件名） | unified diff 状态机 parser |
-| 写前 checkpoint + `pawork rollback` | OpenCode `/undo` `/redo` 是 turn 级经 Git，粒度不同于 Run/Tool 级快照 |
+| 写前 checkpoint + `pawork rollback` | OpenCode (Rune) 的 Rewind（`/undo` `/redo`）是会话消息级回退，粒度不同于 Run/Tool 级快照 |
 | git 状态感知 + 注入防护 | `validate_position_arg` 等防御 |
 | 审批 UX 升级为 diff 预览 | 写工具审批的可见面 |
 
@@ -100,7 +100,7 @@
 | 能力 | 参照 |
 | --- | --- |
 | MCP client（rmcp）+ 与内置工具共存注册 | [MCP 官方](https://modelcontextprotocol.io)；「Pawork 作为 MCP server」为候选反向形态 |
-| AGENTS.md / Skills / profiles 加载注入 | [AGENTS.md 约定](https://agents.md)；OpenCode rules、Codex AGENTS.md；DeepSeek Harness `tool-skill`；ZCode 只读用户全局 + 当前 workspace `AGENTS.md`（不递归、运行时不读 CLAUDE.md） |
+| AGENTS.md / Skills / profiles 加载注入 | [AGENTS.md 约定](https://agents.md)；Codex AGENTS.md；DeepSeek Harness `tool-skill`；ZCode 只读用户全局 + 当前 workspace `AGENTS.md`（不递归、运行时不读 CLAUDE.md） |
 | `@file` 引用 + file-index 模糊补全 | 各家 `@` 语义 |
 | 一键导入本机 Claude/Codex/Grok/Cursor/Pi 配置（只读） | 各工具本机配置布局；账户/端点导入源见附录（cc-switch、CLIProxyAPI、opencodex、Codex Router）；ZCode 目前只从 Claude Code / 旧版 ZCode Agent 迁移，不作 Pawork 导入源 |
 | config 完整六层 + Profile | 层级合并引擎 |
@@ -109,10 +109,10 @@
 
 | 能力 | 参照 |
 | --- | --- |
-| `pawork headless --json-stdio` + SDK | Codex TS/Python SDK；OpenCode SDK/serve；Pi `createAgentSession()`；DeepSeek Harness headless |
+| `pawork headless --json-stdio` + SDK | Codex TS/Python SDK；Pi `createAgentSession()`；DeepSeek Harness headless |
 | `gui serve` 多客户端 + 断线 Replay + 慢客户端隔离 | Desktop 增量见 [gui-design.md](gui-design.md) |
 | `pawork acp serve` | [Agent Client Protocol](https://github.com/zed-industries/agent-client-protocol) |
-| 会话分支 / `pawork session fork`（仅闭合 turn 后稳定事件） | Pi session tree；OpenCode 子 session；DeepSeek Harness `ctx.sessions.fork` |
+| 会话分支 / `pawork session fork`（仅闭合 turn 后稳定事件） | Pi session tree；OpenCode (Rune) Fork from message；DeepSeek Harness `ctx.sessions.fork` |
 | `pawork service install/start/stop` + 运维子命令 | 七运行模式（外部无直接对标） |
 | PTY 交互式命令 + GUI Terminal | DeepSeek Harness `tool-terminal` + 持久 bash |
 
@@ -120,9 +120,9 @@
 
 | 能力 | 参照 |
 | --- | --- |
-| Plan 审批 gate（未批准整版拦截 turn；无 plan 放行） | 相邻：OpenCode question/todowrite、DeepSeek Harness planning、ZCode Plan 模式（先方案再确认后改文件） |
-| 多 Agent 编排（spawn/registry/cancel-tree/recovery/budget-gate） | OpenCode `task` 子代理 + 权限派生；Pi「核心不内置子代理」；DeepSeek Harness `tool-subagent`；ZCode 内置 general-purpose / Explore + 用户级声明式子代理（禁止再派生）。CCR in-band 标签为**明确不采纳**的反例 |
-| 子 Agent 声明式 provider/model/账户绑定 + 预算分配 | opencode `agent.model`；ZCode `~/.zcode/agents/<name>.md`（model / thoughtLevel / tools）；方案见 [references.md](references.md) 附录 B（F4-A+B） |
+| Plan 审批 gate（未批准整版拦截 turn；无 plan 放行） | 相邻：OpenCode (Rune) todo pill 与提问回复、DeepSeek Harness planning、ZCode Plan 模式（先方案再确认后改文件） |
+| 多 Agent 编排（spawn/registry/cancel-tree/recovery/budget-gate） | Pi「核心不内置子代理」；DeepSeek Harness `tool-subagent`；ZCode 内置 general-purpose / Explore + 用户级声明式子代理（禁止再派生）。CCR in-band 标签为**明确不采纳**的反例 |
+| 子 Agent 声明式 provider/model/账户绑定 + 预算分配 | ZCode `~/.zcode/agents/<name>.md`（model / thoughtLevel / tools）；方案见 [references.md](references.md) 附录 B（F4-A+B） |
 | 多账户池 / 租约 / 路由 / 会话-账户亲和 | opencodex 账户池；CLIProxyAPI RR/加权/fill-first；claude-relay-service sticky；Codex Router 仅额度耗尽换**模型** |
 | 额度感知与预算 gate + `pawork usage` | opencodex 主动配额窗口；LiteLLM 层级预算；ZCode 应用内 Coding Plan 5h / 周 / MCP 池与重置卡（产品对照，不是 Pawork 探测实现） |
 | audit / tenant 控制面 | LiteLLM org/team/user/key；`dedup_key`/audit JSONL 冻结契约 |
@@ -153,10 +153,11 @@
 
 | 功能 | 来源 | 排除理由 |
 | --- | --- | --- |
-| 交互式全屏 TUI | OpenCode / Pi | 以 CLI 交互模式 + GPUI Desktop 为用户界面 |
-| JS/TS 插件运行时（Bun/Node、hot-reload、JS hooks） | OpenCode / Pi / DeepSeek Harness Cordis | 纯 Rust 红线；若未来做代码插件，只评估 WASM + in-process hooks |
-| npm 生态传输 | OpenCode / Pi / DeepSeek Harness | 同上 |
+| 交互式全屏 TUI | Pi | 以 CLI 交互模式 + GPUI Desktop 为用户界面 |
+| JS/TS 插件运行时（Bun/Node、hot-reload、JS hooks） | Pi / DeepSeek Harness Cordis | 纯 Rust 红线；若未来做代码插件，只评估 WASM + in-process hooks |
+| npm 生态传输 | Pi / DeepSeek Harness | 同上 |
 | Electron ADE / 插件市场 / JS Hooks | ZCode | 纯 Rust + GPUI 独立进程红线；只对照任务壳，不吸收完整 ADE |
+| 内嵌 Luau 插件运行时（hot-reload）与进程外 CEF 浏览器 sidecar | OpenCode (Rune) | 纯 Rust 红线；代码插件只评估 WASM（见上）；浏览器用系统 WebView（`pawork-browser`） |
 
 未排期的其它候选（自定义命令、webfetch、IDE 扩展等）只登记在 [产品候选](spec/backlog.md)，落地时须遵守冻结契约先行。
 

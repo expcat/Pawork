@@ -29,7 +29,7 @@ Pawork 是本机 Coding Agent 工作台：用户围绕一个任务阅读、输�
 
 页面文字与截图存在版本差异：文字称 minimap 在右侧、模型芯片在 Composer；所列 minimap 图标记在阅读区左侧，模型菜单从 Header 打开。因此只借鉴明确可见的层级与操作目的，不把其位置描述当成冻结合同。下文尺寸为 Pawork 界面合同，不冒充从 PI 像素测得。
 
-Codex Desktop、OpenCode、Zed、ZCode 等前阶段参照保留在 [功能设计](design.md) 与 [参照文档](references.md)。ZCode 只对照任务壳（审批 / Goal / 子代理可视化），不吸收完整 ADE。
+Codex Desktop、Zed、ZCode 等前阶段参照保留在 [功能设计](design.md) 与 [参照文档](references.md)。ZCode 只对照任务壳（审批 / Goal / 子代理可视化），不吸收完整 ADE。2026-11-28 起以 OpenCode (Rune) 替换旧 OpenCode：只对照原生桌面壳与离屏核对手段（`--snap` / `--tree` / `--script`），不吸收 Luau 插件运行时与 CEF 浏览器 sidecar。
 
 ## 3. 当前界面合同
 

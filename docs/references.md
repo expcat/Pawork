@@ -5,6 +5,8 @@
 > **2026-09-17** 按 [ZCode 公开文档](https://zcode.z.ai/en/docs/welcome) 补录官方 ADE（闭源桌面，无公开 star）；不改附录 A–C 历史快照。
 >
 > **2026-10-30** 收录 [2026-10-29 Agent / Harness 调研与 Pawork 优化计划](plan/agent-harness-2026-10-29.md)：核对当前官方资料与本仓源码，给出压缩保真、验收证据、上下文预算与并行写入的方案；用户后续授权的串行实施见[执行记录](plan/agent-harness-execution-2026-10-30.md)，下文历史 star 快照保持原样。
+>
+> **2026-11-28** 参照席位更替：以 [OpenCode (Rune)](https://github.com/anomalyco/opencode-rune)（Anomaly 的 Rust 原生桌面客户端，MIT，482 star）替换旧 OpenCode（`anomalyco/opencode`，TS/Bun）；§1、§2.1、§6 与 [design.md](design.md) §2 / §4 的映射同步改写，附录 A–C 内旧 OpenCode 的机制调研保持历史快照原样。
 
 ---
 
@@ -14,7 +16,7 @@
 
 | 项目 | 类别 / 形态 | 一句话定位 | 主链接 |
 | --- | --- | --- | --- |
-| OpenCode（199k） | A / TUI 编码 Agent（TS/Bun） | 多形态（TUI / Desktop beta / Web / IDE）编码 Agent，自营 Zen/Go 托管模型 | [anomalyco/opencode](https://github.com/anomalyco/opencode) |
+| OpenCode (Rune)（482） | A / 原生桌面客户端（Rust，MIT） | OpenCode Desktop 的 Rust 重写：UI 基于 Rune GPU 框架，桌面与浏览器同一应用，另有可嵌入的会话视图 crate | [anomalyco/opencode-rune](https://github.com/anomalyco/opencode-rune) |
 | Pi（93k） | A / TUI 编码 Agent（TS/Bun monorepo） | provider 无关 Context 与 Pi Packages 能力包生态 | [earendil-works/pi](https://github.com/earendil-works/pi) |
 | Codex（111k） | A / CLI + Desktop + Cloud（Rust） | OpenAI 官方编码 Agent；开源实现 [openai/codex](https://github.com/openai/codex)（Apache-2.0，`codex-rs` workspace），SDK / MCP server 等集成面最广 | [openai/codex](https://github.com/openai/codex) |
 | DeepSeek Harness（157k） | A / Web + headless 编码 Agent（TS/Node） | DeepSeek 官方开源 harness：一切皆插件；append-only 会话事件为 SSOT（只读发布仓，不收 issue/PR） | [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) |
@@ -47,12 +49,12 @@
 
 对照基于五家公开功能面（转正规则见 [产品候选](spec/backlog.md)）。通用红线：纯 Rust 不引入 JS 运行时；无 TUI（CLI 交互模式 + GPUI Desktop，设计见 [gui-design.md](gui-design.md)）。ZCode 为闭源产品对照，只采公开文档，不抄实现。
 
-### 2.1 OpenCode
+### 2.1 OpenCode (Rune)
 
-- **定位与目标**：TypeScript/Bun 的 TUI 编码 Agent，形态最全（Desktop beta、Web UI、IDE 扩展），自营 OpenCode Zen（按量）与 OpenCode Go（订阅）托管模型。
-- **核心功能**：GitHub/GitLab CI bot；自定义命令、undo/redo、post-edit formatters；webfetch / websearch / question / todowrite 工具；References；JS 插件生态；会话分享；models.dev 模型目录（75+ provider）；内置 `task` 子代理（子 session + 权限派生 + 深度限制）。
-- **与 Pawork 的关系**：参照——`task` 子代理与权限派生（F4 声明式绑定方向）、Anthropic 缓存断点摆放与前缀稳定性工程（F5）、429 重试策略（遵循 Retry-After、封顶 30s）；红线排除——TUI 形态、JS 插件生态；其同 provider 多账户空白正是 Pawork 的差异化机会（F1）。
-- **关键链接**：[opencode.ai/docs](https://opencode.ai/docs/) · [anomalyco/opencode](https://github.com/anomalyco/opencode)（原 sst/opencode）· [providers](https://opencode.ai/docs/providers/) · [agents](https://opencode.ai/docs/agents/)。机制详见 [附录 A](#附录-a-多账户配额缓存机制调研原-researchmulti-account-quota-referencemd) §2.1、§5.2。
+- **定位与目标**：[anomalyco/opencode-rune](https://github.com/anomalyco/opencode-rune)（MIT，2026-11 建仓，482 star，默认分支 `dev`）。OpenCode Desktop 的 Rust 重写，UI 建于 [Rune](https://github.com/anomalyco/rune)（Anomaly 的原生 GPU 渲染 Rust UI 框架，自带 renderer / 文本 / 布局）；原生覆盖 macOS / Windows / Linux，同一应用经 WebGPU 跑在浏览器。形态是**桌面客户端**：Agent 循环、工具与权限裁决留在 OpenCode 服务端，客户端经 HTTP / SSE / WebSocket 连接，可挂多个服务端。
+- **核心功能**：会话 timeline 与 Composer（附件、`@` 提及、斜杠命令、提示队列与改写）；审批 / 提问回复、auto-accept 与系统通知；子代理与后台 shell 活动条；Ghostty-VT 终端页签；虚拟化语法高亮代码与 split diff 审查；Rewind（`/undo` `/redo`）与 Fork from message；MCP 开关与浏览器 OAuth 登录；窄窗（< 768 px）布局；63 种语言含 RTL；按需拉起的进程外 CEF 浏览器 sidecar。工程面见 [ARCHITECTURE.md](https://github.com/anomalyco/opencode-rune/blob/dev/ARCHITECTURE.md)：四层渐进披露布局（`plugins/` Luau 插件 → `features/` Rust 特性 crate → `crates/` → `apps/`），特性 crate 零横向依赖、核心 crate `#![forbid(unsafe_code)]`；有阶段的行为一律写成显式状态机（`enum State` + `step(&mut State, Event) -> Effects`）；二进制可离屏渲染任意场景为 PNG（`--snap`）、导出元素树（`--tree`）、回放脚本输入（`--script`）。
+- **与 Pawork 的关系**：参照——GUI 独立于 Agent 内核的纯 Rust 原生桌面（同构于 Pawork「Desktop 独立进程经 GUI Connection Protocol 连接 CLI」）；离屏渲染 + 元素树 + 脚本输入的界面核对手段（对照 Pawork 的真窗口人工验收）；显式状态机纪律；虚拟化 timeline / 代码 / diff、窄窗布局与弹窗预设尺寸（Normal / Large / XLarge）。红线排除——内嵌 Luau 插件运行时（`mlua`；[design.md](design.md) §4 约定代码插件只评估 WASM）与 CEF 浏览器 sidecar（Pawork 用系统 WebView）；其「零自动化测试、应用代码即真相」方针与 Pawork 保留安全红线 / 持久化重放 / 协议 golden 回归的做法相反，只作对照。
+- **关键链接**：[README](https://github.com/anomalyco/opencode-rune) · [ARCHITECTURE.md](https://github.com/anomalyco/opencode-rune/blob/dev/ARCHITECTURE.md) · [AGENTS.md](https://github.com/anomalyco/opencode-rune/blob/dev/AGENTS.md) · [Rune](https://github.com/anomalyco/rune)。旧 OpenCode（TS/Bun）的账户、缓存断点与 429 机制调研见 [附录 A](#附录-a-多账户配额缓存机制调研原-researchmulti-account-quota-referencemd) §2.1（2026-08-14 历史快照）。
 
 ### 2.2 Pi
 
@@ -185,23 +187,23 @@ F1–F6 与 [design.md](design.md) §3（G1–G7）对应：G1↔F1、G2↔F2、
 
 | 规划轴 | 主参照 | 对照 | 反例 / 排除 |
 | --- | --- | --- | --- |
-| **S0** 对话 CLI / 模型目录 / openai-compatible `base_url` | OpenCode、Codex、models.dev | Pi；opencodex / Codex Router / CLIProxyAPI（自建网关上游） | OpenCode/Pi TUI |
-| **S1** 事件流落盘 / resume / headless JSONL | DeepSeek Harness、Codex | Pi session tree、OpenCode SQLite | — |
-| **S2** 只读工具 / 工具循环 / 双协议 | OpenCode、Codex | Pi Anthropic tools；本文 §4 缓存协议 | — |
-| **S3** 写入工具 / 审批档 | Codex approval、OpenCode permission | DeepSeek Harness 沙箱与审批分 knob、Pi Project Trust；ZCode 四档执行模式（Ask / Edit auto / Plan / Full access） | — |
-| **S4** 命令执行 / 沙箱 | Codex sandbox、V1 exec | DeepSeek Harness `ctx.sandbox`、OpenCode `permission.bash` | — |
-| **S5** 上下文预算 / 用量 / registry | OpenCode compaction、models.dev、Pi | LiteLLM 缓存差价；Codex Router 旧工具结果老化与外部 compaction 摘要；ZCode `/compact` + 窗口将满前自动压缩 | 把 compaction 当免费缓存续命 |
-| **S6** 六通道 / 文件凭证 / OAuth / `/model` | Codex auth 形态、各厂商官方 API | OpenCode/Pi 切换与 handoff；Codex Router 的 GLM / OpenCode Go / Qwen / DeepSeek / xAI 端点与凭证形态；ZCode 的 GLM Coding Plan 账号绑定与编码/通用端点分轨 | Pi Anthropic OAuth 伪装；CLIProxyAPI `identity-confuse` |
-| **S7** 最小 Agent GUI | Codex Desktop、OpenCode Desktop/Web | DeepSeek Harness Trajectory（默认壳不吸收）；ZCode ADE 任务壳（审批 / Goal / 子代理可视化） | 把 Web UI 或完整 ADE（Wiki / Memory / Bot / 闲时队列）当默认壳 |
-| **S8** Git / checkpoint | V1 checkpoint；OpenCode `/undo` `/redo`（粒度对照） | — | 把 turn 级 undo 当成 Run 级 rollback |
-| **S9** MCP / Skills / 兼容导入 | MCP 官方、OpenCode/Codex/DeepSeek Harness | G6 导入源：cc-switch、CLIProxyAPI auth-dir、opencodex config、Codex Router 托管 `config.toml` + 状态目录；ZCode 只从 Claude Code / 旧版 ZCode 迁移 | 覆盖用户自有 skills |
-| **S10** headless / SDK / fork / 服务化 | Codex SDK、OpenCode serve、Pi `createAgentSession`、DeepSeek Harness headless | Codex Router 的「一安装多客户端」是 F6 对照，不是 Pawork 对外网关 | — |
-| **S11** 多 Agent / 账户池 / 额度 / 路由 | OpenCode `task` 子代理；opencodex / CLIProxyAPI / CRS（F1–F3）；LiteLLM 预算 | Codex Router 窄错误 failover 与「仅注册表验证模型可作子代理」；Pi「核心不内置子代理」；ZCode 声明式子代理（独立 model / 工具权限，禁止再派生） | CCR in-band 子代理标签（F4-C）；请求级默认轮换（F3-C） |
+| **S0** 对话 CLI / 模型目录 / openai-compatible `base_url` | Codex、models.dev | Pi；opencodex / Codex Router / CLIProxyAPI（自建网关上游） | Pi TUI |
+| **S1** 事件流落盘 / resume / headless JSONL | DeepSeek Harness、Codex | Pi session tree | — |
+| **S2** 只读工具 / 工具循环 / 双协议 | Codex | Pi Anthropic tools；本文 §4 缓存协议 | — |
+| **S3** 写入工具 / 审批档 | Codex approval | OpenCode (Rune) 审批 / 提问回复状态机与 auto-accept（桌面侧）；DeepSeek Harness 沙箱与审批分 knob、Pi Project Trust；ZCode 四档执行模式（Ask / Edit auto / Plan / Full access） | — |
+| **S4** 命令执行 / 沙箱 | Codex sandbox、V1 exec | DeepSeek Harness `ctx.sandbox` | — |
+| **S5** 上下文预算 / 用量 / registry | models.dev、Pi | LiteLLM 缓存差价；Codex Router 旧工具结果老化与外部 compaction 摘要；ZCode `/compact` + 窗口将满前自动压缩 | 把 compaction 当免费缓存续命 |
+| **S6** 六通道 / 文件凭证 / OAuth / `/model` | Codex auth 形态、各厂商官方 API | Pi 切换与 handoff；OpenCode (Rune) provider connect 对话框与 model picker（桌面侧）；Codex Router 的 GLM / OpenCode Go / Qwen / DeepSeek / xAI 端点与凭证形态；ZCode 的 GLM Coding Plan 账号绑定与编码/通用端点分轨 | Pi Anthropic OAuth 伪装；CLIProxyAPI `identity-confuse` |
+| **S7** 最小 Agent GUI | Codex Desktop、OpenCode (Rune)（含 `--snap` / `--tree` / `--script` 离屏核对） | DeepSeek Harness Trajectory（默认壳不吸收）；ZCode ADE 任务壳（审批 / Goal / 子代理可视化） | 把 Web UI 或完整 ADE（Wiki / Memory / Bot / 闲时队列）当默认壳；OpenCode (Rune) 的 Luau 插件运行时与 CEF 浏览器 sidecar |
+| **S8** Git / checkpoint | V1 checkpoint；OpenCode (Rune) Rewind（`/undo` `/redo`，粒度对照） | — | 把 turn 级 undo 当成 Run 级 rollback |
+| **S9** MCP / Skills / 兼容导入 | MCP 官方、Codex/DeepSeek Harness；OpenCode (Rune) MCP 开关对话框（桌面侧） | G6 导入源：cc-switch、CLIProxyAPI auth-dir、opencodex config、Codex Router 托管 `config.toml` + 状态目录；ZCode 只从 Claude Code / 旧版 ZCode 迁移 | 覆盖用户自有 skills |
+| **S10** headless / SDK / fork / 服务化 | Codex SDK、Pi `createAgentSession`、DeepSeek Harness headless | OpenCode (Rune) Fork from message（桌面侧分叉入口）；Codex Router 的「一安装多客户端」是 F6 对照，不是 Pawork 对外网关 | — |
+| **S11** 多 Agent / 账户池 / 额度 / 路由 | opencodex / CLIProxyAPI / CRS（F1–F3）；LiteLLM 预算 | Codex Router 窄错误 failover 与「仅注册表验证模型可作子代理」；Pi「核心不内置子代理」；ZCode 声明式子代理（独立 model / 工具权限，禁止再派生） | CCR in-band 子代理标签（F4-C）；请求级默认轮换（F3-C） |
 | **G1 / F1** 同 Provider 多账户与 plan 凭证 | opencodex 账户池、CLIProxyAPI auth-dir | Codex / Pi 订阅 OAuth；Codex Router 复用 Kimi/Grok CLI 会话（单凭证隔离，不是池） | 身份伪装换号 |
 | **G2 / F2** 额度感知与预算 | opencodex 三窗口探测、LiteLLM 层级预算 | CLIProxyAPI-Plus 阈值停用；Codex Router 托盘用量 + 仅信提供商复位窗口；ZCode 应用内 5h / 周 / MCP 池与重置卡 | 主动刷配额接口（F2-C/D 冻结） |
 | **G3 / F3** 缓存感知亲和路由 | CRS sticky、CLIProxyAPI session-affinity、opencodex thread affinity | OmniRoute cacheAffinity、LiteLLM `session_affinity`；Codex Router 只做额度耗尽换**模型**，不做会话-账户钉扎 | cc-switch 配置级切换（缓存作废）；请求级轮换 |
-| **G4 / F4** 子 Agent 声明式绑定 | OpenCode `agent.model` + 权限派生 | DeepSeek Harness `tool-subagent`；Codex Router 仅 registry-proven 模型可作 v2 spawn；ZCode `~/.zcode/agents/<name>.md` | CCR `<CCR-SUBAGENT-MODEL>` 标签 |
-| **G5 / F5** canonical 输入缓存 | Anthropic / OpenAI 官方；Pi / OpenCode 断点实践 | Envoy AI Gateway 跨厂商 `cache_control` 翻译；Cline/Kilo 断点 | CCR `cleancache` 作为默认；响应缓存（F5-C） |
+| **G4 / F4** 子 Agent 声明式绑定 | —（原主参照为旧 OpenCode `agent.model` + 权限派生，机制留档附录 A §2.1） | DeepSeek Harness `tool-subagent`；Codex Router 仅 registry-proven 模型可作 v2 spawn；ZCode `~/.zcode/agents/<name>.md` | CCR `<CCR-SUBAGENT-MODEL>` 标签 |
+| **G5 / F5** canonical 输入缓存 | Anthropic / OpenAI 官方；Pi 断点实践 | Envoy AI Gateway 跨厂商 `cache_control` 翻译；Cline/Kilo 断点 | CCR `cleancache` 作为默认；响应缓存（F5-C） |
 | **G6** 账户/端点只读导入 | cc-switch SQLite、CLIProxyAPI auth-dir、opencodex config、官方 Codex/Claude 布局 | Codex Router 托管 config 块与 `~/.codex/codex-router` 状态目录 | 导入 secret 落仓库或中间文件 |
 | **G7 / F6** 对外账户池网关 | —（已确认不内建） | opencodex / CLIProxyAPI / Codex Router 均可当 openai-compatible **上游** | 独立网关 app（F6-C）；订阅转售（sub2api） |
 
@@ -209,7 +211,7 @@ F1–F6 与 [design.md](design.md) §3（G1–G7）对应：G1↔F1、G2↔F2、
 
 | 项目 | 类别 | 参与的功能规划（打开它时看这些） |
 | --- | --- | --- |
-| OpenCode | A | S0 对话/目录/配置分离；S2–S4 工具与权限；S5 compaction/用量；S6 `/models`；S7 流式 GUI；S8 turn undo 对照；S9 MCP/rules；S10 SDK/子 session；S11 `task` 子代理（G4）；候选 A1–A4、B1–B4、D1–D5 |
+| OpenCode (Rune) | A | S3 审批 / 提问回复与 auto-accept（桌面侧）；S6 provider connect 与 model picker；S7 原生桌面壳主参照（虚拟化 timeline / 代码 / diff、窄窗布局、`--snap` / `--tree` / `--script` 离屏核对）；S8 Rewind（`/undo` `/redo`）粒度对照；S9 MCP 开关对话框；S10 Fork from message。Luau 插件运行时与 CEF 浏览器 sidecar 为排除项 |
 | Pi | A | S0 `auth.json`；S1 树形 session；S3 Project Trust；S5 精细断点/长 TTL（G5）；S6 跨厂商 handoff 与订阅 OAuth；S9/S10 profiles 与 fork；S11「核心不内置子代理」对照；候选 C1、D3、D8 |
 | Codex（[openai/codex](https://github.com/openai/codex)） | A | S0/S1 CLI 与 resume；S3/S4 approval + sandbox；S6 ChatGPT OAuth 与文件凭证形态；S7 Desktop 壳；S9 AGENTS.md / MCP；S10 SDK / app-server；G5 `prompt_cache_key` 亲和；R1 workspace 布局纪律、R3 app-server-protocol registry、R7 sandbox；候选 B1/B5–B7、C2/C3、D1/D2/D6/D7 |
 | DeepSeek Harness | A | S1 append-only `SessionEvent` SSOT；S3/S4 沙箱与审批分轨；S7 Trajectory（不吸收默认壳）；S9 skills；S10 headless/fork；S11 子代理与工作流；候选 B2/B3/B8/B9、D4 |
