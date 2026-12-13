@@ -445,7 +445,7 @@ terminal_create 的 Data 回执只取字符串 `terminal_session_id`；同一对
 
 ### 4.8 渲染与事件开销约束（2026-12-13）
 
-本节是为压低每帧、每事件开销定下的实现约束。功能语义、wire 与持久化不变；验证范围见 §7 同日记录——只有 GPUI 自动回归，没有真窗口像素复验与人工验收。
+本节是为压低每帧、每事件开销定下的实现约束。功能语义、wire 与持久化不变；验证范围见 §7 同日记录——GPUI 自动回归完成，真窗口只核对了一部分，没有人工验收。
 
 - **事件泵批量**：`consume_events` 取到一个事件后，把通道里已排队的事件一并取出（`drain_queued_events`，上限 `EVENT_BATCH_LIMIT` = 64），在同一次 `update` 里按到达顺序逐个交给 `handle_controller_event`，一批只触发一次重绘。批满且通道未空时 `yield_now` 让出，避免长批饿死绘制。不合并、不丢弃、不改顺序。
 - **Settings 回执不丢**：`controller/settings.rs` 的回执经 `send_receipt`（`events.send(..).await`）入队。事件通道（容量 512）满时等待消费，而不是丢弃回执让页面停在在途态。
@@ -644,7 +644,14 @@ Changes：`diff_row_model_matches_hunk_line_numbers`、`diff_row_model_tracks_di
 
 完整 Desktop 套件在代理 shell 里为 356 passed / 1 failed（改动前基线 320 passed / 1 failed）。唯一失败 `ui::tests::surfaces_motion_draws_intermediate_switch_and_inspector` 在改动前同样失败：该用例用 `std::thread::sleep` 按墙钟在 180ms 动画窗口内采样，代理 shell 里 20ms 的 sleep 实测耗时 60–93ms，采样点落到窗口之外，每次停在不同断言。同一个测试二进制放进计时正常的 launchd 交互式任务（20ms 的 sleep 实测约 25ms）单独跑该用例，3 次均通过；未修改该用例。357 项因此各自通过过，但没有哪一次完整运行是全绿的。非测试 `cargo check` 的 15 条警告与改动前一致；rustfmt 检查在本批改动处无差异，仅剩的两处差异位于 `accessibility/app/composer.rs` 与 `accessibility/app/inspector.rs` 里早于本批、随本批一并提交的改动，格式未调整。
 
-提交前把待提交内容单独检出复验：`scripts/build.sh` 构建通过，Desktop 套件结果同上，`pawork-protocol` 全部通过，`pawork-client` 的 `spawn_e2e` 为 3 passed。真窗口只核对了启动路径：平行 bundle 经 `open -na` 启动独立实例后进程存活，与 Host 的 socket 连接建立，空闲时主线程停在事件等待，无崩溃报告。终端与 diff 的窗口化滚动、代码块 caret、菜单高亮色、侧栏桶头没有在真窗口核对像素——执行环境未获截屏与辅助功能授权，无法截图或操作窗口。当前为已实现、GPUI 自动回归完成；未做真窗口像素复验，未做人工验收，未运行全 workspace 门禁。
+提交前把待提交内容单独检出复验：`scripts/build.sh` 构建通过，Desktop 套件结果同上，`pawork-protocol` 全部通过，`pawork-client` 的 `spawn_e2e` 为 3 passed。真窗口核对（平行 bundle 经 `open -na` 启动独立实例，Host 当次使用 `glm-coding` / `glm-5.3`，工作区为临时仓库）只完成了一部分，中途屏幕锁定后无法继续截图：
+
+- 已核对：启动后进程存活、连上 Host、空闲时主线程停在事件等待。模型菜单里键盘高亮行与菜单底可区分，高亮落在已选中行时同样可区分（仅浅色主题）。终端里输入法组合文本内联显示，滚动时行连续无空白，离开底部后出现回到底部按钮。真实 Run 流式输出思考与代码块并正常结束，Run 写出的文件在磁盘上内容正确。
+- 未核对：终端的窗口化滚动（核对时终端带提示块，走的是全量行路径）、Changes diff 滚动、代码块 caret（截图分辨率下看不清）、侧栏日期桶头、深色主题。
+- 待查：Run 结束后的截图里「待审阅」卡片下半在 Timeline 底边被裁掉，也没有出现回到底部按钮。窗口被遮挡时 gpui 停止出帧，同一轮核对里终端页出现过停在旧帧的截图，显示器随后休眠，所以分不清这是截到了旧帧还是跟随没有贴底。
+- 核对中发现 Host 缺陷：终端连续输出 6000 行时停在约 300 行并显示「终端异常退出」，而 shell 仍在运行。原因与修复见 [app](app.md) §7，修复后未在真窗口复验。
+
+当前为已实现、GPUI 自动回归完成；真窗口只做了上述部分核对，未做人工验收，未运行全 workspace 门禁。
 
 **验证命令**：
 
