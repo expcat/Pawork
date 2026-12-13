@@ -466,7 +466,7 @@ fn load_waiting_tool_call(
 ) -> Result<Option<WaitingToolCall>, SessionStoreError> {
     let row = connection
         .query_row(
-            "SELECT session_id, tool_call_id, run_id, name, state, arguments_json, result_json              FROM tool_calls WHERE tool_call_id=?1 AND state='waiting_for_approval'",
+            "SELECT session_id, tool_call_id, run_id, name, state, arguments_json, result_json              FROM tool_calls WHERE tool_call_id=?1 AND state='waiting_for_approval' AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.run_id=tool_calls.run_id AND runs.state='cancelled')",
             [tool_call_id],
             |row| {
                 Ok((
@@ -501,7 +501,7 @@ fn load_waiting_tool_calls(
     connection: &mut Connection,
 ) -> Result<Vec<WaitingToolCall>, SessionStoreError> {
     let mut statement = connection.prepare(
-        "SELECT session_id, tool_call_id, run_id, name, state, arguments_json, result_json          FROM tool_calls WHERE state='waiting_for_approval' ORDER BY tool_call_id",
+        "SELECT session_id, tool_call_id, run_id, name, state, arguments_json, result_json          FROM tool_calls WHERE state='waiting_for_approval' AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.run_id=tool_calls.run_id AND runs.state='cancelled') ORDER BY tool_call_id",
     )?;
     let rows = statement
         .query_map([], |row| {

@@ -1,6 +1,6 @@
 //! `pawork chat` / `pawork run`：落盘会话上的多轮或单次对话。
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read};
 
 use pawork_app::{
     base64_encode, image_media_type, session_title_from_text, AppCore, AppError, GuiApprovalHost,
@@ -147,26 +147,15 @@ pub async fn run_json(
         }
     };
 
-    loop {
+    let result = loop {
         tokio::select! {
             event = events.recv() => {
                 match event {
                     Ok(envelope) => {
-                        let terminal = matches!(
-                            &envelope.payload,
-                            AppEvent::RunChanged { run_id: id, state }
-                                if id == &run_id
-                                    && matches!(
-                                        state,
-                                        RunState::Completed
-                                            | RunState::Cancelled
-                                            | RunState::Failed
-                                            | RunState::Interrupted
-                                    )
-                        );
+                        let terminal = terminal_result(&run_id, &envelope.payload);
                         print_headless(&HeadlessResponse::Event { envelope })?;
-                        if terminal {
-                            break;
+                        if let Some(result) = terminal {
+                            break result;
                         }
                     }
                     Err(RecvError::Lagged(missed)) => {
@@ -177,7 +166,11 @@ pub async fn run_json(
                         })?;
                         return Err(CliError::Turn("event subscriber lagged".into()));
                     }
-                    Err(RecvError::Closed) => break,
+                    Err(RecvError::Closed) => {
+                        break Err(CliError::Turn(
+                            "event stream closed before the run reached a terminal state".into(),
+                        ));
+                    }
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -194,9 +187,29 @@ pub async fn run_json(
                 }
             }
         }
-    }
+    };
     adapter.shutdown().await?;
-    Ok(())
+    result
+}
+
+fn terminal_result(run_id: &RunId, event: &AppEvent) -> Option<Result<(), CliError>> {
+    let AppEvent::RunChanged {
+        run_id: event_run,
+        state,
+    } = event
+    else {
+        return None;
+    };
+    if event_run != run_id {
+        return None;
+    }
+    match state {
+        RunState::Completed => Some(Ok(())),
+        RunState::Cancelled => Some(Err(CliError::Cancelled)),
+        RunState::Failed => Some(Err(CliError::Turn(format!("run {run_id} failed")))),
+        RunState::Interrupted => Some(Err(CliError::Turn(format!("run {run_id} interrupted")))),
+        _ => None,
+    }
 }
 
 async fn switch_branch_if_requested(
@@ -252,7 +265,7 @@ fn print_headless(response: &HeadlessResponse) -> Result<(), CliError> {
     let line =
         encode_protocol_response(response).map_err(|error| CliError::Usage(error.to_string()))?;
     println!("{line}");
-    io::stdout().flush()?;
+    crate::output::flush_stdout()?;
     Ok(())
 }
 
@@ -321,7 +334,7 @@ async fn run_repl(core: &mut AppCore, resume: Option<String>) -> Result<(), CliE
 
     loop {
         print!("> ");
-        io::stdout().flush()?;
+        crate::output::flush_stdout()?;
         let mut line = String::new();
         tokio::select! {
             result = reader.read_line(&mut line) => {
@@ -658,13 +671,11 @@ async fn drive_turn(
 fn map_turn_error(error: pawork_app::AppError) -> Result<(), CliError> {
     match error {
         pawork_app::AppError::Provider(err) if err.kind == ProviderErrorKind::Cancelled => {
-            eprintln!("已取消");
             Err(CliError::Cancelled)
         }
         pawork_app::AppError::Engine(EngineError::Provider(err))
             if err.kind == ProviderErrorKind::Cancelled =>
         {
-            eprintln!("已取消");
             Err(CliError::Cancelled)
         }
         pawork_app::AppError::Engine(EngineError::MaxToolRounds(n)) => {
@@ -779,8 +790,35 @@ pub(crate) fn video_content_from_url(url: &str) -> Result<pawork_domain::VideoCo
 
 #[cfg(test)]
 mod tests {
-    use super::local_image_parts;
-    use pawork_domain::{ContentPart, ImageSource};
+    use super::{local_image_parts, terminal_result};
+    use pawork_domain::{ContentPart, ImageSource, RunId};
+    use pawork_protocol::{AppEvent, RunState};
+
+    #[test]
+    fn json_terminal_states_map_to_process_results() {
+        let run_id = RunId::from("run-json-result");
+        let event = |state| AppEvent::RunChanged {
+            run_id: run_id.clone(),
+            state,
+        };
+
+        assert!(matches!(
+            terminal_result(&run_id, &event(RunState::Completed)),
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            terminal_result(&run_id, &event(RunState::Cancelled)),
+            Some(Err(crate::CliError::Cancelled))
+        ));
+        for state in [RunState::Failed, RunState::Interrupted] {
+            assert!(matches!(
+                terminal_result(&run_id, &event(state)),
+                Some(Err(crate::CliError::Turn(_)))
+            ));
+        }
+        assert!(terminal_result(&run_id, &event(RunState::Created)).is_none());
+        assert!(terminal_result(&RunId::from("another-run"), &event(RunState::Failed)).is_none());
+    }
 
     #[test]
     fn local_image_becomes_base64_part() {

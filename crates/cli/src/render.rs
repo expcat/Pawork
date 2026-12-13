@@ -47,8 +47,7 @@ impl AgentEventSink for TextSink {
             AgentEvent::AssistantTextDelta { delta, .. } => {
                 close_thinking(self)?;
                 print!("{delta}");
-                io::stdout()
-                    .flush()
+                crate::output::flush_stdout()
                     .map_err(|error| EngineError::sink(error.to_string()))?;
             }
             AgentEvent::AssistantThinkingDelta { delta, .. } => {

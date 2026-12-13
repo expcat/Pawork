@@ -9,7 +9,7 @@ use pawork_git::{
     paginate, DiffFile, DiffHunk, DiffLine, DiffOptions, DiffPage, DiffService, GitError,
     GitService, Head, HunkId, LineKind, StatusService,
 };
-use pawork_storage::blob::{ArtifactStore, FileSnapshot};
+use pawork_storage::blob::{ArtifactStore, CheckpointError, FileSnapshot};
 
 use crate::checkpoint::{first_snapshots, run_checkpoints, session_changed_paths, session_run_ids};
 use crate::{AppCore, AppError};
@@ -261,7 +261,7 @@ async fn snapshot_file_diff(
         Some(blob) => artifacts.get(blob).await?,
         None => Vec::new(),
     };
-    let current_path = current_path(roots, &snap.relative_path);
+    let current_path = current_path(roots, &snap.relative_path)?;
     let new = match current_path.as_ref() {
         Some(path) => match tokio::fs::read(path).await {
             Ok(bytes) => bytes,
@@ -276,14 +276,22 @@ async fn snapshot_file_diff(
     Ok(Some(bytes_to_diff_file(&snap.relative_path, &old, &new)))
 }
 
-fn current_path(roots: &[PathBuf], relative: &str) -> Option<PathBuf> {
+fn current_path(roots: &[PathBuf], relative: &str) -> Result<Option<PathBuf>, AppError> {
+    let mut first = None;
     for root in roots {
-        let candidate = root.join(relative);
+        let candidate = pawork_policy::resolve_workspace_path(std::slice::from_ref(root), relative)
+            .map_err(|error| {
+                AppError::Checkpoint(CheckpointError::PathEscape(format!("{relative}: {error}")))
+            })?
+            .absolute;
+        if first.is_none() {
+            first = Some(candidate.clone());
+        }
         if candidate.exists() {
-            return Some(candidate);
+            return Ok(Some(candidate));
         }
     }
-    roots.first().map(|root| root.join(relative))
+    Ok(first)
 }
 
 fn bytes_to_diff_file(path: &str, old: &[u8], new: &[u8]) -> DiffFile {
@@ -382,6 +390,21 @@ mod tests {
             .status()
             .expect("git init");
         assert!(status.success(), "git init");
+    }
+
+    #[test]
+    fn current_path_rejects_workspace_escape_and_git_internals() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let roots = vec![directory.path().to_path_buf()];
+
+        for relative in ["../outside.txt", ".git/config"] {
+            let error =
+                current_path(&roots, relative).expect_err("unsafe snapshot path must be rejected");
+            assert!(matches!(
+                error,
+                AppError::Checkpoint(CheckpointError::PathEscape(_))
+            ));
+        }
     }
 
     #[tokio::test]

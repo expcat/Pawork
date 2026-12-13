@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -773,7 +773,7 @@ fn render_gui_event(envelope: &AppEventEnvelope, run_id: &RunId) -> Option<RunSt
             ..
         } if event_run == run_id => {
             print!("{delta}");
-            let _ = io::stdout().flush();
+            let _ = crate::output::flush_stdout();
             None
         }
         AppEvent::ToolStarted {
@@ -892,7 +892,7 @@ async fn run_gui_repl<R: tokio::io::AsyncBufRead + Unpin>(
     let mut host_alive = true;
     loop {
         print!("> ");
-        io::stdout().flush()?;
+        crate::output::flush_stdout()?;
         let mut line = String::new();
         // read_line 不是 cancellation-safe：future 全程 pinned 复用，心跳
         // 分支只轮询 &mut 引用，读到一半的字节留在 future 里不丢输入草稿。

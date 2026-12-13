@@ -235,15 +235,36 @@ impl AppCore {
 
     pub async fn mcp_test(&mut self, name: Option<&str>) -> Result<Vec<McpServerStatus>, AppError> {
         let config = mcp_config_from_pawork(&self.config)?;
-        let names: Vec<String> = match name {
-            Some(name) => vec![name.to_string()],
-            None => config.servers.keys().cloned().collect(),
-        };
+        if let Some(name) = name {
+            self.test_one_mcp(name).await?;
+            return Ok(self.mcp_list());
+        }
+        let names: Vec<String> = config.servers.keys().cloned().collect();
         if names.is_empty() {
             return Ok(Vec::new());
         }
         for name in names {
-            self.test_one_mcp(&name).await?;
+            if let Err(error) = self.test_one_mcp(&name).await {
+                let message = error.to_string();
+                if let Some(slot) = self
+                    .extensions
+                    .mcp_servers
+                    .iter_mut()
+                    .find(|slot| slot.name == name)
+                {
+                    slot.state = "failed".into();
+                    slot.last_error = Some(message);
+                } else if let Some(server) = config.server(&name) {
+                    self.extensions.mcp_servers.push(McpServerSlot {
+                        name,
+                        transport: server.transport.kind().to_string(),
+                        state: "failed".into(),
+                        last_error: Some(message),
+                        tools: Vec::new(),
+                        client: None,
+                    });
+                }
+            }
         }
         Ok(self.mcp_list())
     }

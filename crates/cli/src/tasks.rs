@@ -1,4 +1,4 @@
-use pawork_app::{parse_task_kind, AppCore};
+use pawork_app::AppCore;
 use pawork_client::{ConnectOptions, GuiClient, LocalTransport, TransportEndpoint};
 use pawork_domain::TaskStatus;
 use pawork_protocol::{ActorIdentity, AppCommand, AppResponse, CommandSource};
@@ -75,16 +75,10 @@ pub async fn run_tasks(
             }
             Ok(())
         }
-        TasksCommand::Register { kind } => {
-            let kind = parse_task_kind(kind.as_deref().unwrap_or("automation"))?;
-            let id = core.tasks_register(kind)?;
-            if json {
-                println!("{}", serde_json::json!({ "task_id": id.as_str() }));
-            } else {
-                println!("{}", id.as_str());
-            }
-            Ok(())
-        }
+        TasksCommand::Register { .. } => Err(CliError::Usage(
+            "tasks register is unavailable: the Catalog CLI has no task executor; start tasks through an agent run"
+                .into(),
+        )),
     }
 }
 
@@ -161,4 +155,37 @@ async fn cancel_on_host(
     .await;
     let _ = client.disconnect().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pawork_testkit::MockProvider;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn register_rejects_catalog_task_without_executor() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let core = AppCore::from_parts(
+            Arc::new(MockProvider::sequence(Vec::new())),
+            None,
+            pawork_domain::ModelId::from("model-1"),
+            pawork_domain::ProviderId::from("mock"),
+            None,
+        );
+
+        let error = run_tasks(
+            &core,
+            TasksCommand::Register { kind: None },
+            false,
+            directory.path(),
+            "default",
+        )
+        .await
+        .expect_err("Catalog CLI must reject empty task registration");
+        assert!(matches!(error, CliError::Usage(message) if message.contains("no task executor")));
+        assert!(core.tasks_list().is_empty());
+    }
 }

@@ -164,7 +164,10 @@ pub async fn run_shutdown(instance: &str, json: bool) -> Result<(), CliError> {
             })
         );
     } else {
+        #[cfg(unix)]
         eprintln!("sent SIGTERM to pid {pid}");
+        #[cfg(windows)]
+        eprintln!("forcefully terminated pid {pid} with taskkill /F");
     }
     Ok(())
 }

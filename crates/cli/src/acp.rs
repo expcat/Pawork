@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use pawork_acp::wire::{JsonRpcError, ERROR_PARSE};
 use pawork_acp::OutboxItem;
-use pawork_acp::{AcpHost, JsonRpcMessage};
+use pawork_acp::{AcpEventPumpStatus, AcpHost, JsonRpcMessage};
 use pawork_app::AppCore;
 use pawork_protocol::adapter::SessionRegistry;
 use pawork_storage::session::SqliteClientSessionRegistryStore;
@@ -52,31 +52,26 @@ where
     // 仍会被 Core 接受执行，却没有任何回译，挂到 stdin EOF 为止。
     let (pump_stopped_tx, pump_stopped_rx) = tokio::sync::oneshot::channel::<&'static str>();
     let pump = tokio::spawn(async move {
-        let mut subscription = pump_host.subscribe();
         let reason = loop {
-            let mut batch = Vec::new();
-            match subscription.recv().await {
-                Ok(event) => batch.push(event),
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    break "event stream closed";
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    eprintln!("acp: event subscriber lagged; fail-closed");
-                    pump_host.fail_closed_all_prompts("event subscription lagged");
-                    break "event subscription lagged";
-                }
-            }
-            while let Ok(event) = subscription.try_recv() {
-                batch.push(event);
-            }
-            pump_host.pump_events(batch).await;
+            let status = pump_host.drain_and_pump().await;
             if let Err(error) = flush_outbox(&pump_host, &pump_writer).await {
                 tracing::warn!(%error, "acp pump flush_outbox failed");
                 break "outbound write failed";
             }
+            match status {
+                AcpEventPumpStatus::Drained => {}
+                AcpEventPumpStatus::Lagged => {
+                    eprintln!("acp: event subscriber lagged; fail-closed");
+                    break "event subscription lagged";
+                }
+                AcpEventPumpStatus::Closed => break "event stream closed",
+                AcpEventPumpStatus::ActorUnavailable => break "ACP actor unavailable",
+            }
+            tokio::time::sleep(ACP_PUMP_INTERVAL).await;
         };
         // 帧循环已先结束（EOF / 读错）时接收端已释放，发送失败无需处理。
         let _ = pump_stopped_tx.send(reason);
+        reason
     });
 
     let (result, inflight) = run_frame_loop(
@@ -87,19 +82,43 @@ where
     )
     .await;
     let deadline = tokio::time::Instant::now() + ACP_DRAIN_TIMEOUT;
+    let mut drain_failure = None;
     while host.has_active_runs() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(ACP_PUMP_INTERVAL).await;
-        host.drain_and_pump().await;
+        match host.drain_and_pump().await {
+            AcpEventPumpStatus::Drained => {}
+            AcpEventPumpStatus::Lagged => {
+                drain_failure = Some("event subscription lagged");
+                break;
+            }
+            AcpEventPumpStatus::Closed => {
+                drain_failure = Some("event stream closed");
+                break;
+            }
+            AcpEventPumpStatus::ActorUnavailable => {
+                drain_failure = Some("ACP actor unavailable");
+                break;
+            }
+        }
         if let Err(error) = flush_outbox(&host, &writer).await {
             tracing::warn!(%error, "acp drain flush_outbox failed");
         }
     }
     pump.abort();
+    // abort 不会丢弃已完成任务的返回值；同时完成时仍保留真实停止原因。
+    let pump_failure = pump.await.ok();
     if let Err(error) = flush_outbox(&host, &writer).await {
         tracing::warn!(%error, "acp teardown flush_outbox failed");
         host.resolve_queued_prompts();
     }
     join_inflight(inflight).await;
+    let result = match (result, drain_failure.or(pump_failure)) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Some(reason)) => Err(std::io::Error::other(format!(
+            "acp event pump stopped: {reason}"
+        ))),
+        (Ok(()), None) => Ok(()),
+    };
     result.map_err(CliError::Io)
 }
 
@@ -307,9 +326,14 @@ async fn flush_outbox<W: tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pawork_app::ApprovalMode;
-    use pawork_domain::{AgentEvent, ModelId, ProviderId, RunId, SessionId, ToolCallId};
+    use pawork_domain::{
+        AgentEvent, CancellationToken, CanonicalModelRequest, ModelDefinition, ModelId,
+        ModelProvider, ModelResponseSummary, ProviderError, ProviderEventSink, ProviderId,
+        ProviderStreamEvent, ResolvedCredential, RunId, SessionId, ToolCallId,
+    };
     use pawork_protocol::adapter::ClientSessionId;
     use pawork_storage::session::SessionStore;
     use pawork_testkit::{MockProvider, MockScript};
@@ -319,7 +343,7 @@ mod tests {
     async fn test_host(
         database: &Path,
         workspace: &Path,
-        provider: Arc<MockProvider>,
+        provider: Arc<dyn ModelProvider>,
     ) -> (Arc<AcpHost>, SessionStore) {
         let mut core = AppCore::from_parts(
             provider,
@@ -446,8 +470,7 @@ mod tests {
             MockScript::new().text("second complete").complete(),
         ]));
 
-        let (first_host, first_store) =
-            test_host(&database, &workspace, Arc::clone(&provider)).await;
+        let (first_host, first_store) = test_host(&database, &workspace, provider.clone()).await;
         let cwd = workspace.to_str().expect("UTF-8 workspace path");
         let first_session = first_host
             .handle_request(
@@ -471,8 +494,7 @@ mod tests {
         drop(first_host);
         first_store.shutdown().await.expect("close first SQLite");
 
-        let (second_host, second_store) =
-            test_host(&database, &workspace, Arc::clone(&provider)).await;
+        let (second_host, second_store) = test_host(&database, &workspace, provider.clone()).await;
         second_host
             .handle_request(
                 json!(7),
@@ -583,6 +605,136 @@ mod tests {
         .expect("frame loop must end once the event pump has exited");
         let message = result.expect_err("pump failure is reported").to_string();
         assert!(message.contains("acp event pump stopped"), "{message}");
+        store.shutdown().await.expect("close SQLite");
+    }
+
+    struct SlowProvider {
+        inner: MockProvider,
+        emitted: Arc<AtomicUsize>,
+        ready: Arc<tokio::sync::Notify>,
+        finish: Arc<tokio::sync::Notify>,
+    }
+
+    struct SlowSink<'a> {
+        inner: &'a dyn ProviderEventSink,
+        emitted: Arc<AtomicUsize>,
+        ready: Arc<tokio::sync::Notify>,
+        finish: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderEventSink for SlowSink<'_> {
+        async fn emit(&self, event: ProviderStreamEvent) -> Result<(), ProviderError> {
+            let is_text = matches!(&event, ProviderStreamEvent::TextDelta(_));
+            if matches!(&event, ProviderStreamEvent::ResponseCompleted(_)) {
+                self.finish.notified().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            self.inner.emit(event).await?;
+            if is_text && self.emitted.fetch_add(1, Ordering::SeqCst) + 1 == 4_200 {
+                self.ready.notify_one();
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SlowProvider {
+        fn id(&self) -> ProviderId {
+            self.inner.id()
+        }
+
+        async fn list_models(
+            &self,
+            credential: Option<&ResolvedCredential>,
+        ) -> Result<Vec<ModelDefinition>, ProviderError> {
+            self.inner.list_models(credential).await
+        }
+
+        async fn stream(
+            &self,
+            request: &CanonicalModelRequest,
+            sink: &dyn ProviderEventSink,
+            cancel: CancellationToken,
+        ) -> Result<ModelResponseSummary, ProviderError> {
+            self.inner
+                .stream(
+                    request,
+                    &SlowSink {
+                        inner: sink,
+                        emitted: Arc::clone(&self.emitted),
+                        ready: Arc::clone(&self.ready),
+                        finish: Arc::clone(&self.finish),
+                    },
+                    cancel,
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_eof_drains_the_subscription_used_during_the_connection() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("create workspace");
+        let script = (0..4_200)
+            .fold(MockScript::new(), |script, _| script.text("x"))
+            .complete();
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(SlowProvider {
+            inner: MockProvider::new(script),
+            emitted,
+            ready: Arc::clone(&ready),
+            finish: Arc::clone(&finish),
+        });
+        let (host, store) =
+            test_host(&directory.path().join("session.db"), &workspace, provider).await;
+        let session = host
+            .handle_request(
+                json!(1),
+                "session/new",
+                Some(json!({ "cwd": workspace, "mcpServers": [] })),
+            )
+            .await
+            .expect("create session")["sessionId"]
+            .as_str()
+            .expect("session ID")
+            .to_string();
+        let (mut stdin, reader) = tokio::io::duplex(4096);
+        let (stdout, mut output) = tokio::io::duplex(8 * 1024 * 1024);
+        let prompt = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": { "sessionId": session, "prompt": [{ "type": "text", "text": "hi" }] },
+        });
+        tokio::io::AsyncWriteExt::write_all(&mut stdin, format!("{prompt}\n").as_bytes())
+            .await
+            .expect("feed prompt frame");
+        let running = tokio::spawn(run_loop(host, tokio::io::BufReader::new(reader), stdout));
+
+        // 4200 个增量各自 sleep 1ms 并落盘，实测总共约 15 秒。这里的上限只防挂死，
+        // 不是性能要求，所以留出数倍余量。
+        tokio::time::timeout(Duration::from_secs(60), ready.notified())
+            .await
+            .expect("publish more than one broadcast capacity");
+        drop(stdin);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        finish.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(20), running)
+            .await
+            .expect("EOF drain completes")
+            .expect("join run loop");
+        result.expect("the live subscription must not lag during EOF drain");
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut output, &mut bytes)
+            .await
+            .expect("read ACP output");
+        let output = String::from_utf8(bytes).expect("UTF-8 ACP output");
+        assert!(output.contains("\"stopReason\":\"end_turn\""), "{output}");
         store.shutdown().await.expect("close SQLite");
     }
 }

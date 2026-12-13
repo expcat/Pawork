@@ -573,45 +573,46 @@ impl GatewayBackend for AppCore {
         id: &str,
         cancel: CancellationToken,
     ) -> Result<GatewayVideoResponse, GatewayError> {
-        let original = self
+        if !pawork_gateway::tokens::valid_client(client) {
+            return Err(GatewayError::invalid());
+        }
+        let Some(original) = self
             .usage
             .control
             .ledger
-            .find_task_usage_video(None, id)
+            .find_task_usage_video(Some(client), id)
             .await
-            .map_err(usage_error)?;
-        if original.as_ref().is_some_and(|r| r.client != client) {
+            .map_err(usage_error)?
+        else {
             return Err(GatewayError::new(
                 404,
                 "not_found",
                 "Video task is unavailable.",
             ));
-        }
-        let (account, id) = id
+        };
+        let (account, upstream_id) = original
+            .upstream_task_id
+            .as_deref()
+            .unwrap_or_default()
             .split_once('.')
             .filter(|(account, id)| {
                 !account.is_empty() && pawork_providers::token_plan_video::valid_task_id(id)
             })
+            .map(|(account, id)| (account.to_string(), id.to_string()))
             .ok_or_else(GatewayError::invalid)?;
-        if !pawork_gateway::tokens::valid_client(client) {
-            return Err(GatewayError::invalid());
-        }
-        let (provider, account) = self.gateway_video_client(Some(account))?;
-        let context = original
-            .as_ref()
-            .and_then(|r| r.context.clone())
-            .map(|mut c| {
-                c.operation = TaskUsageOperation::Query;
-                c.retry_of = None;
-                c
-            });
+        let (provider, account) = self.gateway_video_client(Some(&account))?;
+        let context = original.context.clone().map(|mut c| {
+            c.operation = TaskUsageOperation::Query;
+            c.retry_of = None;
+            c
+        });
         self.execute_gateway_video(
             client,
             provider,
             account,
-            VideoOperation::Query(id),
+            VideoOperation::Query(&upstream_id),
             context,
-            original,
+            Some(original),
             cancel,
         )
         .await

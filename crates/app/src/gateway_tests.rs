@@ -919,6 +919,25 @@ async fn gateway_native_video_submits_once_queries_and_redacts_failures() {
         ready["pawork_usage"]["related_call_id"],
         submitted["pawork_usage"]["call_id"]
     );
+    let seed_original = |task: &str| {
+        let mut original = generated.clone();
+        original.id = format!("seed-{task}");
+        original.status = TaskUsageStatus::Submitted;
+        original.finished_at_ms = None;
+        original.upstream_task_id = Some(format!("default-api-key.{task}"));
+        original.upstream_status = Some(VideoTaskStatus::Pending);
+        original.related_call_id = None;
+        let core = Arc::clone(&core);
+        async move {
+            core.usage
+                .control
+                .ledger
+                .start_task_usage(original)
+                .await
+                .expect("seed original video task");
+        }
+    };
+    seed_original("task-failed").await;
     let failed: Value = http
         .get(format!("{base}/v1/video/tasks/default-api-key.task-failed"))
         .bearer_auth(&token)
@@ -978,6 +997,7 @@ async fn gateway_native_video_submits_once_queries_and_redacts_failures() {
         Mock::given(method("GET")).and(path(format!("/api/v1/tasks/{id}")))
             .and(header("authorization", "Bearer video-provider-secret"))
             .respond_with(ResponseTemplate::new(200).set_body_string(response)).expect(1).mount(&upstream).await;
+        seed_original(id).await;
         let response = http.get(format!("{base}/v1/video/tasks/default-api-key.{id}"))
             .bearer_auth(&token).send().await.unwrap();
         assert_eq!(response.status(), 502);
@@ -989,7 +1009,16 @@ async fn gateway_native_video_submits_once_queries_and_redacts_failures() {
         .send()
         .await
         .unwrap();
-    assert_eq!(missing.status(), 503);
+    assert_eq!(missing.status(), 404);
+    assert_eq!(
+        http.get(format!("{base}/v1/video/tasks/environment.task-123"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     assert_eq!(
         upstream
             .received_requests()
@@ -1027,6 +1056,7 @@ async fn gateway_native_video_submits_once_queries_and_redacts_failures() {
         .expect(2)
         .mount(&upstream)
         .await;
+    seed_original("task-slow").await;
     for (index, shutdown) in [false, true].into_iter().enumerate() {
         use tokio::io::AsyncWriteExt;
         let address = base.trim_start_matches("http://");

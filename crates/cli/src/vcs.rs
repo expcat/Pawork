@@ -83,15 +83,15 @@ pub async fn run_rollback(
     let listed = core.list_checkpoints(&session).await?;
     let spec = match checkpoint {
         Some(id) => id,
-        None if yes => latest_run_id(&listed)
-            .ok_or_else(|| CliError::Usage("no checkpoints in this session".into()))?
-            .to_string(),
         None if json || !io::stdin().is_terminal() => {
             return Err(CliError::Usage(
                 "rollback requires an explicit checkpoint id when --json or stdin is not a TTY"
                     .into(),
             ));
         }
+        None if yes => latest_run_id(&listed)
+            .ok_or_else(|| CliError::Usage("no checkpoints in this session".into()))?
+            .to_string(),
         None => {
             if listed.is_empty() {
                 return Err(CliError::Usage("no checkpoints in this session".into()));
@@ -185,4 +185,37 @@ fn confirm_restore(files: &[String]) -> Result<bool, CliError> {
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
     Ok(matches!(line.trim(), "y" | "Y"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pawork_testkit::MockProvider;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn rollback_yes_json_still_requires_explicit_checkpoint() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (store, _) =
+            pawork_storage::session::SessionStore::open(directory.path().join("session.db"))
+                .await
+                .expect("store");
+        let core = AppCore::from_parts(
+            Arc::new(MockProvider::sequence(Vec::new())),
+            None,
+            pawork_domain::ModelId::from("model-1"),
+            pawork_domain::ProviderId::from("mock"),
+            Some(store),
+        );
+        let session = core.create_session("rollback").await.expect("session");
+
+        let error = run_rollback(&core, None, Some(session.as_str().to_string()), true, true)
+            .await
+            .expect_err("non-interactive rollback must not select the latest checkpoint");
+        assert!(
+            matches!(error, CliError::Usage(message) if message.contains("explicit checkpoint id"))
+        );
+    }
 }

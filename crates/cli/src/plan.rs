@@ -1,4 +1,4 @@
-use pawork_app::{review_status_label, AppCore, PlanSnapshot};
+use pawork_app::{review_status_label, AppCore, AppError, PlanSnapshot};
 use pawork_domain::SessionId;
 
 use crate::CliError;
@@ -66,7 +66,8 @@ async fn resolve_or_create(
         Some(spec) => Ok(core.resolve_session(&spec).await?),
         None => match core.resolve_session("latest").await {
             Ok(id) => Ok(id),
-            Err(_) => Ok(core.create_session(title).await?),
+            Err(AppError::SessionNotFound(_)) => Ok(core.create_session(title).await?),
+            Err(error) => Err(error.into()),
         },
     }
 }
@@ -94,4 +95,45 @@ fn print_plan(snapshot: &PlanSnapshot, json: bool) -> Result<(), CliError> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pawork_testkit::MockProvider;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn create_does_not_replace_a_latest_lookup_storage_failure() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (store, _) =
+            pawork_storage::session::SessionStore::open(directory.path().join("session.db"))
+                .await
+                .expect("store");
+        let core = AppCore::from_parts(
+            Arc::new(MockProvider::sequence(Vec::new())),
+            None,
+            pawork_domain::ModelId::from("model-1"),
+            pawork_domain::ProviderId::from("mock"),
+            Some(store.clone()),
+        );
+        let existing = core.create_session("existing").await.expect("session");
+        store
+            .database()
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE sessions SET created_at_ms='invalid' WHERE session_id=?1",
+                    [existing.as_str()],
+                )
+            })
+            .await
+            .expect("database actor")
+            .expect("seed a session listing failure");
+
+        resolve_or_create(&core, None, "must not be created")
+            .await
+            .expect_err("a storage failure must not fall through to session creation");
+    }
 }

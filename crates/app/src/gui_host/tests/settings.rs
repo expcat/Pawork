@@ -1860,6 +1860,31 @@ async fn mcp_test_unreachable_http_fails_closed_and_keeps_slot_state() {
 }
 
 #[tokio::test]
+async fn mcp_test_all_reports_every_server_after_failures() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let (adapter, _dir) = mcp_settings_adapter(serde_json::json!({
+        "servers": {
+            "first": { "transport": { "kind": "http", "url": "http://127.0.0.1:1/mcp" } },
+            "second": { "transport": { "kind": "http", "url": "http://127.0.0.1:2/mcp" } }
+        }
+    }))
+    .await;
+    let mut core = adapter.core.write().await;
+    core.attach_workspace(workspace.path())
+        .expect("attach workspace");
+
+    let rows = core
+        .mcp_test(None)
+        .await
+        .expect("all probes return status rows");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.state == "failed"));
+    assert!(rows.iter().all(|row| row.last_error.is_some()));
+    assert!(rows.iter().any(|row| row.name == "first"));
+    assert!(rows.iter().any(|row| row.name == "second"));
+}
+
+#[tokio::test]
 async fn mcp_server_remove_same_name_in_workspace_layer_fails_closed() {
     let _home_env = HOME_ENV_LOCK
         .lock()

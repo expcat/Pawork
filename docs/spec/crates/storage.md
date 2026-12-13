@@ -108,7 +108,7 @@
 - `record(..., response_json)`：inflight → completed 并存响应；对已 completed 的重复 record 报 `LedgerError::DuplicateCommand`。写入后按 `DEFAULT_COMMAND_LEDGER_CAPACITY = 4096` **全局**（跨 tenant/scope）淘汰最老 completed 行。
 - `release(...)`：放弃 inflight 占位（执行失败时调用，让重试可重新 check）。
 - `reclaim_inflight()`：删除全部 inflight（`SessionStore::open` 自动调用，只读打开不执行）；`stats()` 返回 `LedgerStats { entries, inflight, completed }`。
-- `SessionStore::waiting_tool_call(s)`：查询 `tool_calls` 中 `waiting_for_approval` 状态的行，返回 `WaitingToolCall { session_id, tool_call: ProjectedToolCall }`，供重启后恢复待审批队列。
+- `SessionStore::waiting_tool_call(s)`：查询 `tool_calls` 中 `waiting_for_approval` 状态的行，返回 `WaitingToolCall { session_id, tool_call: ProjectedToolCall }`，供重启后恢复待审批队列；关联 Run 已为 `cancelled` 的行不返回，取消后的快照不继续呈现待审批，迟到 ToolApprove 不会把该 Run 改成 Failed。其他非活跃 Run 的恢复语义不变。
 
 ### 3.7 目录、标签与身份
 

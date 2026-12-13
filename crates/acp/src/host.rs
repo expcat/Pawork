@@ -200,7 +200,7 @@ enum Mail {
         reply: oneshot::Sender<Result<(), JsonRpcError>>,
     },
     DrainAndPump {
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<AcpEventPumpStatus>,
     },
     PumpEvents {
         events: Vec<AppEventEnvelope>,
@@ -230,12 +230,19 @@ enum UrgentMail {
 
 /// ACP v1 宿主（in-process 胶水，无传输假设）。
 pub struct AcpHost {
-    command_host: Arc<dyn AcpCommandHost>,
     registry: Arc<SessionRegistry>,
     connection_id: ConnectionId,
     mail_tx: mpsc::UnboundedSender<Mail>,
     urgent_tx: mpsc::UnboundedSender<UrgentMail>,
     snapshot_rx: watch::Receiver<HostSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpEventPumpStatus {
+    Drained,
+    Lagged,
+    Closed,
+    ActorUnavailable,
 }
 
 impl AcpHost {
@@ -320,7 +327,6 @@ impl AcpHost {
             );
         }
         Self {
-            command_host,
             registry,
             connection_id,
             mail_tx,
@@ -337,11 +343,6 @@ impl AcpHost {
     /// 跨连接 resume 后记录会 claim 到新连接）。
     pub fn connection_id(&self) -> &ConnectionId {
         &self.connection_id
-    }
-
-    /// 订阅 Core 事件流（独立 receiver；正式宿主事件源见 [`AcpHost::drain_and_pump`]）。
-    pub fn subscribe(&self) -> broadcast::Receiver<AppEventEnvelope> {
-        self.command_host.subscribe()
     }
 
     /// 取走全部当前可读的出站条目（同步、非阻塞；传输层冲刷用，保持队列顺序）。
@@ -560,15 +561,13 @@ impl AcpHost {
         rx.await.map_err(|_| actor_unavailable())?
     }
 
-    /// 冲刷已订阅的 Core 事件并回译。
-    pub async fn drain_and_pump(&self) {
+    /// 冲刷本宿主唯一订阅的 Core 事件并回译。
+    pub async fn drain_and_pump(&self) -> AcpEventPumpStatus {
         let (reply, rx) = oneshot::channel();
         if self.mail_tx.send(Mail::DrainAndPump { reply }).is_err() {
-            return;
+            return AcpEventPumpStatus::ActorUnavailable;
         }
-        if let Err(error) = rx.await {
-            tracing::debug!(%error, "acp drain_and_pump reply dropped");
-        }
+        rx.await.unwrap_or(AcpEventPumpStatus::ActorUnavailable)
     }
 
     /// 回译给定 canonical 事件（按 run 归属路由；非归属/无 ACP 表示的事件跳过）。
@@ -702,8 +701,8 @@ impl AcpActor {
                 }
             }
             Mail::DrainAndPump { reply } => {
-                self.drain_and_pump().await;
-                if let Err(error) = reply.send(()) {
+                let status = self.drain_and_pump().await;
+                if let Err(error) = reply.send(status) {
                     tracing::debug!(?error, "acp drain_and_pump reply dropped");
                 }
             }
@@ -903,23 +902,28 @@ impl AcpActor {
         }
     }
 
-    async fn drain_and_pump(&mut self) {
+    async fn drain_and_pump(&mut self) -> AcpEventPumpStatus {
         let mut events = Vec::new();
+        let mut status = AcpEventPumpStatus::Drained;
         loop {
             match self.event_rx.try_recv() {
                 Ok(event) => events.push(event),
                 Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Closed) => break,
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    status = AcpEventPumpStatus::Closed;
+                    break;
+                }
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     self.fail_closed_all_prompts("event subscription lagged")
                         .await;
-                    return;
+                    return AcpEventPumpStatus::Lagged;
                 }
             }
         }
         if !events.is_empty() {
             self.pump_events(events).await;
         }
+        status
     }
 
     async fn pump_events(&mut self, events: Vec<AppEventEnvelope>) {

@@ -9,7 +9,14 @@ pub async fn run_mcp(core: &mut AppCore, command: McpCommand, json: bool) -> Res
         McpCommand::List => print_status(core.mcp_list(), json),
         McpCommand::Test { name } => {
             let rows = core.mcp_test(name.as_deref()).await?;
-            print_status(rows, json)
+            let failed = rows
+                .iter()
+                .any(|row| row.state == "failed" || row.last_error.is_some());
+            print_status(rows, json)?;
+            if failed {
+                return Err(CliError::Turn("one or more MCP server tests failed".into()));
+            }
+            Ok(())
         }
     }
 }

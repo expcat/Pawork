@@ -204,7 +204,7 @@ report_id 最多 128 字节，Host 生成 `client-<report_id>`，同 client 的�
 
 Gateway 当前没有供应商账单来源，cost 为 null；原生 Pawork Run 只在既有 pricing 可用时提供 estimated。视频秒数是固定参数的计划值（当前每次提交 5 秒），不能当实测媒体时长、credits 或实际扣费。提交超时 / 取消 / 回执丢失可能已被上游接受，记 unknown，明确补交单独保留。查询作为 query 关联原生成并更新确认终态，保持提交耗时，不重复生成统计；已确认终态不会被迟到并发轮询倒退。
 
-新视频 handle 的 client owner 持久化，跨 client 查询返回 404；升级前未有日志的旧 handle 沿用原查询能力，查询记录未关联，不回填猜测 owner。历史缺失调用和账单不能从成片 / 字数反推。running 也表示结果尚未确认，进程异常退出不能伪造成功或零扣费。
+视频 handle 的 client owner 与上游任务 ID 以原生成记录为准；查询只在当前认证 client 的原生成记录中查找，跨 client、无原记录或仅有其他账号同前缀的 handle 均返回 404，账号选择不采用客户端传入 ID 的前缀。历史缺失调用和账单不能从成片 / 字数反推。running 也表示结果尚未确认，进程异常退出不能伪造成功或零扣费。
 
 相同 data_dir / instance 的 Gateway 与 GUI Host 读取同一 `usage-ledger.sqlite3`（SQLite v4 纯新增表，保留 v2/v3 历史费用与去重）；GUI API 1.26 的 task_usage 可汇总该实例全部 client。Desktop 入口与显示见 [任务消耗](task-usage-ui.md#7-生产界面)；消费者应按各自 token 查询，在 MoMai 用作品 / 分部 / 章节，在 YingMai 用作品 / 分段 / 操作类型。
 

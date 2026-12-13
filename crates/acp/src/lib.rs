@@ -21,5 +21,5 @@ pub use adapter::{
     PermissionDecision, SessionResolver,
 };
 pub use command_host::{AcpCommandHost, AcpHostError};
-pub use host::{AcpHost, OutboxItem, PromptResolution};
+pub use host::{AcpEventPumpStatus, AcpHost, OutboxItem, PromptResolution};
 pub use wire::{JsonRpcError, JsonRpcId, JsonRpcMessage, PROTOCOL_VERSION};

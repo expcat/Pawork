@@ -23,12 +23,13 @@
 | `src/acp.rs` | ~590 | `acp serve` 进程循环：stdin 逐行 JSON-RPC 解析、`session/prompt` 并发 inflight、事件泵任务（泵退出即结束帧循环）、outbox 冲刷、EOF 后 30s drain 收尾；SQLite 重开后的 ACP 命令幂等回归；泵退出后帧循环结束的回归 |
 | `src/gateway.rs` | ~110 | `gateway serve`（绑 127.0.0.1、PID 发布、Ctrl-C/SIGTERM 收尾）与 token 管理 / status / shutdown 的 Core 前处理（见 §3） |
 | `src/ops.rs` | ~500 | `status` / `watch` / `shutdown` / `doctor`；`gui_socket_path` / `gui_token_path` / `gui_pid_path` 命名；`GuiPidRegistration` 发布 GUI 专属 PID 登记，`shutdown` 发信号前查验该登记；token 文件读取组装握手 proof；`InstanceReport` |
+| `src/output.rs` | ~50 | crate 内 stdout 写出与 flush；关闭管道的 `BrokenPipe` 作为正常结束，其余写错误保持显式失败 |
 | `src/service.rs` | ~450 | `service install/start/stop`：三平台（launchd plist / systemd user unit / Windows SCM）定义生成（R-15：systemd ExecStart 双引号包裹 + 反斜杠/双引号转义 + `%` 翻倍，plist `<string>` XML 五字符转义——含空格或 `&`/`<` 的路径解析后 argv 完整）；默认 dry-run；`--apply` 执行；stop 回收步骤（`TeardownStep`） |
 | `src/vcs.rs` | ~200 | `diff`（分页 10 文件/页、git 概况走 stderr）与 `rollback`（列表 / 询问 / 确认 / Blob 还原） |
 | `src/mcp.rs` | ~50 | `mcp list/test`：`McpServerStatus` 行渲染（name / transport / state / tools / last_error），`--json` 直接序列化数组 |
 | `src/usage.rs` | ~50 | `usage`：`usage_overview` 投影（provider / session / LocalLedger / 配额窗口） |
-| `src/tasks.rs` | ~160 | `tasks list/status/cancel/register`；cancel 把活动任务经鉴权 GUI 连接路由到当前实例 Host（API ≥1.23），旧 Host / 不在线 / CLI 宿主任务显式报错 |
-| `src/plan.rs` | ~100 | `plan show/create/replace/submit/approve/reject`；session 缺省 `latest`，create 无会话时新建 |
+| `src/tasks.rs` | ~190 | `tasks list/status/cancel`；`register` 因 Catalog CLI 无执行体而明确拒绝；cancel 把活动任务经鉴权 GUI 连接路由到当前实例 Host（API ≥1.23），旧 Host / 不在线 / CLI 宿主任务显式报错 |
+| `src/plan.rs` | ~140 | `plan show/create/replace/submit/approve/reject`；session 缺省 `latest`，create 仅在无既有会话时新建，查询存储等错误原样失败 |
 | `src/agents.rs` | ~35 | `agents demo`：多 Agent 编排演示报告输出 |
 | `src/import.rs` | ~80 | `import <tool>`：compat 配置导入向导（预览 / 确认 / 应用） |
 | `src/approval.rs` | ~125 | `InteractiveApprovals`：stderr 打印审批摘要 + 从 stdin 读 `y`/`a`/`n`；取消 token 优先（biased select） |
@@ -94,7 +95,7 @@ OPT-1 / ADR-053：`gui::run_gui` 经 `AppCore::set_approval_host` 只接线 GUI 
 | `diff` | 会话累计改动（结构化 hunk） | `--session`、`--page`（每页 10 文件，从 1 起） | 文本渲染或 `--json` 对象（含分页元数据）；git 概况（branch / dirty / worktree）始终走 stderr | 只读 |
 | `rollback` | 回滚到写前 checkpoint | `[checkpoint]`（`{run_id}` 或 `{run_id}/{tool_call_id}`）、`--session`、`--yes` | 无 id：TTY 打印列表并询问；`--yes` 自动取最近一个 run；确认 `y/N` 后 Blob 还原并逐文件回显（不用 `git reset --hard`） | `--json` / 非 TTY 必须显式 checkpoint id（拒绝隐式选择） |
 | `mcp list` | 列已配置 MCP server 与已发现工具 | — | 表格：name / transport / state / tools / 错误 | 只读 |
-| `mcp test [name]` | ping / list_tools 探测 | 省略 name 探测全部 | 同上（带探测结果） | 只发探测请求 |
+| `mcp test [name]` | ping / list_tools 探测 | 省略 name 探测全部 | 同上（带探测结果）；全量模式完成全部探测并输出完整表格，再按是否有失败决定退出码 | 只发探测请求 |
 | `import <tool>` | 导入外部工具配置 | `claude\|codex\|grok\|cursor\|pi`；`--yes`（跳过确认）；`--dry-run`（只预览） | 预览 → 确认 → 应用报告（applied / skipped / plan 路径 / 源文件未变提示） | 只读源文件；写 `.pawork/`；非交互必须 `--yes` 或 `--dry-run` |
 
 **程序化通道与 GUI / 服务**
@@ -117,8 +118,8 @@ OPT-1 / ADR-053：`gui::run_gui` 经 `AppCore::set_approval_host` 只接线 GUI 
 | `shutdown` | 停止本机 gui serve | 全局 `--instance` | 读取 pid 文件并核对该 PID 的 GUI 专属登记锁，再执行 Unix `kill -TERM` 或 Windows `taskkill /F` | PID 缺失或该登记锁未持有时返回错误，包括崩溃遗留 PID 和同实例网关 PID |
 | `doctor` | 本机装配自检 | 全局 `--instance` | status 全量 + 监听时追加握手探测（`GuiClient` 3s 超时，报告 client id 与能力数；失败原因附于 `handshake:` 行） | 同 `watch` |
 | `usage` | 用量与本地配额（LocalLedger） | `--session` | provider / session 用量 / ledger 累计 / 配额窗口（used / limit / remaining / confidence） | 只读 |
-| `tasks list/status/cancel/register` | 后台任务 | `register --kind`（默认 `automation`）、`status`/`cancel` 接 task id | 表格或 `--json`；cancel 回显级联取消的 id 列表 | — |
-| `plan show/create/replace/submit/approve/reject` | Plan 审批流 | `--session`（默认 `latest`）、`--title`、`--step`（可重复、create/replace 必填）、`reject --reason` | `plan_id@version 标题 评审状态` + 步骤清单 | 评审状态机由 app 层承载；create 无既有会话时新建 |
+| `tasks list/status/cancel` | 后台任务 | `status`/`cancel` 接 task id | 表格或 `--json`；cancel 回显级联取消的 id 列表 | `register` 保留解析但始终 Usage 拒绝，Catalog CLI 不登记无执行体任务 |
+| `plan show/create/replace/submit/approve/reject` | Plan 审批流 | `--session`（默认 `latest`）、`--title`、`--step`（可重复、create/replace 必填）、`reject --reason` | `plan_id@version 标题 评审状态` + 步骤清单 | 评审状态机由 app 层承载；create 仅在 `latest` 返回 SessionNotFound 时新建，存储、权限等错误不触发新建 |
 | `agents demo` | 多 Agent 编排演示 | `--cancel`、`--budget-tokens` | 报告：parent / workers / cancelled / budget-gate / 事件序列 | — |
 
 ### 3.4 REPL 斜杠命令（`chat` 交互模式）
@@ -154,7 +155,7 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
 3. **`--json` 单次驱动**（`chat --prompt --json` / `run --json`）：
    - 不走 `TextSink`，改经 `GuiHostAdapter`：`SessionOpen`（resume）或 `SessionCreate` → `RunStart`（每个命令响应各打一行 `type=response` 帧）。
    - 订阅事件流，逐事件打 `type=event` 帧，直到本 run 的 `RunChanged` 终态（Completed / Cancelled / Failed / Interrupted）。
-   - Ctrl-C 发 `RunCancel`（不退出，等终态帧）；事件订阅滞后打 `Backpressure` 错误帧并以错误退出。REPL 模式不支持 `--json`（缺 `--prompt` 直接 Usage 错误）。
+   - Ctrl-C 发 `RunCancel`（不退出，等终态帧）；事件订阅滞后打 `Backpressure` 错误帧并以错误退出。Completed 退出 0；Cancelled / Failed / Interrupted 均非 0，事件流在终态前关闭也非 0；Cancelled 只由顶层打印一次「已取消」。REPL 模式不支持 `--json`（缺 `--prompt` 直接 Usage 错误）。
 4. **headless 会话驱动**（`--json-stdio` 必须显式）：
    - `hello` 握手：`negotiate_api_version_with` 协商 api version，失败回 `IncompatibleApiVersion` 错误帧；授予能力 = 客户端请求 ∩ `HOST_CAPABILITIES`（Sessions / Runs / Streaming / CompatImport / CompatHistory）。
    - 每条命令 / 查询按 **protocol registry** 的 `headless` 列映射到 capability 做 gate：未授予 → `UnsupportedCapability`；registry 未映射（`None`）→ 同样拒绝（fail-closed）。
@@ -165,7 +166,7 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
    - `AcpHost` 内部是**单 actor**（独立 OS 线程 + current_thread runtime）独占全部可变状态：普通信箱（Mail）串行处理请求 / 事件泵 / outbox drain；`session/cancel` 与 `$/cancel_request` 走**紧急信箱**（UrgentMail，biased 优先），不被队头 prompt 或 Core dispatch 阻塞——Core 调用经 `interruptible_core_call` 挂起期间仍处理紧急件（其余邮件暂存 deferred 队列）。
    - **prompt 串行**只覆盖建立临界区：`reserve_prompt_occupancy`（同 session 已有活跃 prompt → `ERROR_INVALID_REQUEST` 拒绝）→ adapter decode → `RunStart` dispatch → 绑定 run id；绑定后 turn 执行期跨会话可并发。占用窗口内到达的 cancel 记入 `early_session_cancel` / `early_request_cancel` 标志，绑定完成后立即重放。
    - 事件回译：`RunChanged` 终态结算 prompt（映射见 §5），经 outbox 末尾的 `FlushBarrier` 保证此前全部帧写出后才释放；`ToolApprovalRequired` → `session/request_permission` 请求（选项固定 allow-once / reject-once），客户端响应回译为 `ToolApprove` 命令；其余可表示事件 → `session/update` 通知；`Diagnostic` 有意丢弃（不新增 update 臂）。run 归属未知的事件暂存 `held_events`，绑定后冲刷。
-   - 订阅滞后 → `fail_closed_all_prompts`：清空 occupancy / pending / run 映射 / held_events，全部未决 prompt 以 Failed 释放，并释放 outbox 中全部屏障；清账本前先拍下已绑定 run 与挂起权限，清空后对每个 run 补发 `RunCancel`、对每个 pending permission 补发 `ToolApprove Deny`（best-effort 补偿，避免 Core 侧悬挂）。stdin EOF 后最多 drain 30 秒（`ACP_DRAIN_TIMEOUT`）等待活跃 run 收尾，inflight 任务 join 超时 2 秒后 abort。
+   - 订阅滞后 → `fail_closed_all_prompts`：清空 occupancy / pending / run 映射 / held_events，全部未决 prompt 以 Failed 释放，并释放 outbox 中全部屏障；清账本前先拍下已绑定 run 与挂起权限，清空后对每个 run 补发 `RunCancel`、对每个 pending permission 补发 `ToolApprove Deny`（best-effort 补偿，避免 Core 侧悬挂）。连接期和 EOF drain 共用 actor 创建时取得的唯一订阅，真实 Lagged 仍 fail-closed，不伪造序列起点。stdin EOF 后最多 drain 30 秒（`ACP_DRAIN_TIMEOUT`）等待活跃 run 收尾，inflight 任务 join 超时 2 秒后 abort。
 6. **gui serve 生命周期**：
    - 单实例由实例级 `gui.lock` 独占锁保证（R-04）：装配期（打开库与 bind 之前）按 `InstanceRole::GuiHost` 获取并持有整个生命周期，锁冲突即拒绝装配——不再有「探测-绑定」竞态，崩溃遗留 socket 文件由 bind 侧 stale 清理兜底。
    - 以 `run_inner` 传入的同一 data directory 加载或生成 `gui.token`（`TokenStore`）→ `HandshakeService`（能力由 registry `gui_supported_capabilities()` 派生，并用 `with_host_data_dir` 注入该目录）+ `TokenAuthenticator` → bind 成功后独占 `gui-serve.<pid>.lock` 并写 pid 文件 → 认证成功的 Accepted 握手发布可选只读元数据 → accept 循环把连接句柄登记进 `ConnectionSet` 并挂 reaper（R-11，`wait_done` 完成信号到达即移除；`SessionHandle` 提前 drop 会令客户端握手 Broken pipe）。
@@ -188,6 +189,7 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
 - **显式共享 Host（CU-10）**：`--gui-host` 在 Executor Core 装配前分流，通过既有 `GuiClient` / GUI Connection Protocol 认证；本进程不创建第二个 Core。Host / token 缺失、认证或版本失败如实报错，不回退本地执行。cwd 必须唯一匹配 Host 已登记的 workspace root，resume 必须属于该 workspace。握手名 `pawork-cli` 只供 Host 在 RunStart 固定目标等批开关，不能签授权；目标批准仍经过 GUI 的既有命令与同一 registry。事件 ACK、Resume 和 SessionGet Timeline 用于观察原 run_id；连接全局游标与持久会话游标分别使用，分页末尾不冒充 Run 终态。REPL 等输入期间每 15 秒心跳，保持同一个未完成的读取 future，半行跨心跳不丢字节；心跳失败后下一轮输入先恢复连接。Ctrl-C 监听覆盖当轮观察、重连和 Timeline 查询，恢复后向原 Run 发送 RunCancel 并等待真实终态；协议拒绝只打印一次，传输未送达才在恢复后重试。监听结束或连接断开本身不取消 Run、不新建 Run、不重派发；每轮结束回收信号监听任务。
 
 - **stdout 协议纪律**：`--json` 与 `headless --json-stdio` 下 stdout 只承载 JSONL 协议帧；`acp serve` 的 stdout 只承载 JSON-RPC 帧。文本说明、URL、审批提示、git 概况、日志一律走 stderr。
+- **stdout 关闭管道**：crate 内 `print!` / `println!` 与显式 flush 统一经 `output.rs`；下游关闭管道产生的 `BrokenPipe` 正常退出 0，不 panic，其余写错误仍按原错误路径报告。
 - **HeadlessResponse 形状**（冻结，见 [../contracts.md](../contracts.md)）：`type = event | response | error`（headless 通道另有 hello / hello_ack 握手对；`--json` 模式无 hello）。错误帧 `kind` 取 `ProtocolErrorKind`（本包用到 IncompatibleApiVersion / UnsupportedCapability / CompatRejected / Backpressure / Internal）。编码统一走 `pawork-protocol::headless::translate::encode_protocol_response`，本包不得自拼 JSON 帧。
 - **headless capability gate**：`HOST_CAPABILITIES` 五项由测试钉死快照；registry `headless` 列必须 ⊆ `HOST_CAPABILITIES`（测试断言）；**未映射命令 fail-closed**——`command_entry().headless == None` 一律 `UnsupportedCapability`，不得静默放行（`WorkspaceAdd` 有定向回归）。
 - **ACP wire 契约**：`PROTOCOL_VERSION = 1`（整数）；实验 v2 握手显式拒绝（-32602，错误信息点名 experimental v2）；`initialize` 每连接一次。JSON-RPC 错误码固定：-32700 Parse / -32600 InvalidRequest / -32601 MethodNotFound / -32602 InvalidParams / -32603 Internal / -32800 RequestCancelled / -32000 AuthRequired / -32002 ResourceNotFound。params 未知字段（除保留 `_meta`）一律 -32602；`session/request_permission` 响应是嵌套 outcome 形状，扁平形状与未知字段拒绝。`fixtures/v1` 的 golden **先于实现改动**（冻结契约清单见 [../../design.md](../../design.md)）。
@@ -239,7 +241,7 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
 | 资产 | 覆盖点 |
 | --- | --- |
 | `src/lib.rs` 内嵌 tests | 子命令的 clap 解析矩阵（含 `sessions import` 三组互斥断言、`--branch`、`--instance`、CU-10 `--gui-host` 裸标志 / 等号路径 / 共享模式冲突矩阵）；`--approval-mode` kebab 解析、`--trust-workspaces` 全局解析、`on-failure → NeverAsk` 兼容、未知档拒绝；default instance 的 socket / token 命名稳定性 |
-| `src/chat.rs` 内嵌 tests | 本地图片成为 base64 part（`cG5nLWJ5dGVz`）与 `image_media_type("photo.JPEG")` |
+| `src/chat.rs` 内嵌 tests | 本地图片成为 base64 part（`cG5nLWJ5dGVz`）与 `image_media_type("photo.JPEG")`；JSON 的 Completed / Cancelled / Failed / Interrupted 终态到进程结果的映射及其他 Run 事件隔离 |
 | `src/chat_host.rs` 内嵌 tests | `--gui-host` 与本地 Core 写标志的拒绝；真实 REPL / Run 观察循环经 GuiClient → MemoryTransport → GuiServer → Core，覆盖半行跨心跳、跨空闲与断连后的两轮输入、恢复 connect 等待期间取消原 Run、持久 Cancelled 终态与零新 RunStart。只替换 stdin / 传输 / Provider 外部边界 |
 | `src/approval.rs` tests | 审批提示格式（tool / path / risk / preview；edit 与 apply_patch 的 hunk preview） |
 | `src/render.rs` tests | 工具活动行（成功字节数 / 失败原因）、`run_command` 取消提示、stderr 红色仅限彩色终端、`已截断` 检测、沙箱回退 notice（现行 / 旧版 Diagnostic 形状、空 note、message 直传与默认串） |
@@ -249,7 +251,8 @@ CU-10：`chat` / `run` 增加可选 `--gui-host[=<SOCKET>]`，裸标志使用当
 | `src/headless.rs` tests | `WorkspaceAdd` 未映射 fail-closed；已授予 capability 放行；registry headless 列 ⊆ `HOST_CAPABILITIES`；`HOST_CAPABILITIES` 快照钉死 |
 | `src/error.rs` tests | 认证 / 限流 / 超时 / 网络四类错误文案（认证错误不透传上游消息） |
 | `src/adapter.rs` tests | ACP 身份戳：合法 `acp:<client>` Automation 原样保留、伪装 User / 非 ACP 身份回退 `acp`、`command_id` / `idempotency_key` 不改写 |
-| `src/acp.rs` tests | `acp_command_ids_survive_host_reopen`：真实 `CliAcpCommandHost → GuiHostAdapter → SQLite command_ledger`，两个顺序 ACP Host 重开同一 SQLite 并 resume；复用 prompt / 权限数字 ID 后产生不同 Run、成功工具结果和唯一完成终态，写入文件精确含末尾 LF；复用 `session/new` ID 创建不同会话；`acp_frame_loop_ends_once_event_pump_exits`：stdin 保持打开、stdout 对端已丢弃，泵写出失败后 `run_loop` 自行结束并报告 `acp event pump stopped` |
+| `src/acp.rs` tests | `acp_command_ids_survive_host_reopen`：真实 `CliAcpCommandHost → GuiHostAdapter → SQLite command_ledger`，两个顺序 ACP Host 重开同一 SQLite 并 resume；复用 prompt / 权限数字 ID 后产生不同 Run、成功工具结果和唯一完成终态，写入文件精确含末尾 LF；复用 `session/new` ID 创建不同会话；`acp_frame_loop_ends_once_event_pump_exits`：stdin 保持打开、stdout 对端已丢弃，泵写出失败后 `run_loop` 自行结束并报告 `acp event pump stopped`；`acp_eof_drains_the_subscription_used_during_the_connection` 以超过广播容量的真实事件验证 EOF 后继续消费连接期同一订阅并完成 run |
+| `src/vcs.rs` / `src/plan.rs` / `src/tasks.rs` tests | `--yes --json` 无 checkpoint id 仍拒绝；latest 查询的存储错误不新建会话；Catalog 空任务登记拒绝且不产生任务 |
 
 ACP 的 `acp_fixtures` / `acp_floor` target 与 versioned fixtures 已迁入 [acp](acp.md)。共享 Host REPL 控制循环有上述内存连接层回归；真实 TTY / Unix socket、gui serve 网络路径与真实 Provider 不在这些模拟证据范围（验证策略见 [../verification.md](../verification.md)）。
 

@@ -4,6 +4,21 @@
 //!（`type=event|response|error`），无 hello。文本与日志走 stderr。
 //! `--json` 或非 TTY 下审批 fail-closed（一律拒绝）。
 
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        $crate::output::print_stdout(format_args!($($arg)*));
+    }};
+}
+
+macro_rules! println {
+    () => {{
+        $crate::output::println_stdout(format_args!(""));
+    }};
+    ($($arg:tt)*) => {{
+        $crate::output::println_stdout(format_args!($($arg)*));
+    }};
+}
+
 mod acp;
 mod adapter;
 mod agents;
@@ -18,6 +33,7 @@ mod headless;
 mod import;
 mod mcp;
 mod ops;
+mod output;
 mod plan;
 mod render;
 mod service;

@@ -197,6 +197,93 @@ pub(super) fn idle_core(store: pawork_storage::session::SessionStore) -> AppCore
     )
 }
 
+#[tokio::test]
+async fn cancelled_run_hides_waiting_approval_and_ignores_late_decision() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (store, _) =
+        pawork_storage::session::SessionStore::open(directory.path().join("session.db"))
+            .await
+            .expect("store");
+    let core = idle_core(store.clone());
+    let session = core
+        .create_session("cancel approval")
+        .await
+        .expect("session");
+    let run_id = RunId::from("run-cancel-approval");
+    let tool_call_id = pawork_domain::ToolCallId::from("call-cancel-approval");
+    store
+        .append_event(
+            pawork_storage::session::DEFAULT_BRANCH_ID,
+            AgentEventEnvelope::new(
+                pawork_domain::EventId::from("evt-cancel-approval-started"),
+                session.clone(),
+                run_id.clone(),
+                pawork_domain::EventSequence::new(1),
+                Timestamp::now(),
+                AgentEvent::RunStarted {
+                    trigger_message_id: MessageId::from("msg-cancel-approval"),
+                },
+            ),
+        )
+        .await
+        .expect("start run");
+    append_waiting_write(
+        &core,
+        &session,
+        &run_id,
+        &tool_call_id,
+        "evt-cancel-approval",
+        2,
+    )
+    .await;
+    store
+        .append_event(
+            pawork_storage::session::DEFAULT_BRANCH_ID,
+            AgentEventEnvelope::new(
+                pawork_domain::EventId::from("evt-cancel-approval-terminal"),
+                session.clone(),
+                run_id.clone(),
+                pawork_domain::EventSequence::new(5),
+                Timestamp::now(),
+                AgentEvent::RunCancelled {
+                    reason: Some("user cancelled".into()),
+                    usage: None,
+                },
+            ),
+        )
+        .await
+        .expect("cancel run");
+    let adapter = GuiHostAdapter::new(Arc::new(core));
+
+    let snapshot = adapter.snapshot().await.expect("snapshot");
+    let pending = snapshot
+        .sections
+        .iter()
+        .find(|section| section.kind == SnapshotSectionKind::PendingToolApprovals)
+        .and_then(|section| section.data.clone())
+        .expect("pending section");
+    assert_eq!(pending.as_array().map(Vec::len), Some(0));
+
+    adapter
+        .command(&command_envelope(AppCommand::ToolApprove {
+            run_id: run_id.clone(),
+            tool_call_id,
+            decision: pawork_protocol::ApprovalDecision::ApproveOnce,
+        }))
+        .await
+        .expect("late approval is acknowledged without execution");
+    let events = store.replay_events(&session, 1, 100).await.expect("events");
+    assert!(!events.iter().any(|envelope| matches!(
+        &envelope.payload,
+        AgentEvent::ToolApprovalResponded { .. } | AgentEvent::RunFailed { .. }
+    )));
+    let projection = store
+        .projection_snapshot(&session)
+        .await
+        .expect("projection");
+    assert_eq!(projection.runs[0].state, "cancelled");
+}
+
 pub(super) fn replay_types(events: &[AgentEventEnvelope]) -> Vec<&'static str> {
     events
         .iter()
